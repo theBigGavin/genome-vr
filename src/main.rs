@@ -1,5 +1,5 @@
 use std::{
-    env,
+    fs,
     io::{self, Write},
     time::Duration,
 };
@@ -7,6 +7,27 @@ use std::{
 use anyhow::{bail, Context};
 use serde::{Deserialize, Serialize};
 
+// 配置
+#[derive(Deserialize)]
+struct Config {
+    base_url: String,
+    api_key: String,
+    model: String,
+}
+
+impl Config {
+    fn load(path: &str) -> anyhow::Result<Self> {
+        let text = fs::read_to_string(path)
+            .with_context(|| format!("无法读取配置文件：{path}"))?;
+
+        let config = toml::from_str(&text)
+            .with_context(|| format!("无法解析配置文件：{path}"))?;
+
+        Ok(config)
+    }
+}
+
+// 请求和响应相关的结构体
 #[derive(Serialize)]
 struct ChatRequest<'a> {
     model: &'a str,
@@ -36,16 +57,16 @@ struct AssistantMessage {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let base_url = env::var("OPENAI_BASE_URL")
-        .context("请设置 OPENAI_BASE_URL")?;
-    let api_key = env::var("OPENAI_API_KEY")
-        .context("请设置 OPENAI_API_KEY")?;
-    let model = env::var("OPENAI_MODEL")
-        .context("请设置 OPENAI_MODEL")?;
+    let config = Config::load("config.toml")?;
 
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(60))
         .build()?;
+
+    let mut messages = vec![Message {
+        role: "system".to_owned(),
+        content: "你是一个简洁、准确的助手。".to_owned(),
+    }];
 
     let stdin = io::stdin();
     let mut input = String::new();
@@ -67,17 +88,38 @@ async fn main() -> anyhow::Result<()> {
             break;
         }
 
+        // 1. 先把用户消息加入历史。
+        messages.push(Message {
+            role: "user".to_owned(),
+            content: text.to_owned(),
+        });
+
+        // 2. 把完整历史发送给模型。
         match chat(
             &client,
-            &base_url,
-            &api_key,
-            &model,
-            text,
+            &config.base_url,
+            &config.api_key,
+            &config.model,
+            &messages,
         )
         .await
         {
-            Ok(answer) => println!("助手> {answer}\n"),
-            Err(error) => eprintln!("请求失败：{error:#}\n"),
+            Ok(answer) => {
+                // 3. 成功后，把助手回答也加入历史。
+                messages.push(Message {
+                    role: "assistant".to_owned(),
+                    content: answer.clone(),
+                });
+
+                println!("助手> {answer}\n");
+            }
+            Err(error) => {
+                // 本次请求失败，移除刚加入的用户消息，
+                // 让历史中只保留完整、成功的对话轮次。
+                messages.pop();
+
+                eprintln!("请求失败：{error:#}\n");
+            }
         }
     }
 
@@ -89,20 +131,11 @@ async fn chat(
     base_url: &str,
     api_key: &str,
     model: &str,
-    user_input: &str,
+    messages: &[Message],
 ) -> anyhow::Result<String> {
     let request = ChatRequest {
         model,
-        messages: vec![
-            Message {
-                role: "system".to_owned(),
-                content: "你是一个简洁、准确的助手。".to_owned(),
-            },
-            Message {
-                role: "user".to_owned(),
-                content: user_input.to_owned(),
-            },
-        ],
+        messages: messages.to_vec(),
     };
 
     let url = format!(
