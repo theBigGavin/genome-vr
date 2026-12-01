@@ -46,7 +46,35 @@ struct FunctionDefinition {
 #[derive(Clone, Serialize)]
 struct Message {
     role: String,
-    content: String,
+
+    #[serde(skip_serializing_if = "Option::is_none")]
+    content: Option<String>,
+
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_calls: Option<Vec<ToolCall>>,
+
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_call_id: Option<String>, // 必须等于模型之前返回的调用 ID
+}
+
+impl Message {
+    fn text(role: &str, content: impl Into<String>) -> Self {
+        Self {
+            role: role.to_owned(),
+            content: Some(content.into()),
+            tool_calls: None,
+            tool_call_id: None,
+        }
+    }
+
+    fn tool_result(tool_call_id: String, content: String) -> Self {
+        Self {
+            role: "tool".to_owned(),
+            content: Some(content),
+            tool_calls: None,
+            tool_call_id: Some(tool_call_id),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -75,6 +103,60 @@ struct ToolCall {
 struct FunctionCall {
     name: String,
     arguments: String,
+}
+
+// 安全的 read_file
+#[derive(Deserialize)]
+struct ReadFileArgs {
+    path: String,
+}
+
+fn execute_read_file(arguments: &str) -> anyhow::Result<String> {
+    let args: ReadFileArgs = serde_json
+        ::from_str(arguments)
+        .context("read_file 的参数不是有效 JSON")?;
+
+    let root = std::env
+        ::current_dir()
+        .context("无法获取当前目录")?
+        .canonicalize()
+        .context("无法解析当前目录")?;
+
+    let path = root
+        .join(&args.path)
+        .canonicalize()
+        .with_context(|| format!("无法找到文件：{}", args.path))?;
+
+    // 同时阻止 ../ 路径逃逸和指向目录外的符号链接。
+    if !path.starts_with(&root) {
+        bail!("禁止读取当前项目目录之外的文件");
+    }
+
+    if !path.is_file() {
+        bail!("目标不是普通文件：{}", path.display());
+    }
+
+    const MAX_FILE_BYTES: u64 = 64 * 1024;
+
+    let size = fs::metadata(&path).context("无法读取文件元数据")?.len();
+
+    if size > MAX_FILE_BYTES {
+        bail!("文件超过 64 KiB 限制，拒绝一次性读取");
+    }
+
+    fs::read_to_string(&path).with_context(|| format!("无法以 UTF-8 读取文件：{}", path.display()))
+}
+
+fn execute_tool(call: &ToolCall) -> String {
+    let result = match call.function.name.as_str() {
+        "read_file" => execute_read_file(&call.function.arguments),
+        other => Err(anyhow::anyhow!("未知工具：{other}")),
+    };
+
+    match result {
+        Ok(content) => content,
+        Err(error) => format!("工具执行失败：{error:#}"),
+    }
 }
 
 // read_file 工具
@@ -106,10 +188,9 @@ async fn main() -> anyhow::Result<()> {
 
     let client = reqwest::Client::builder().timeout(Duration::from_secs(60)).build()?;
 
-    let mut messages = vec![Message {
-        role: "system".to_owned(),
-        content: "你是一个简洁、准确的助手。".to_owned(),
-    }];
+    let mut messages = vec![
+        Message::text("system", "你是一个简洁、准确的助手。需要读取文件时，使用 read_file 工具。")
+    ];
 
     let stdin = io::stdin();
     let mut input = String::new();
@@ -131,49 +212,66 @@ async fn main() -> anyhow::Result<()> {
             break;
         }
 
-        // 1. 先把用户消息加入历史。
-        messages.push(Message {
-            role: "user".to_owned(),
-            content: text.to_owned(),
-        });
+        // 记录本轮开始前的位置，失败时可以回滚不完整的历史。
+        let checkpoint = messages.len();
 
-        // 2. 把完整历史发送给模型。
-        match chat(&client, &config.base_url, &config.api_key, &config.model, &messages).await {
-            Ok(reply) => {
-                if let Some(calls) = reply.tool_calls {
-                    println!("模型请求调用工具：");
+        messages.push(Message::text("user", text));
 
-                    for call in calls {
-                        println!("  调用 ID：{}", call.id);
-                        println!("  工具名称：{}", call.function.name);
-                        println!("  原始参数：{}", call.function.arguments);
-                    }
-
-                    println!("当前版本还没有执行工具。\n");
-
-                    // 本轮尚未形成完整的“用户—助手”对话，
-                    // 移除刚才加入的用户消息。
-                    messages.pop();
-                } else if let Some(answer) = reply.content {
-                    messages.push(Message {
-                        role: "assistant".to_owned(),
-                        content: answer.clone(),
-                    });
-
-                    println!("助手> {answer}\n");
-                }
-            }
+        match run_agent(&client, &config, &mut messages).await {
+            Ok(answer) => println!("助手> {answer}\n"),
             Err(error) => {
-                // 本次请求失败，移除刚加入的用户消息，
-                // 让历史中只保留完整、成功的对话轮次。
-                messages.pop();
-
+                messages.truncate(checkpoint);
                 eprintln!("请求失败：{error:#}\n");
             }
         }
     }
 
     Ok(())
+}
+
+async fn run_agent(
+    client: &reqwest::Client,
+    config: &Config,
+    messages: &mut Vec<Message>
+) -> anyhow::Result<String> {
+    const MAX_STEPS: usize = 8;
+
+    for _ in 0..MAX_STEPS {
+        let reply = chat(client, &config.base_url, &config.api_key, &config.model, messages).await?;
+
+        if let Some(calls) = reply.tool_calls.filter(|calls| !calls.is_empty()) {
+            // 保存“助手请求调用工具”这条消息。
+            messages.push(Message {
+                role: "assistant".to_owned(),
+                content: reply.content,
+                tool_calls: Some(calls.clone()),
+                tool_call_id: None,
+            });
+
+            for call in calls {
+                println!("工具> {}，参数：{}", call.function.name, call.function.arguments);
+
+                let output = execute_tool(&call);
+
+                // 用调用 ID 将结果与工具请求对应起来。
+                messages.push(Message::tool_result(call.id, output));
+            }
+
+            // 工具结果已加入历史，再次请求模型。
+            continue;
+        }
+
+        if let Some(answer) = reply.content {
+            if !answer.trim().is_empty() {
+                messages.push(Message::text("assistant", answer.clone()));
+                return Ok(answer);
+            }
+        }
+
+        bail!("模型返回了无法处理的消息");
+    }
+
+    bail!("智能体达到最大执行步数：{MAX_STEPS}")
 }
 
 async fn chat(
