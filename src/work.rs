@@ -4,6 +4,7 @@ use anyhow::{Context, bail};
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use tracing::debug;
 use uuid::Uuid;
 
@@ -81,6 +82,15 @@ pub struct LaneInfo {
     pub id: String,
     pub objective: String,
     pub summary: Option<String>,
+}
+
+/// 派生摘要的来源信息；原始 Lane 消息才是权威历史。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DerivedSummaryStatus {
+    pub lane_id: String,
+    pub covered_messages: usize,
+    pub source_hash: String,
+    pub created_at: DateTime<Utc>,
 }
 
 #[derive(Clone, Debug)]
@@ -178,9 +188,15 @@ impl WorkStore {
                 created_at TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS lane_messages_order
-                ON lane_messages(lane_id, sequence);",
+                ON lane_messages(lane_id, sequence);
+            CREATE TABLE IF NOT EXISTS derived_lane_summaries (
+                lane_id TEXT PRIMARY KEY REFERENCES lanes(id) ON DELETE CASCADE,
+                covered_messages INTEGER NOT NULL,
+                source_hash TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );",
         )?;
-        connection.execute("PRAGMA user_version = 2", [])?;
+        connection.execute("PRAGMA user_version = 3", [])?;
 
         Ok(Self { connection })
     }
@@ -492,12 +508,93 @@ impl WorkStore {
         Ok(())
     }
 
-    pub fn update_lane_summary(&self, lane_id: &str, summary: &str) -> anyhow::Result<()> {
-        self.connection.execute(
+    /// 更新派生摘要，同时记录它对应的权威原始历史版本。
+    pub fn update_lane_summary(&mut self, lane_id: &str, summary: &str) -> anyhow::Result<()> {
+        let messages = self.lane_messages(lane_id)?;
+        let covered_messages = messages.len();
+        let source_hash = hash_lane_messages(&messages)?;
+        let now = Utc::now().to_rfc3339();
+        let transaction = self.transaction_with_immediate()?;
+
+        transaction.execute(
             "UPDATE lanes SET summary = ?2, version = version + 1, updated_at = ?3 WHERE id = ?1",
-            params![lane_id, summary, Utc::now().to_rfc3339()],
+            params![lane_id, summary, now],
         )?;
+        transaction.execute(
+            "INSERT INTO derived_lane_summaries
+             (lane_id, covered_messages, source_hash, created_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(lane_id) DO UPDATE SET
+                 covered_messages = excluded.covered_messages,
+                 source_hash = excluded.source_hash,
+                 created_at = excluded.created_at",
+            params![lane_id, covered_messages, source_hash, now],
+        )?;
+        transaction.commit()?;
         Ok(())
+    }
+
+    pub fn derived_summary_status(
+        &self,
+        lane_id: &str,
+    ) -> anyhow::Result<Option<DerivedSummaryStatus>> {
+        self.connection
+            .query_row(
+                "SELECT lane_id, covered_messages, source_hash, created_at
+                 FROM derived_lane_summaries WHERE lane_id = ?1",
+                [lane_id],
+                |row| {
+                    let created_at = row.get::<_, String>(3)?;
+                    Ok(DerivedSummaryStatus {
+                        lane_id: row.get(0)?,
+                        covered_messages: row.get(1)?,
+                        source_hash: row.get(2)?,
+                        created_at: DateTime::parse_from_rfc3339(&created_at)
+                            .map_err(|error| {
+                                rusqlite::Error::FromSqlConversionFailure(
+                                    3,
+                                    rusqlite::types::Type::Text,
+                                    Box::new(error),
+                                )
+                            })?
+                            .with_timezone(&Utc),
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// 删除派生缓存，不删除任何原始 Lane 消息。
+    pub fn delete_derived_lane_summary(&mut self, lane_id: &str) -> anyhow::Result<()> {
+        let transaction = self.transaction_with_immediate()?;
+        transaction.execute(
+            "UPDATE lanes SET summary = NULL, version = version + 1 WHERE id = ?1",
+            [lane_id],
+        )?;
+        transaction.execute(
+            "DELETE FROM derived_lane_summaries WHERE lane_id = ?1",
+            [lane_id],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// 从权威原始消息重建当前确定性摘要；无需调用模型。
+    pub fn rebuild_lane_summary(&mut self, lane_id: &str) -> anyhow::Result<String> {
+        let messages = self.lane_messages(lane_id)?;
+        let summary = messages
+            .iter()
+            .rev()
+            .find(|message| message.role == "assistant")
+            .and_then(|message| message.content.as_deref())
+            .context("没有可用于重建摘要的 assistant 原始消息")?
+            .chars()
+            .take(500)
+            .collect::<String>();
+
+        self.update_lane_summary(lane_id, &summary)?;
+        Ok(summary)
     }
 
     pub fn lane_work_items(&self, lane_id: &str) -> anyhow::Result<Vec<WorkItem>> {
@@ -565,6 +662,18 @@ impl WorkStore {
             .connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?)
     }
+}
+
+fn hash_lane_messages(messages: &[Message]) -> anyhow::Result<String> {
+    let mut hasher = Sha256::new();
+
+    for message in messages {
+        // 分隔符避免两条消息的拼接边界产生歧义。
+        hasher.update(serde_json::to_vec(message)?);
+        hasher.update([0xff]);
+    }
+
+    Ok(format!("sha256:{}", hex::encode(hasher.finalize())))
 }
 
 fn query_work_item(connection: &Connection, id: &str) -> anyhow::Result<Option<WorkItem>> {
@@ -709,6 +818,34 @@ mod tests {
         let messages = store.lane_messages(&lane.id)?;
         assert_eq!(messages.len(), 2);
         assert_eq!(messages[1].content.as_deref(), Some("replacement"));
+        Ok(())
+    }
+
+    #[test]
+    fn derived_summary_can_be_deleted_and_rebuilt_from_authoritative_messages() -> anyhow::Result<()>
+    {
+        let directory = tempfile::tempdir()?;
+        let mut store = WorkStore::open(&directory.path().join("work.db"))?;
+        let lane = store.create_lane("验证派生记忆可重建")?;
+        store.append_lane_message(&lane.id, &Message::text("user", "当前目标"))?;
+        store.append_lane_message(&lane.id, &Message::text("assistant", "真实完成结果"))?;
+
+        store.update_lane_summary(&lane.id, "真实完成结果")?;
+        let before = store.derived_summary_status(&lane.id)?.unwrap();
+        assert_eq!(before.covered_messages, 2);
+        assert!(before.source_hash.starts_with("sha256:"));
+
+        store.delete_derived_lane_summary(&lane.id)?;
+        assert!(store.derived_summary_status(&lane.id)?.is_none());
+        assert!(store.list_lanes()?[0].summary.is_none());
+        // 删除缓存不影响权威原始消息。
+        assert_eq!(store.lane_messages(&lane.id)?.len(), 2);
+
+        let rebuilt = store.rebuild_lane_summary(&lane.id)?;
+        assert_eq!(rebuilt, "真实完成结果");
+        let after = store.derived_summary_status(&lane.id)?.unwrap();
+        assert_eq!(after.source_hash, before.source_hash);
+        assert_eq!(after.covered_messages, 2);
         Ok(())
     }
 }
