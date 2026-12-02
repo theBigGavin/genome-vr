@@ -238,12 +238,12 @@ async fn chat(
     let has_text = reply
         .content
         .as_deref()
-        .map_or(false, |text| !text.trim().is_empty());
+        .is_some_and(|text| !text.trim().is_empty());
 
     let has_tool_calls = reply
         .tool_calls
         .as_ref()
-        .map_or(false, |calls| !calls.is_empty());
+        .is_some_and(|calls| !calls.is_empty());
 
     if !has_text && !has_tool_calls {
         bail!("模型既没有返回文本，也没有请求工具");

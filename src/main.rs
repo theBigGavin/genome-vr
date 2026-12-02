@@ -153,11 +153,11 @@ async fn main() -> anyhow::Result<()> {
 
         match run_agent(&mut provider, session.messages_mut(), &tools).await {
             Ok(answer) => {
-                if let Err(error) = session.commit(checkpoint) {
-                    // 内存中的回答仍然有效，但磁盘保存失败必须明确提示。
+                if let Err(error) = session.commit_or_rollback(checkpoint) {
+                    // 回答仍然展示给用户，但本轮历史未保留，避免内存领先于磁盘。
                     error!(
                         error = %format!("{error:#}"),
-                        "本轮回答已生成，但会话保存失败"
+                        "本轮回答已生成，但会话保存失败，本轮内存历史已回滚"
                     );
                 }
 

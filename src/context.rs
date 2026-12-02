@@ -57,7 +57,7 @@ fn group_messages(messages: &[Message]) -> Vec<Vec<Message>> {
             && message
                 .tool_calls
                 .as_ref()
-                .map_or(false, |calls| !calls.is_empty());
+                .is_some_and(|calls| !calls.is_empty());
 
         if starts_tool_group {
             let mut unit = vec![message.clone()];

@@ -123,19 +123,19 @@ pub async fn run_agent<P: ModelProvider>(
             continue;
         }
 
-        if let Some(answer) = reply.content {
-            if !answer.trim().is_empty() {
-                messages.push(Message::text("assistant", answer.clone()));
+        if let Some(answer) = reply.content
+            && !answer.trim().is_empty()
+        {
+            messages.push(Message::text("assistant", answer.clone()));
 
-                info!(
-                    step,
-                    answer_bytes = answer.len(),
-                    total_elapsed_ms = run_started.elapsed().as_millis(),
-                    "智能体执行完成"
-                );
+            info!(
+                step,
+                answer_bytes = answer.len(),
+                total_elapsed_ms = run_started.elapsed().as_millis(),
+                "智能体执行完成"
+            );
 
-                return Ok(answer);
-            }
+            return Ok(answer);
         }
 
         bail!("模型返回了无法处理的消息");

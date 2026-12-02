@@ -94,8 +94,3 @@ impl ToolRegistry {
         }
     }
 }
-
-// #[cfg(test)]
-// mod tests {
-//     use super::*;
-// }

@@ -166,6 +166,19 @@ impl Session {
 
         Ok(())
     }
+
+    /// 提交本轮消息；如果写盘失败，同时回滚内存中的本轮历史。
+    ///
+    /// 这样内存与磁盘都从同一个 checkpoint 继续，避免下一轮只保存新消息，
+    /// 却把此前保存失败的完整轮次永久遗漏。
+    pub fn commit_or_rollback(&mut self, checkpoint: usize) -> anyhow::Result<()> {
+        if let Err(error) = self.commit(checkpoint) {
+            self.messages.truncate(checkpoint);
+            return Err(error);
+        }
+
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -209,6 +222,30 @@ mod tests {
             restored.messages[0].content.as_deref(),
             Some("测试系统规则")
         );
+
+        Ok(())
+    }
+
+    #[test]
+    fn failed_commit_rolls_back_the_current_turn() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("session.jsonl");
+        let mut session = Session::load_or_create(&path, "测试系统规则")?;
+        let checkpoint = session.messages().len();
+
+        session
+            .messages_mut()
+            .push(Message::text("user", "这条消息不应残留"));
+
+        // 用同名目录替换会话文件，稳定地制造“无法打开文件追加写入”错误。
+        fs::remove_file(&path)?;
+        fs::create_dir(&path)?;
+
+        let error = session.commit_or_rollback(checkpoint).unwrap_err();
+
+        assert!(format!("{error:#}").contains("无法打开会话文件"));
+        assert_eq!(session.messages().len(), checkpoint);
+        assert_eq!(session.next_seq, 1);
 
         Ok(())
     }
