@@ -1,3 +1,4 @@
 /target
 .info
 config.toml
+session.jsonl

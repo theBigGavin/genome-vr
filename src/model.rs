@@ -16,7 +16,7 @@ struct ChatRequest<'a> {
 ///
 /// 同一个类型同时表示 system、user、assistant 和 tool 消息。
 /// 不需要的可选字段不会序列化进 JSON。
-#[derive(Clone, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Message {
     pub role: String,
 
