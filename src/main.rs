@@ -1,9 +1,14 @@
-mod agent;
-mod config;
-mod context;
-mod model;
 mod session;
-mod tool;
+
+use genome_vr::{
+    agent::run_agent_with_events,
+    config::Config,
+    model::{HttpProvider, Message},
+    tool::{
+        CommandApprover, ListDirTool, PatchFileTool, ReadFileTool, RunCommandTool, SearchTextTool,
+        ToolRegistry, WriteApprover, WriteFileTool,
+    },
+};
 
 use std::{
     fs,
@@ -13,17 +18,10 @@ use std::{
     time::Duration,
 };
 
-use agent::run_agent_with_events;
 use anyhow::{Context, bail};
 use chrono::Utc;
-use config::Config;
-use model::{HttpProvider, Message};
 use session::Session;
 use similar::{ChangeTag, TextDiff};
-use tool::{
-    CommandApprover, ListDirTool, PatchFileTool, ReadFileTool, RunCommandTool, SearchTextTool,
-    ToolRegistry, WriteApprover, WriteFileTool,
-};
 use tracing::{error, info, warn};
 
 const SESSION_DIR: &str = "sessions";
