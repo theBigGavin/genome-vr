@@ -49,7 +49,7 @@ async fn main() -> anyhow::Result<()> {
 
     const SESSION_PATH: &str = "session.jsonl";
 
-    let mut messages = session::load_or_create(
+    let mut session = session::Session::load_or_create(
         Path::new(SESSION_PATH),
         "你是一个简洁、准确的助手。\
             需要了解项目时，优先使用可用工具获取真实信息，不要猜测文件内容。\
@@ -59,7 +59,7 @@ async fn main() -> anyhow::Result<()> {
 
     info!(
         session_path = SESSION_PATH,
-        restored_messages = messages.len(),
+        restored_messages = session.messages().len(),
         "会话历史加载完成"
     );
 
@@ -88,16 +88,12 @@ async fn main() -> anyhow::Result<()> {
 
         // 如果一轮任务在中途失败，就恢复到这里，
         // 避免残缺的 assistant/tool 消息污染后续对话。
-        let checkpoint = messages.len();
-        messages.push(Message::text("user", text));
+        let checkpoint = session.messages().len();
+        session.messages_mut().push(Message::text("user", text));
 
-        match run_agent(&mut provider, &mut messages, &tools).await {
+        match run_agent(&mut provider, session.messages_mut(), &tools).await {
             Ok(answer) => {
-                // checkpoint 之后是本轮新增内容：
-                // user、可能的 assistant.tool_calls、tool 和最终 assistant。
-                let new_messages = &messages[checkpoint..];
-
-                if let Err(error) = session::append(Path::new(SESSION_PATH), new_messages) {
+                if let Err(error) = session.commit(checkpoint) {
                     // 内存中的回答仍然有效，但磁盘保存失败必须明确提示。
                     error!(
                         error = %format!("{error:#}"),
@@ -108,7 +104,7 @@ async fn main() -> anyhow::Result<()> {
                 println!("助手> {answer}\n");
             }
             Err(error) => {
-                messages.truncate(checkpoint);
+                session.messages_mut().truncate(checkpoint);
 
                 error!(
                     error = %format!("{error:#}"),
