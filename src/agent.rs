@@ -95,6 +95,10 @@ async fn run_agent_inner<P: ModelProvider>(
     tools: &Arc<ToolRegistry>,
     limits: AgentLimits,
 ) -> anyhow::Result<String> {
+    if messages.is_empty() {
+        bail!("消息历史为空，缺少系统提示和当前用户问题");
+    }
+
     let definitions = tools.definitions();
     let run_started = Instant::now();
 
@@ -429,5 +433,104 @@ mod tests {
 
         assert!(tool_result.contains("工具执行超时"));
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn unknown_tool_is_returned_to_the_model() -> anyhow::Result<()> {
+        let mut provider = MockProvider::new(vec![
+            AssistantMessage {
+                content: None,
+                tool_calls: Some(vec![ToolCall {
+                    id: "call_unknown".to_owned(),
+                    function: FunctionCall {
+                        name: "delete_everything".to_owned(),
+                        arguments: "{}".to_owned(),
+                    },
+                }]),
+            },
+            text_reply("无法调用未注册工具"),
+        ]);
+        let mut messages = vec![
+            Message::text("system", "测试系统规则"),
+            Message::text("user", "调用未知工具"),
+        ];
+        let tools = Arc::new(ToolRegistry::new());
+
+        let answer = run_agent(&mut provider, &mut messages, &tools).await?;
+
+        assert_eq!(answer, "无法调用未注册工具");
+        let tool_result = provider.requests[1][4]
+            .content
+            .as_deref()
+            .expect("未知工具也必须产生 tool 结果");
+        assert!(tool_result.contains("未知工具"));
+        assert!(tool_result.contains("delete_everything"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn repeated_tool_calls_stop_at_the_step_limit() {
+        let tool_reply = || AssistantMessage {
+            content: None,
+            tool_calls: Some(vec![ToolCall {
+                id: "call_repeat".to_owned(),
+                function: FunctionCall {
+                    name: "unknown".to_owned(),
+                    arguments: "{}".to_owned(),
+                },
+            }]),
+        };
+        let mut provider = MockProvider::new(vec![tool_reply(), tool_reply(), tool_reply()]);
+        let mut messages = vec![
+            Message::text("system", "测试系统规则"),
+            Message::text("user", "反复调用工具"),
+        ];
+        let tools = Arc::new(ToolRegistry::new());
+        let limits = AgentLimits {
+            max_steps: 3,
+            ..AgentLimits::default()
+        };
+
+        let error = run_agent_with_limits(&mut provider, &mut messages, &tools, limits)
+            .await
+            .unwrap_err();
+
+        assert!(error.to_string().contains("最大执行步数：3"));
+        assert_eq!(provider.requests.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn total_timeout_can_end_before_the_model_timeout() {
+        let mut provider = PendingProvider;
+        let mut messages = vec![
+            Message::text("system", "测试系统规则"),
+            Message::text("user", "等待模型"),
+        ];
+        let tools = Arc::new(ToolRegistry::new());
+        let limits = AgentLimits {
+            model_timeout: Duration::from_secs(30),
+            total_timeout: Duration::from_millis(5),
+            ..AgentLimits::default()
+        };
+
+        let error = run_agent_with_limits(&mut provider, &mut messages, &tools, limits)
+            .await
+            .unwrap_err();
+
+        assert!(error.to_string().contains("整轮任务超过总时间限制"));
+    }
+
+    #[tokio::test]
+    async fn empty_history_returns_an_error_instead_of_panicking() {
+        let mut provider = MockProvider::new(Vec::new());
+        let mut messages = Vec::new();
+        let tools = Arc::new(ToolRegistry::new());
+
+        let error = run_agent(&mut provider, &mut messages, &tools)
+            .await
+            .unwrap_err();
+
+        assert!(error.to_string().contains("消息历史为空"));
+        assert!(provider.requests.is_empty());
     }
 }
