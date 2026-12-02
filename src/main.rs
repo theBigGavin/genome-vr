@@ -19,8 +19,8 @@ use chrono::Utc;
 use config::Config;
 use model::{HttpProvider, Message};
 use session::Session;
-use tool::{ListDirTool, ReadFileTool, ToolRegistry};
-use tracing::{error, info};
+use tool::{ListDirTool, ReadFileTool, SearchTextTool, ToolRegistry};
+use tracing::{error, info, warn};
 
 const SESSION_DIR: &str = "sessions";
 const DEFAULT_SESSION: &str = "default";
@@ -52,6 +52,14 @@ async fn main() -> anyhow::Result<()> {
     let mut tools = ToolRegistry::new();
     tools.register(ReadFileTool)?;
     tools.register(ListDirTool)?;
+
+    // 搜索是可选能力：未安装 rg 时禁用该工具，不影响其他功能。
+    match SearchTextTool::detect() {
+        Ok(search) => tools.register(search)?,
+        Err(error) => {
+            warn!(error = %format!("{error:#}"), "rg 不可用，search_text 未注册");
+        }
+    }
 
     // spawn_blocking 执行工具时需要共享注册表，并保证其生命周期足够长。
     let tools = Arc::new(tools);

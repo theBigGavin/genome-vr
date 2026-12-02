@@ -1,9 +1,11 @@
 mod list_dir;
 mod path;
 mod read_file;
+mod search_text;
 
 pub use list_dir::ListDirTool;
 pub use read_file::ReadFileTool;
+pub use search_text::SearchTextTool;
 
 use std::collections::BTreeMap;
 
