@@ -11,6 +11,7 @@ use std::{
 use agent::run_agent;
 use config::Config;
 use model::{HttpProvider, Message};
+use tool::{ReadFileTool, ToolRegistry};
 use tracing::{error, info};
 
 #[tokio::main]
@@ -31,6 +32,14 @@ async fn main() -> anyhow::Result<()> {
         .build()?;
 
     let mut provider = HttpProvider::new(client, config);
+    //注册工具
+    let mut tools = ToolRegistry::new();
+    tools.register(ReadFileTool)?;
+
+    info!(
+        tool_count = tools.len(),
+        "模型 Provider 与工具注册表初始化完成"
+    );
 
     info!("HTTP 模型 Provider 初始化完成");
 
@@ -68,7 +77,7 @@ async fn main() -> anyhow::Result<()> {
 
         messages.push(Message::text("user", text));
 
-        match run_agent(&mut provider, &mut messages).await {
+        match run_agent(&mut provider, &mut messages, &tools).await {
             Ok(answer) => {
                 println!("助手> {answer}\n");
             }

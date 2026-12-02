@@ -54,18 +54,38 @@ impl Message {
     }
 }
 
-#[derive(Serialize)]
-struct ToolDefinition {
+/// 发送给模型的一项工具声明。
+///
+/// 字段保持私有，由构造函数保证 type 始终为 function。
+#[derive(Clone, Serialize)]
+pub struct ToolDefinition {
     #[serde(rename = "type")]
     tool_type: &'static str,
     function: FunctionDefinition,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct FunctionDefinition {
     name: &'static str,
     description: &'static str,
     parameters: serde_json::Value,
+}
+
+impl ToolDefinition {
+    pub fn function(
+        name: &'static str,
+        description: &'static str,
+        parameters: serde_json::Value,
+    ) -> Self {
+        Self {
+            tool_type: "function",
+            function: FunctionDefinition {
+                name,
+                description,
+                parameters,
+            },
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -101,35 +121,15 @@ pub struct FunctionCall {
     pub arguments: String,
 }
 
-/// 当前提供给模型的全部工具。
-///
-/// 这里只描述工具能力，不执行任何本地操作。
-fn tool_definitions() -> Vec<ToolDefinition> {
-    vec![ToolDefinition {
-        tool_type: "function",
-        function: FunctionDefinition {
-            name: "read_file",
-            description: "读取当前项目目录中的一个 UTF-8 文本文件",
-            parameters: serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "path": {
-                        "type": "string",
-                        "description": "相对于当前项目目录的文件路径"
-                    }
-                },
-                "required": ["path"],
-                "additionalProperties": false
-            }),
-        },
-    }]
-}
-
 /// 智能体依赖的模型能力。
 ///
 /// run_agent 只依赖这个接口，不需要知道底层使用 HTTP 还是测试假模型。
 pub trait ModelProvider {
-    async fn complete(&mut self, messages: &[Message]) -> anyhow::Result<AssistantMessage>;
+    async fn complete(
+        &mut self,
+        messages: &[Message],
+        tools: &[ToolDefinition],
+    ) -> anyhow::Result<AssistantMessage>;
 }
 
 /// 通过 OpenAI 兼容 HTTP 接口调用模型。
@@ -145,8 +145,16 @@ impl HttpProvider {
 }
 
 impl ModelProvider for HttpProvider {
-    async fn complete(&mut self, messages: &[Message]) -> anyhow::Result<AssistantMessage> {
-        debug!(message_count = messages.len(), "开始向模型服务发送请求");
+    async fn complete(
+        &mut self,
+        messages: &[Message],
+        tools: &[ToolDefinition],
+    ) -> anyhow::Result<AssistantMessage> {
+        debug!(
+            message_count = messages.len(),
+            tool_count = tools.len(),
+            "开始向模型服务发送请求"
+        );
 
         let reply = chat(
             &self.client,
@@ -154,6 +162,7 @@ impl ModelProvider for HttpProvider {
             &self.config.api_key,
             &self.config.model,
             messages,
+            tools,
         )
         .await?;
 
@@ -178,11 +187,12 @@ async fn chat(
     api_key: &str,
     model: &str,
     messages: &[Message],
+    tools: &[ToolDefinition],
 ) -> anyhow::Result<AssistantMessage> {
     let request = ChatRequest {
         model,
         messages: messages.to_vec(),
-        tools: tool_definitions(),
+        tools: tools.to_vec(),
     };
 
     let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));

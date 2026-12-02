@@ -1,10 +1,93 @@
-use std::{fs, path::Path};
+use std::{collections::BTreeMap, fs, path::Path};
 
 use anyhow::{Context, bail};
 use serde::Deserialize;
 use tracing::debug;
 
-use crate::model::ToolCall;
+use crate::model::{ToolCall, ToolDefinition};
+
+/// 一个可以被模型请求、由 Rust 实际执行的工具。
+///
+/// 当前 execute 是同步接口，适合小型本地工具。
+/// 后续加入耗时网络请求时，再考虑异步工具接口。
+pub trait Tool: Send + Sync {
+    fn name(&self) -> &'static str;
+
+    fn description(&self) -> &'static str;
+
+    fn parameters(&self) -> serde_json::Value;
+
+    fn execute(&self, arguments: &str) -> anyhow::Result<String>;
+
+    /// 由工具自身的信息生成模型协议声明。
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition::function(self.name(), self.description(), self.parameters())
+    }
+}
+
+/// 保存所有已注册工具，并统一生成声明和执行调用。
+pub struct ToolRegistry {
+    // BTreeMap 让工具按名称稳定排序，便于日志和测试。
+    tools: BTreeMap<String, Box<dyn Tool>>,
+}
+
+impl ToolRegistry {
+    pub fn new() -> Self {
+        Self {
+            tools: BTreeMap::new(),
+        }
+    }
+
+    pub fn register<T: Tool + 'static>(&mut self, tool: T) -> anyhow::Result<()> {
+        let name = tool.name().to_owned();
+
+        // 静默覆盖同名工具会产生难以发现的行为变化，因此直接拒绝。
+        if self.tools.contains_key(&name) {
+            bail!("工具重复注册：{name}");
+        }
+
+        debug!(tool = %name, "注册工具");
+        self.tools.insert(name, Box::new(tool));
+
+        Ok(())
+    }
+
+    pub fn len(&self) -> usize {
+        self.tools.len()
+    }
+
+    /// 每次模型请求都使用同一份注册表快照生成声明。
+    pub fn definitions(&self) -> Vec<ToolDefinition> {
+        self.tools.values().map(|tool| tool.definition()).collect()
+    }
+
+    /// 根据模型给出的名称找到工具。
+    ///
+    /// 模型只能调用注册表中明确存在的工具。
+    pub fn execute(&self, call: &ToolCall) -> String {
+        let result = self
+            .tools
+            .get(&call.function.name)
+            .ok_or_else(|| anyhow::anyhow!("未知工具：{}", call.function.name))
+            .and_then(|tool| tool.execute(&call.function.arguments));
+
+        match result {
+            Ok(content) => content,
+            Err(error) => {
+                let message = format!("工具执行失败：{error:#}");
+
+                debug!(
+                    call_id = %call.id,
+                    tool = %call.function.name,
+                    error = %format!("{error:#}"),
+                    "工具执行失败，错误将作为 tool 消息返回给模型"
+                );
+
+                message
+            }
+        }
+    }
+}
 
 #[derive(Deserialize)]
 struct ReadFileArgs {
@@ -72,29 +155,34 @@ fn execute_read_file_at(root: &Path, arguments: &str) -> anyhow::Result<String> 
     fs::read_to_string(&path).with_context(|| format!("无法以 UTF-8 读取文件：{}", path.display()))
 }
 
-/// 将模型给出的工具名称路由到具体实现。
-///
-/// 工具错误会作为 tool 消息返回给模型，而不是直接终止智能体。
-pub(crate) fn execute_tool(call: &ToolCall) -> String {
-    let result = match call.function.name.as_str() {
-        "read_file" => execute_read_file(&call.function.arguments),
-        other => Err(anyhow::anyhow!("未知工具：{other}")),
-    };
+/// 有界、只读的 UTF-8 文件读取工具。
+pub struct ReadFileTool;
 
-    match result {
-        Ok(content) => content,
-        Err(error) => {
-            let message = format!("工具执行失败：{error:#}");
+impl Tool for ReadFileTool {
+    fn name(&self) -> &'static str {
+        "read_file"
+    }
 
-            debug!(
-                call_id = %call.id,
-                tool = %call.function.name,
-                error = %format!("{error:#}"),
-                "工具执行失败，错误将作为 tool 消息返回给模型"
-            );
+    fn description(&self) -> &'static str {
+        "读取当前项目目录中的一个 UTF-8 文本文件"
+    }
 
-            message
-        }
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "相对于当前项目目录的文件路径"
+                }
+            },
+            "required": ["path"],
+            "additionalProperties": false
+        })
+    }
+
+    fn execute(&self, arguments: &str) -> anyhow::Result<String> {
+        execute_read_file(arguments)
     }
 }
 

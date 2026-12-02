@@ -3,7 +3,7 @@ use tracing::{debug, info};
 
 use crate::{
     model::{Message, ModelProvider},
-    tool::execute_tool,
+    tool::ToolRegistry,
 };
 
 /// 驱动“模型 → 工具 → 模型”的状态循环。
@@ -12,9 +12,13 @@ use crate::{
 pub async fn run_agent<P: ModelProvider>(
     provider: &mut P,
     messages: &mut Vec<Message>,
+    tools: &ToolRegistry,
 ) -> anyhow::Result<String> {
     // 防止模型反复请求工具，导致任务无法结束。
     const MAX_STEPS: usize = 8;
+
+    // 本轮任务期间注册表不变，因此不需要每一步重新构造声明。
+    let definitions = tools.definitions();
 
     for step in 1..=MAX_STEPS {
         debug!(
@@ -24,7 +28,7 @@ pub async fn run_agent<P: ModelProvider>(
             "开始一轮模型推理"
         );
 
-        let reply = provider.complete(messages).await?;
+        let reply = provider.complete(messages, &definitions).await?;
 
         if let Some(calls) = reply.tool_calls.filter(|calls| !calls.is_empty()) {
             debug!(tool_call_count = calls.len(), "模型请求执行工具");
@@ -46,7 +50,7 @@ pub async fn run_agent<P: ModelProvider>(
                     "开始执行工具"
                 );
 
-                let output = execute_tool(&call);
+                let output = tools.execute(&call);
 
                 // 只记录结果长度，不打印可能敏感的文件内容。
                 debug!(
@@ -87,7 +91,10 @@ mod tests {
     use anyhow::Context;
 
     use super::*;
-    use crate::model::{AssistantMessage, FunctionCall, ToolCall};
+    use crate::{
+        model::{AssistantMessage, FunctionCall, ToolCall, ToolDefinition},
+        tool::ReadFileTool,
+    };
 
     /// 按预设顺序返回模型响应，并记录每次收到的消息历史。
     struct MockProvider {
@@ -105,7 +112,11 @@ mod tests {
     }
 
     impl ModelProvider for MockProvider {
-        async fn complete(&mut self, messages: &[Message]) -> anyhow::Result<AssistantMessage> {
+        async fn complete(
+            &mut self,
+            messages: &[Message],
+            _tools: &[ToolDefinition],
+        ) -> anyhow::Result<AssistantMessage> {
             self.requests.push(messages.to_vec());
 
             self.replies
@@ -141,8 +152,10 @@ mod tests {
 
         let mut provider = MockProvider::new(provider_replies);
         let mut messages = vec![Message::text("user", "请读取 Cargo.toml")];
+        let mut tools = ToolRegistry::new();
+        tools.register(ReadFileTool)?;
 
-        let answer = run_agent(&mut provider, &mut messages).await?;
+        let answer = run_agent(&mut provider, &mut messages, &tools).await?;
 
         assert_eq!(answer, "已经读取 Cargo.toml");
         assert_eq!(provider.requests.len(), 2);
@@ -173,6 +186,8 @@ mod tests {
             messages.last().unwrap().content.as_deref(),
             Some("已经读取 Cargo.toml")
         );
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools.definitions().len(), 1);
 
         Ok(())
     }
