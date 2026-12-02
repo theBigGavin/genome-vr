@@ -1,11 +1,14 @@
 mod list_dir;
 mod path;
+mod process;
 mod read_file;
+mod run_command;
 mod search_text;
 mod write_file;
 
 pub use list_dir::ListDirTool;
 pub use read_file::ReadFileTool;
+pub use run_command::{CommandApprover, RunCommandTool};
 pub use search_text::SearchTextTool;
 pub use write_file::{WriteApprover, WriteFileTool};
 

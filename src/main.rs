@@ -19,7 +19,10 @@ use chrono::Utc;
 use config::Config;
 use model::{HttpProvider, Message};
 use session::Session;
-use tool::{ListDirTool, ReadFileTool, SearchTextTool, ToolRegistry, WriteApprover, WriteFileTool};
+use tool::{
+    CommandApprover, ListDirTool, ReadFileTool, RunCommandTool, SearchTextTool, ToolRegistry,
+    WriteApprover, WriteFileTool,
+};
 use tracing::{error, info, warn};
 
 const SESSION_DIR: &str = "sessions";
@@ -59,6 +62,31 @@ impl WriteApprover for CliWriteApprover {
     }
 }
 
+/// 命令审批与文件审批分离，授权写入不代表授权执行命令。
+struct CliCommandApprover;
+
+impl CommandApprover for CliCommandApprover {
+    fn approve(&self, program: &str, args: &[String], working_dir: &Path) -> bool {
+        println!("\n模型请求执行命令：{program} {args:?}");
+        println!("工作目录：{}", working_dir.display());
+        print!("输入 yes 批准执行，其他输入拒绝：");
+
+        if let Err(error) = io::stdout().flush() {
+            eprintln!("无法显示命令确认提示：{error}");
+            return false;
+        }
+
+        let mut answer = String::new();
+        match io::stdin().read_line(&mut answer) {
+            Ok(_) => answer.trim() == "yes",
+            Err(error) => {
+                eprintln!("读取命令确认失败：{error}");
+                false
+            }
+        }
+    }
+}
+
 fn write_preview(content: &str) -> String {
     const MAX_PREVIEW_CHARS: usize = 1_200;
 
@@ -88,12 +116,17 @@ async fn main() -> anyhow::Result<()> {
 
     let mut provider = HttpProvider::new(client, config);
     //注册工具
+    let project_root = std::env::current_dir().context("无法获取项目根目录")?;
     let mut tools = ToolRegistry::new();
     tools.register(ReadFileTool)?;
     tools.register(ListDirTool)?;
     tools.register(WriteFileTool::new(
-        std::env::current_dir().context("无法获取项目根目录")?,
+        project_root.clone(),
         Arc::new(CliWriteApprover),
+    ))?;
+    tools.register(RunCommandTool::new(
+        project_root,
+        Arc::new(CliCommandApprover),
     ))?;
 
     // 搜索是可选能力：未安装 rg 时禁用该工具，不影响其他功能。

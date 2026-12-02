@@ -1,19 +1,16 @@
-use std::{
-    io::Read,
-    path::PathBuf,
-    process::{Command, ExitStatus, Stdio},
-    thread,
-    time::{Duration, Instant},
-};
+use std::{path::PathBuf, process::Command, time::Duration};
 
 use anyhow::{Context, bail};
 use serde::Deserialize;
 use tracing::debug;
 
-use super::{Tool, path::resolve_existing};
+use super::{
+    Tool,
+    path::resolve_existing,
+    process::{MAX_OUTPUT_BYTES, ProcessOutput, run_bounded},
+};
 
 const PROCESS_TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 const MAX_RESULTS: usize = 200;
 
 #[derive(Deserialize)]
@@ -25,8 +22,6 @@ struct SearchTextArgs {
 }
 
 /// 使用系统 ripgrep 的受控文本搜索工具。
-///
-/// 不经过 Shell，query 和 path 作为独立参数传递，避免命令字符串注入。
 pub struct SearchTextTool {
     program: PathBuf,
 }
@@ -124,9 +119,7 @@ impl Tool for SearchTextTool {
             // 后面的 query 即使以 - 开头，也只能作为搜索模式而非命令选项。
             .arg("--")
             .arg(&args.query)
-            .arg(&path)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .arg(&path);
 
         let output = run_bounded(command, PROCESS_TIMEOUT)?;
 
@@ -139,95 +132,6 @@ impl Tool for SearchTextTool {
             }
         }
     }
-}
-
-struct ProcessOutput {
-    status: ExitStatus,
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
-    output_truncated: bool,
-}
-
-struct Capture {
-    bytes: Vec<u8>,
-    truncated: bool,
-}
-
-/// 运行子进程，持续排空输出管道，并限制内存中的输出大小。
-///
-/// 超时会 kill 并 wait 子进程；目前不建立进程组，因此 rg 若再派生后代，
-/// 后代进程需要由更上层的沙箱或进程组策略管理。
-fn run_bounded(mut command: Command, timeout: Duration) -> anyhow::Result<ProcessOutput> {
-    // 探测后端和执行搜索都统一使用管道，确保 stdout/stderr 一定可读取。
-    command.stdout(Stdio::piped()).stderr(Stdio::piped());
-
-    let mut child = command.spawn().context("无法启动外部工具进程")?;
-
-    let stdout = child.stdout.take().context("无法获取工具 stdout")?;
-    let stderr = child.stderr.take().context("无法获取工具 stderr")?;
-
-    // 两个管道必须同时读取，否则大量 stderr 可能反过来阻塞子进程。
-    let stdout_reader = thread::spawn(move || read_bounded(stdout));
-    let stderr_reader = thread::spawn(move || read_bounded(stderr));
-    let started = Instant::now();
-
-    let status = loop {
-        if let Some(status) = child.try_wait().context("无法检查工具进程状态")? {
-            break status;
-        }
-
-        if started.elapsed() >= timeout {
-            let _ = child.kill();
-            let _ = child.wait();
-
-            // 等待读取线程退出，避免遗留持有管道的后台线程。
-            let _ = stdout_reader.join();
-            let _ = stderr_reader.join();
-
-            bail!("外部工具执行超过 {:?}，进程已终止", timeout);
-        }
-
-        thread::sleep(Duration::from_millis(10));
-    };
-
-    let stdout = stdout_reader
-        .join()
-        .map_err(|_| anyhow::anyhow!("stdout 读取线程异常"))??;
-    let stderr = stderr_reader
-        .join()
-        .map_err(|_| anyhow::anyhow!("stderr 读取线程异常"))??;
-
-    Ok(ProcessOutput {
-        status,
-        stdout: stdout.bytes,
-        stderr: stderr.bytes,
-        output_truncated: stdout.truncated || stderr.truncated,
-    })
-}
-
-/// 只保留前 limit 字节，但继续读取并丢弃剩余内容，防止子进程阻塞。
-fn read_bounded(mut reader: impl Read) -> std::io::Result<Capture> {
-    let mut bytes = Vec::new();
-    let mut buffer = [0_u8; 8192];
-    let mut truncated = false;
-
-    loop {
-        let count = reader.read(&mut buffer)?;
-
-        if count == 0 {
-            break;
-        }
-
-        let remaining = MAX_OUTPUT_BYTES.saturating_sub(bytes.len());
-        let keep = remaining.min(count);
-        bytes.extend_from_slice(&buffer[..keep]);
-
-        if keep < count {
-            truncated = true;
-        }
-    }
-
-    Ok(Capture { bytes, truncated })
 }
 
 fn format_matches(output: ProcessOutput, max_results: usize) -> String {
@@ -279,7 +183,6 @@ mod tests {
             .execute(r#"{"query":"run_agent","path":"."}"#)
             .unwrap_err();
 
-        // 当前目录会先经过统一路径检查，随后才启动外部程序。
         assert!(format!("{error:#}").contains("无法启动外部工具进程"));
         Ok(())
     }
