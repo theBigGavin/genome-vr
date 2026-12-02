@@ -38,6 +38,11 @@ pub struct Session {
 }
 
 impl Session {
+    /// 当前会话文件路径，用于列表中标记活动会话。
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// 加载已有会话，或者创建包含系统消息的新会话。
     pub fn load_or_create(path: &Path, system_prompt: &str) -> anyhow::Result<Self> {
         match fs::read_to_string(path) {

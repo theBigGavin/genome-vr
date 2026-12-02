@@ -6,16 +6,28 @@ mod session;
 mod tool;
 
 use std::{
+    fs,
     io::{self, Write},
-    path::Path,
+    path::{Path, PathBuf},
     time::Duration,
 };
 
 use agent::run_agent;
+use anyhow::{Context, bail};
+use chrono::Utc;
 use config::Config;
 use model::{HttpProvider, Message};
+use session::Session;
 use tool::{ListDirTool, ReadFileTool, ToolRegistry};
 use tracing::{error, info};
+
+const SESSION_DIR: &str = "sessions";
+const DEFAULT_SESSION: &str = "default";
+
+const SYSTEM_PROMPT: &str = "你是一个简洁、准确的编程助手。\
+     需要了解项目时，优先使用可用工具获取真实信息，不要猜测文件内容。\
+     工具尚未返回结果时，不要声称已经读取或查看。\
+     如果工具执行失败，说明原因并选择合理的替代方案。";
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -40,27 +52,17 @@ async fn main() -> anyhow::Result<()> {
     tools.register(ReadFileTool)?;
     tools.register(ListDirTool)?;
 
-    info!(
-        tool_count = tools.len(),
-        "模型 Provider 与工具注册表初始化完成"
-    );
+    fs::create_dir_all(SESSION_DIR).context("无法创建会话目录")?;
 
-    info!("HTTP 模型 Provider 初始化完成");
+    let default_path = session_path(DEFAULT_SESSION)?;
 
-    const SESSION_PATH: &str = "session.jsonl";
-
-    let mut session = session::Session::load_or_create(
-        Path::new(SESSION_PATH),
-        "你是一个简洁、准确的助手。\
-            需要了解项目时，优先使用可用工具获取真实信息，不要猜测文件内容。\
-            工具尚未返回结果时，不要声称已经读取或查看。\
-            如果工具执行失败，说明原因并选择合理的替代方案。",
-    )?;
+    let mut session = Session::load_or_create(&default_path, SYSTEM_PROMPT)?;
 
     info!(
-        session_path = SESSION_PATH,
+        session_path = %session.path().display(),
         restored_messages = session.messages().len(),
-        "会话历史加载完成"
+        tool_count = tools.len(),
+        "智能体初始化完成"
     );
 
     let stdin = io::stdin();
@@ -82,8 +84,66 @@ async fn main() -> anyhow::Result<()> {
             continue;
         }
 
-        if matches!(text, "/exit" | "/quit") {
-            break;
+        // 斜杠命令由宿主直接处理，不发送给模型。
+        if text.starts_with('/') {
+            match text {
+                "/exit" | "/quit" => {
+                    break;
+                }
+
+                "/help" => {
+                    print_help();
+                }
+
+                "/new" => match create_session() {
+                    Ok(new_session) => {
+                        session = new_session;
+
+                        println!(
+                            "已创建新会话：{}\n",
+                            session.path().file_stem().unwrap().to_string_lossy()
+                        );
+                    }
+                    Err(error) => {
+                        eprintln!("创建会话失败：{error:#}\n");
+                    }
+                },
+
+                "/history" => {
+                    print_history(&session);
+                }
+
+                "/sessions" => match list_sessions(&session) {
+                    Ok(()) => {}
+                    Err(error) => {
+                        eprintln!("读取会话列表失败：{error:#}\n");
+                    }
+                },
+
+                _ => {
+                    if let Some(id) = text.strip_prefix("/use ") {
+                        let id = id.trim();
+
+                        match open_existing_session(id) {
+                            Ok(loaded) => {
+                                session = loaded;
+
+                                println!(
+                                    "已切换到会话：{id}，共 {} 条消息\n",
+                                    session.messages().len()
+                                );
+                            }
+                            Err(error) => {
+                                eprintln!("切换会话失败：{error:#}\n");
+                            }
+                        }
+                    } else {
+                        println!("未知命令：{text}，输入 /help 查看帮助\n");
+                    }
+                }
+            }
+
+            continue;
         }
 
         // 如果一轮任务在中途失败，就恢复到这里，
@@ -116,4 +176,105 @@ async fn main() -> anyhow::Result<()> {
 
     info!("程序退出");
     Ok(())
+}
+
+/// 将会话 ID 映射到 sessions 目录。
+///
+/// 不接受斜杠、点号或路径分隔符，避免 /use 被用于读取任意路径。
+fn session_path(id: &str) -> anyhow::Result<PathBuf> {
+    let valid = !id.is_empty()
+        && id
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'));
+
+    if !valid {
+        bail!("会话 ID 只能包含 ASCII 字母、数字、- 和 _");
+    }
+
+    Ok(Path::new(SESSION_DIR).join(format!("{id}.jsonl")))
+}
+
+fn create_session() -> anyhow::Result<Session> {
+    // 纳秒和进程 ID 降低同一台机器上重复命名的概率。
+    let id = format!(
+        "{}-{}",
+        Utc::now().format("%Y%m%dT%H%M%S%9fZ"),
+        std::process::id()
+    );
+
+    Session::load_or_create(&session_path(&id)?, SYSTEM_PROMPT)
+}
+
+fn open_existing_session(id: &str) -> anyhow::Result<Session> {
+    let path = session_path(id)?;
+
+    if !path.is_file() {
+        bail!("会话不存在：{id}");
+    }
+
+    Session::load_or_create(&path, SYSTEM_PROMPT)
+}
+
+fn list_sessions(current: &Session) -> anyhow::Result<()> {
+    let current_id = current
+        .path()
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy();
+
+    let mut sessions = Vec::new();
+
+    for entry in fs::read_dir(SESSION_DIR)? {
+        let entry = entry?;
+        let path = entry.path();
+
+        if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
+            continue;
+        }
+
+        if let Some(id) = path.file_stem() {
+            sessions.push(id.to_string_lossy().into_owned());
+        }
+    }
+
+    sessions.sort();
+
+    println!("会话列表：");
+
+    for id in sessions {
+        let marker = if id == current_id { "*" } else { " " };
+
+        println!("  {marker} {id}");
+    }
+
+    println!("  使用 /use <id> 切换会话\n");
+    Ok(())
+}
+
+fn print_history(session: &Session) {
+    println!("当前会话：{}", session.path().display());
+
+    for (index, message) in session.messages().iter().enumerate() {
+        let content = message.content.as_deref().unwrap_or("<无文本>");
+
+        // 将多行内容压成一行，避免一条消息破坏整个列表布局。
+        let normalized = content.split_whitespace().collect::<Vec<_>>().join(" ");
+
+        let preview = normalized.chars().take(100).collect::<String>();
+
+        println!("{index:>3} {:<9} {}", message.role, preview);
+    }
+
+    println!();
+}
+
+fn print_help() {
+    println!(
+        "/new          创建新会话\n\
+         /history      查看当前会话\n\
+         /sessions     列出会话，* 表示当前会话\n\
+         /use <id>     切换会话\n\
+         /help         显示帮助\n\
+         /exit         退出\n"
+    );
 }
