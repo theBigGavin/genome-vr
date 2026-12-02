@@ -1,10 +1,10 @@
 use std::{ fs, path::Path };
 
-use anyhow::{ bail, Context };
+use anyhow::{ Context, bail };
 use serde::Deserialize;
 use tracing::debug;
 
-use super::Tool;
+use super::{ Tool, path::resolve_existing };
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -65,23 +65,7 @@ fn execute_read_file_at(root: &Path, arguments: &str) -> anyhow::Result<String> 
         "read_file 参数解析成功"
     );
 
-    let root = root.canonicalize().context("无法解析工具根目录")?;
-
-    debug!(
-        root = %root.display(),
-        "read_file 根目录解析完成"
-    );
-
-    // canonicalize 会解析 .. 和符号链接，同时要求目标已经存在。
-    let path = root
-        .join(&args.path)
-        .canonicalize()
-        .with_context(|| format!("无法找到文件：{}", args.path))?;
-
-    // 同时阻止 ../ 路径逃逸和指向根目录之外的符号链接。
-    if !path.starts_with(&root) {
-        bail!("禁止读取当前项目目录之外的文件");
-    }
+    let path = resolve_existing(root, &args.path)?;
 
     if !path.is_file() {
         bail!("目标不是普通文件：{}", path.display());
@@ -136,7 +120,7 @@ mod tests {
 
         let error = execute_read_file_at(&root, r#"{"path":"../secret.txt"}"#).unwrap_err();
 
-        assert!(error.to_string().contains("禁止读取当前项目目录之外"));
+        assert!(error.to_string().contains("禁止访问当前项目目录之外"));
 
         Ok(())
     }

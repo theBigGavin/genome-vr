@@ -1,10 +1,10 @@
-use std::{ fs, path::Path };
+use std::{fs, path::Path};
 
-use anyhow::{ bail, Context };
+use anyhow::{Context, bail};
 use serde::Deserialize;
 use tracing::debug;
 
-use super::Tool;
+use super::{Tool, path::resolve_existing};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -48,26 +48,14 @@ impl Tool for ListDirTool {
 
 /// 在指定根目录执行 list_dir，便于使用临时目录测试。
 fn execute_list_dir_at(root: &Path, arguments: &str) -> anyhow::Result<String> {
-    let args: ListDirArgs = serde_json
-        ::from_str(arguments)
-        .context("list_dir 的参数不是有效 JSON")?;
+    let args: ListDirArgs =
+        serde_json::from_str(arguments).context("list_dir 的参数不是有效 JSON")?;
 
     let requested_path = args.path.as_deref().unwrap_or(".");
 
     debug!(requested_path, "list_dir 参数解析成功");
 
-    let root = root.canonicalize().context("无法解析工具根目录")?;
-
-    let path = root
-        .join(requested_path)
-        .canonicalize()
-        .with_context(|| { format!("无法找到目录：{requested_path}") })?;
-
-    // 与 read_file 使用相同的边界：
-    // 不能通过 .. 或符号链接访问项目外内容。
-    if !path.starts_with(&root) {
-        bail!("禁止读取当前项目目录之外的目录");
-    }
+    let path = resolve_existing(root, requested_path)?;
 
     if !path.is_dir() {
         bail!("目标不是目录：{}", path.display());
@@ -82,9 +70,8 @@ fn execute_list_dir_at(root: &Path, arguments: &str) -> anyhow::Result<String> {
 
     let mut entries = Vec::new();
 
-    for entry in fs
-        ::read_dir(&path)
-        .with_context(|| { format!("无法读取目录：{}", path.display()) })? {
+    for entry in fs::read_dir(&path).with_context(|| format!("无法读取目录：{}", path.display()))?
+    {
         let entry = entry.context("读取目录项失败")?;
         let file_type = entry.file_type().context("无法读取目录项类型")?;
 
@@ -111,10 +98,16 @@ fn execute_list_dir_at(root: &Path, arguments: &str) -> anyhow::Result<String> {
 
     entries.truncate(MAX_ENTRIES);
 
-    let mut output = if entries.is_empty() { "（空目录）".to_owned() } else { entries.join("\n") };
+    let mut output = if entries.is_empty() {
+        "（空目录）".to_owned()
+    } else {
+        entries.join("\n")
+    };
 
     if truncated {
-        output.push_str(&format!("\n……结果已截断，共 {total} 项，仅显示前 {MAX_ENTRIES} 项"));
+        output.push_str(&format!(
+            "\n……结果已截断，共 {total} 项，仅显示前 {MAX_ENTRIES} 项"
+        ));
     }
 
     debug!(

@@ -1,4 +1,5 @@
 mod list_dir;
+mod path;
 mod read_file;
 
 pub use list_dir::ListDirTool;
@@ -9,7 +10,7 @@ use std::collections::BTreeMap;
 use anyhow::bail;
 use tracing::debug;
 
-use crate::model::{ ToolCall, ToolDefinition };
+use crate::model::{ToolCall, ToolDefinition};
 
 /// 一个可以被模型请求、由 Rust 实际执行的工具。
 ///
@@ -63,17 +64,15 @@ impl ToolRegistry {
 
     /// 每次模型请求都使用同一份注册表快照生成声明。
     pub fn definitions(&self) -> Vec<ToolDefinition> {
-        self.tools
-            .values()
-            .map(|tool| tool.definition())
-            .collect()
+        self.tools.values().map(|tool| tool.definition()).collect()
     }
 
     /// 根据模型给出的名称找到工具。
     ///
     /// 模型只能调用注册表中明确存在的工具。
     pub fn execute(&self, call: &ToolCall) -> String {
-        let result = self.tools
+        let result = self
+            .tools
             .get(&call.function.name)
             .ok_or_else(|| anyhow::anyhow!("未知工具：{}", call.function.name))
             .and_then(|tool| tool.execute(&call.function.arguments));
