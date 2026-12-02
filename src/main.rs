@@ -19,9 +19,10 @@ use chrono::Utc;
 use config::Config;
 use model::{HttpProvider, Message};
 use session::Session;
+use similar::{ChangeTag, TextDiff};
 use tool::{
-    CommandApprover, ListDirTool, ReadFileTool, RunCommandTool, SearchTextTool, ToolRegistry,
-    WriteApprover, WriteFileTool,
+    CommandApprover, ListDirTool, PatchFileTool, ReadFileTool, RunCommandTool, SearchTextTool,
+    ToolRegistry, WriteApprover, WriteFileTool,
 };
 use tracing::{error, info, warn};
 
@@ -38,12 +39,8 @@ struct CliWriteApprover;
 
 impl WriteApprover for CliWriteApprover {
     fn approve(&self, path: &Path, existing: Option<&str>, new_content: &str) -> bool {
-        println!("\n模型请求写入文件：{}", path.display());
-        println!(
-            "原内容预览：\n{}",
-            write_preview(existing.unwrap_or("<新文件>"))
-        );
-        println!("新内容预览：\n{}", write_preview(new_content));
+        println!("\n模型请求修改文件：{}", path.display());
+        print_change_diff(existing.unwrap_or(""), new_content);
         print!("输入 yes 批准写入，其他输入拒绝：");
 
         if let Err(error) = io::stdout().flush() {
@@ -87,14 +84,26 @@ impl CommandApprover for CliCommandApprover {
     }
 }
 
-fn write_preview(content: &str) -> String {
-    const MAX_PREVIEW_CHARS: usize = 1_200;
+fn print_change_diff(existing: &str, new_content: &str) {
+    const MAX_DIFF_LINES: usize = 300;
 
-    let mut preview = content.chars().take(MAX_PREVIEW_CHARS).collect::<String>();
-    if content.chars().count() > MAX_PREVIEW_CHARS {
-        preview.push_str("\n……预览已截断");
+    let diff = TextDiff::from_lines(existing, new_content);
+    let mut changes = diff.iter_all_changes();
+
+    for change in changes.by_ref().take(MAX_DIFF_LINES) {
+        let marker = match change.tag() {
+            ChangeTag::Delete => "-",
+            ChangeTag::Insert => "+",
+            ChangeTag::Equal => " ",
+        };
+        print!("{marker}{change}");
     }
-    preview
+
+    if changes.next().is_some() {
+        println!("\n……diff 已截断，请读取文件确认完整变更");
+    }
+
+    println!();
 }
 
 #[tokio::main]
@@ -121,6 +130,10 @@ async fn main() -> anyhow::Result<()> {
     tools.register(ReadFileTool)?;
     tools.register(ListDirTool)?;
     tools.register(WriteFileTool::new(
+        project_root.clone(),
+        Arc::new(CliWriteApprover),
+    ))?;
+    tools.register(PatchFileTool::new(
         project_root.clone(),
         Arc::new(CliWriteApprover),
     ))?;

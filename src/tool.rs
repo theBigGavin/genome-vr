@@ -1,4 +1,5 @@
 mod list_dir;
+mod patch_file;
 mod path;
 mod process;
 mod read_file;
@@ -7,6 +8,7 @@ mod search_text;
 mod write_file;
 
 pub use list_dir::ListDirTool;
+pub use patch_file::PatchFileTool;
 pub use read_file::ReadFileTool;
 pub use run_command::{CommandApprover, RunCommandTool};
 pub use search_text::SearchTextTool;
