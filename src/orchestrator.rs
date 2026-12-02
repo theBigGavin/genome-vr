@@ -3,7 +3,7 @@ use std::sync::Arc;
 use anyhow::{Context, bail};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use tracing::warn;
+use tracing::{debug, warn};
 
 use crate::{
     agent::run_agent_with_events,
@@ -13,7 +13,7 @@ use crate::{
 };
 
 /// 主 Agent 的内部路由选择，不要求用户理解或管理 Lane。
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum RouteAction {
     Direct,
@@ -106,6 +106,11 @@ impl<P: ModelProvider> Orchestrator<P> {
 
     async fn route(&mut self, input: &str) -> anyhow::Result<RouteDecision> {
         let lanes = self.store.list_lanes()?;
+        debug!(
+            input_chars = input.chars().count(),
+            available_lanes = lanes.len(),
+            "主 Agent 开始路由"
+        );
         let lane_json = serde_json::to_string(&serde_json::json!({
             "lanes": lanes.iter().map(|lane| serde_json::json!({
                 "id": lane.id,
@@ -133,7 +138,15 @@ impl<P: ModelProvider> Orchestrator<P> {
 
         let reply = self.provider.complete(&messages, &[]).await?;
         let content = reply.content.context("路由器没有返回文本")?;
-        parse_route(&content)
+        let decision = parse_route(&content)?;
+
+        debug!(
+            action = ?decision.action,
+            lane_id = decision.lane_id.as_deref(),
+            "主 Agent 路由完成"
+        );
+
+        Ok(decision)
     }
 
     async fn answer_directly(
@@ -313,7 +326,15 @@ impl<P: ModelProvider> Orchestrator<P> {
         .await;
 
         match verification {
-            Ok(answer) => answer,
+            Ok(answer) => {
+                debug!(
+                    work_item_id = %work_item.id,
+                    worker_answer_bytes = worker_answer.len(),
+                    verified_answer_bytes = answer.len(),
+                    "主 Agent 证据验收完成"
+                );
+                answer
+            }
             Err(error) => {
                 warn!(error = %format!("{error:#}"), "主 Agent 验收失败，返回明确标记的原始结果");
                 let fallback =
@@ -330,9 +351,19 @@ fn start_work_item(store: &mut WorkStore, lane_id: &str, input: &str) -> anyhow:
         store.create_work_item(lane_id, "agent_turn", serde_json::json!({"input": input}))?;
     store.transition_work_item(&item.id, item.version, WorkStatus::Ready)?;
 
-    store
+    let claimed = store
         .claim_next("lane-executor", std::time::Duration::from_secs(300))?
-        .context("Lane 工作单无法领取")
+        .context("Lane 工作单无法领取")?;
+
+    debug!(
+        work_item_id = %claimed.id,
+        lane_id,
+        input_chars = input.chars().count(),
+        attempt = claimed.attempt,
+        "Lane 工作单已领取"
+    );
+
+    Ok(claimed)
 }
 
 /// 从已经完成的合法消息链中提取工具结果，避免采用模型自述作为证据。
@@ -452,6 +483,40 @@ mod tests {
         }
     }
 
+    struct FallibleProvider {
+        replies: VecDeque<anyhow::Result<AssistantMessage>>,
+    }
+
+    impl ModelProvider for FallibleProvider {
+        async fn complete(
+            &mut self,
+            _messages: &[Message],
+            _tools: &[ToolDefinition],
+        ) -> anyhow::Result<AssistantMessage> {
+            self.replies.pop_front().context("缺少测试响应")?
+        }
+    }
+
+    fn tool_call_reply() -> AssistantMessage {
+        AssistantMessage {
+            content: None,
+            tool_calls: Some(vec![ToolCall {
+                id: "call_failure_test".to_owned(),
+                function: FunctionCall {
+                    name: "read_file".to_owned(),
+                    arguments: r#"{"path":"Cargo.toml"}"#.to_owned(),
+                },
+            }]),
+        }
+    }
+
+    fn text_message(text: &str) -> AssistantMessage {
+        AssistantMessage {
+            content: Some(text.to_owned()),
+            tool_calls: None,
+        }
+    }
+
     #[tokio::test]
     async fn automatically_creates_and_resumes_lanes_in_one_session() -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
@@ -559,6 +624,99 @@ mod tests {
         assert_eq!(evidence[0].kind, "tool_result");
         assert!(evidence[0].content_hash.starts_with("sha256:"));
         assert!(evidence[0].artifact_location.contains("call_lane_read"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn direct_answer_does_not_create_a_lane() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = WorkStore::open(&directory.path().join("work.db"))?;
+        let provider = ScriptedProvider::from_text(vec![r#"{"action":"direct"}"#, "普通回答"]);
+        let mut orchestrator = Orchestrator::new(provider, store);
+        let mut output = String::new();
+
+        let result = orchestrator
+            .handle_with_events("你好", &mut |text| output.push_str(text))
+            .await?;
+
+        assert_eq!(result.answer, "普通回答");
+        assert!(result.lane_id.is_none());
+        assert_eq!(output, "普通回答");
+        assert!(orchestrator.store.list_lanes()?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn verifier_failure_degrades_once_without_hiding_it() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = WorkStore::open(&directory.path().join("work.db"))?;
+        let provider = FallibleProvider {
+            replies: VecDeque::from([
+                Ok(text_message(r#"{"action":"new","objective":"读取配置"}"#)),
+                Ok(tool_call_reply()),
+                Ok(text_message("Worker 原始回答")),
+                Err(anyhow::anyhow!("验收服务不可用")),
+            ]),
+        };
+        let mut registry = ToolRegistry::new();
+        registry.register(ReadFileTool)?;
+        let mut orchestrator = Orchestrator::with_tools(provider, store, Arc::new(registry));
+        let mut output = String::new();
+
+        let result = orchestrator
+            .handle_with_events("读取 Cargo.toml", &mut |text| output.push_str(text))
+            .await?;
+
+        assert!(result.answer.contains("Worker 原始回答"));
+        assert!(result.answer.contains("未经二次验收"));
+        assert_eq!(output.matches("Worker 原始回答").count(), 1);
+        assert_eq!(output, result.answer);
+
+        let items = orchestrator
+            .store
+            .lane_work_items(result.lane_id.as_deref().unwrap())?;
+        assert_eq!(items[0].status, WorkStatus::Succeeded);
+        assert_eq!(
+            orchestrator
+                .store
+                .evidence_for_work_item(&items[0].id)?
+                .len(),
+            1
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn lane_failure_marks_work_failed_and_rolls_back_messages() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = WorkStore::open(&directory.path().join("work.db"))?;
+        let provider = FallibleProvider {
+            replies: VecDeque::from([
+                Ok(text_message(r#"{"action":"new","objective":"失败任务"}"#)),
+                Err(anyhow::anyhow!("Worker 执行失败")),
+            ]),
+        };
+        let mut orchestrator = Orchestrator::new(provider, store);
+
+        let error = match orchestrator.handle("执行会失败的任务").await {
+            Ok(_) => panic!("失败 Lane 不应返回成功"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("Worker 执行失败"));
+
+        let lanes = orchestrator.store.list_lanes()?;
+        assert_eq!(lanes.len(), 1);
+        assert!(orchestrator.store.lane_messages(&lanes[0].id)?.is_empty());
+
+        let items = orchestrator.store.lane_work_items(&lanes[0].id)?;
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].status, WorkStatus::Failed);
+        assert!(
+            orchestrator
+                .store
+                .evidence_for_work_item(&items[0].id)?
+                .is_empty()
+        );
         Ok(())
     }
 }

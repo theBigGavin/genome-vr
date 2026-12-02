@@ -166,6 +166,24 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn timeout_stops_the_process_group() {
+        let mut command = Command::new("sh");
+        command.arg("-c").arg("sleep 30 & wait");
+
+        let started = Instant::now();
+        let error = run_bounded(
+            command,
+            Duration::from_millis(20),
+            &CancellationToken::default(),
+        )
+        .unwrap_err();
+
+        assert!(error.to_string().contains("进程组已终止"));
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn cancellation_stops_the_process_group() {
         let mut command = Command::new("sh");
         command.arg("-c").arg("sleep 30 & wait");

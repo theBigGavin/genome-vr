@@ -4,6 +4,7 @@ use anyhow::{Context, bail};
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::Value;
+use tracing::debug;
 use uuid::Uuid;
 
 use crate::model::Message;
@@ -279,6 +280,14 @@ impl WorkStore {
             params![id, expected_version, next.as_str(), Utc::now().to_rfc3339()],
         )?;
 
+        debug!(
+            work_item_id = id,
+            previous_status = current.status.as_str(),
+            next_status = next.as_str(),
+            expected_version,
+            "工作单状态迁移完成"
+        );
+
         self.work_item(id)
     }
 
@@ -319,6 +328,16 @@ impl WorkStore {
 
         let item = query_work_item(&transaction, &id)?.expect("刚更新的工作单必须存在");
         transaction.commit()?;
+
+        debug!(
+            work_item_id = %item.id,
+            lane_id = %item.lane_id,
+            worker_id,
+            attempt = item.attempt,
+            lease_expires_at = %expires.to_rfc3339(),
+            "Worker 已领取工作单"
+        );
+
         Ok(Some(item))
     }
 
@@ -668,6 +687,28 @@ mod tests {
         assert_eq!(recovered.status, WorkStatus::Ready);
         assert_eq!(recovered.attempt, 1);
         assert!(recovered.assigned_worker.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn lane_truncation_removes_only_the_failed_suffix() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = WorkStore::open(&directory.path().join("work.db"))?;
+        let lane = store.create_lane("测试消息回滚")?;
+
+        for text in ["first", "second", "third"] {
+            store.append_lane_message(&lane.id, &Message::text("user", text))?;
+        }
+
+        store.truncate_lane_messages(&lane.id, 1)?;
+        let remaining = store.lane_messages(&lane.id)?;
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].content.as_deref(), Some("first"));
+
+        store.append_lane_message(&lane.id, &Message::text("user", "replacement"))?;
+        let messages = store.lane_messages(&lane.id)?;
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[1].content.as_deref(), Some("replacement"));
         Ok(())
     }
 }

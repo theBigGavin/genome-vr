@@ -372,8 +372,11 @@ fn activate_session(
 ) -> anyhow::Result<()> {
     // 先成功打开对应工作库，再同时切换，避免 Session 与 Lane 存储错配。
     let store = work_store_for(&loaded)?;
+    let session_path = loaded.path().to_path_buf();
     orchestrator.replace_store(store);
     *session = loaded;
+
+    info!(session_path = %session_path.display(), "Session 与 Lane 工作库已同步切换");
     Ok(())
 }
 
