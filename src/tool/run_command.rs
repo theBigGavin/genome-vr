@@ -4,7 +4,7 @@ use anyhow::{Context, bail};
 use serde::Deserialize;
 use tracing::debug;
 
-use super::{Tool, process::run_bounded};
+use super::{Tool, ToolContext, process::run_bounded};
 
 const MAX_ARGS: usize = 32;
 const MAX_TIMEOUT_SECS: u64 = 60;
@@ -69,6 +69,14 @@ impl Tool for RunCommandTool {
     }
 
     fn execute(&self, arguments: &str) -> anyhow::Result<String> {
+        self.execute_with_context(arguments, &ToolContext::default())
+    }
+
+    fn execute_with_context(
+        &self,
+        arguments: &str,
+        context: &ToolContext,
+    ) -> anyhow::Result<String> {
         let args: RunCommandArgs =
             serde_json::from_str(arguments).context("run_command 的参数不是有效 JSON")?;
 
@@ -93,7 +101,11 @@ impl Tool for RunCommandTool {
         let mut command = Command::new(&args.program);
         command.args(&args.args).current_dir(&root);
 
-        let output = run_bounded(command, Duration::from_secs(timeout_secs))?;
+        let output = run_bounded(
+            command,
+            Duration::from_secs(timeout_secs),
+            &context.cancellation_token(),
+        )?;
 
         Ok(format_command_result(output))
     }

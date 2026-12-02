@@ -10,7 +10,7 @@ use tracing::{debug, info};
 use crate::{
     context::build_context,
     model::{Message, ModelProvider},
-    tool::ToolRegistry,
+    tool::{ToolContext, ToolRegistry},
 };
 
 /// 一轮智能体任务的资源限制。
@@ -88,6 +88,15 @@ pub async fn run_agent_with_limits<P: ModelProvider>(
     }
 }
 
+/// future 被取消或总超时丢弃时，通知仍在 blocking 线程中的工具。
+struct CancelToolsOnDrop(ToolContext);
+
+impl Drop for CancelToolsOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
 /// 驱动“模型 → 工具 → 模型”的状态循环。
 async fn run_agent_inner<P: ModelProvider>(
     provider: &mut P,
@@ -101,6 +110,8 @@ async fn run_agent_inner<P: ModelProvider>(
 
     let definitions = tools.definitions();
     let run_started = Instant::now();
+    let tool_context = ToolContext::default();
+    let _cancel_on_drop = CancelToolsOnDrop(tool_context.clone());
 
     for step in 1..=limits.max_steps {
         debug!(
@@ -167,9 +178,13 @@ async fn run_agent_inner<P: ModelProvider>(
                 let tool_started = Instant::now();
                 let registry = Arc::clone(tools);
                 let pending_call = call.clone();
+                let pending_context = tool_context.clone();
 
                 // 文件系统操作是同步的，放进 blocking 线程池，避免阻塞异步 worker。
-                let task = tokio::task::spawn_blocking(move || registry.execute(&pending_call));
+                // context 在 Agent future 被丢弃后仍可通知外部进程取消。
+                let task = tokio::task::spawn_blocking(move || {
+                    registry.execute(&pending_call, &pending_context)
+                });
 
                 let output = match tokio::time::timeout(limits.tool_timeout, task).await {
                     Ok(Ok(output)) => output,

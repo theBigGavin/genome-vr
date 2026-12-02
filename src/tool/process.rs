@@ -1,14 +1,38 @@
 use std::{
     io::Read,
-    process::{Command, ExitStatus, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, bail};
 
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
+
 pub(super) const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 
+/// 跨 Agent future 与 blocking 工具线程共享的协作式取消标记。
+#[derive(Clone, Default)]
+pub(crate) struct CancellationToken {
+    cancelled: Arc<AtomicBool>,
+}
+
+impl CancellationToken {
+    pub(crate) fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+}
+
+#[derive(Debug)]
 pub(super) struct ProcessOutput {
     pub(super) status: ExitStatus,
     pub(super) stdout: Vec<u8>,
@@ -21,39 +45,43 @@ struct Capture {
     truncated: bool,
 }
 
-/// 运行子进程，持续排空输出管道，并限制内存中的输出大小。
-///
-/// 超时会 kill 并 wait 直接子进程；目前不建立进程组，因此后代进程
-/// 需要由更上层的沙箱或进程组策略管理。
+/// 运行子进程，支持输出限制、超时和协作式取消。
 pub(super) fn run_bounded(
     mut command: Command,
     timeout: Duration,
+    cancellation: &CancellationToken,
 ) -> anyhow::Result<ProcessOutput> {
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    #[cfg(unix)]
+    command.process_group(0);
 
     let mut child = command.spawn().context("无法启动外部工具进程")?;
     let stdout = child.stdout.take().context("无法获取工具 stdout")?;
     let stderr = child.stderr.take().context("无法获取工具 stderr")?;
 
-    // 两个管道必须同时读取，否则大量 stderr 可能反过来阻塞子进程。
     let stdout_reader = thread::spawn(move || read_bounded(stdout));
     let stderr_reader = thread::spawn(move || read_bounded(stderr));
     let started = Instant::now();
 
     let status = loop {
+        if cancellation.is_cancelled() {
+            terminate_process_tree(&mut child);
+            let _ = stdout_reader.join();
+            let _ = stderr_reader.join();
+            bail!("外部工具已被用户或整轮任务取消");
+        }
+
         if let Some(status) = child.try_wait().context("无法检查工具进程状态")? {
             break status;
         }
 
         if started.elapsed() >= timeout {
-            let _ = child.kill();
-            let _ = child.wait();
-
-            // 等待读取线程退出，避免遗留持有管道的后台线程。
+            terminate_process_tree(&mut child);
             let _ = stdout_reader.join();
             let _ = stderr_reader.join();
 
-            bail!("外部工具执行超过 {:?}，进程已终止", timeout);
+            bail!("外部工具执行超过 {:?}，进程组已终止", timeout);
         }
 
         thread::sleep(Duration::from_millis(10));
@@ -72,6 +100,23 @@ pub(super) fn run_bounded(
         stderr: stderr.bytes,
         output_truncated: stdout.truncated || stderr.truncated,
     })
+}
+
+#[cfg(unix)]
+fn terminate_process_tree(child: &mut Child) {
+    // process_group(0) 让子进程使用自身 PID 作为 PGID。
+    // 负 PID 将信号发给整个进程组，而不只是直接子进程。
+    unsafe {
+        libc::kill(-(child.id() as i32), libc::SIGKILL);
+    }
+    let _ = child.wait();
+}
+
+#[cfg(not(unix))]
+fn terminate_process_tree(child: &mut Child) {
+    // 当前非 Unix 后端只终止直接子进程；完整树取消需要 Job Object。
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// 只保留前 limit 字节，但继续读取并丢弃剩余内容，防止子进程阻塞。
@@ -108,10 +153,34 @@ mod tests {
         let mut command = Command::new("cargo");
         command.arg("--version");
 
-        let output = run_bounded(command, Duration::from_secs(10))?;
+        let output = run_bounded(
+            command,
+            Duration::from_secs(10),
+            &CancellationToken::default(),
+        )?;
 
         assert!(output.status.success());
         assert!(String::from_utf8_lossy(&output.stdout).contains("cargo"));
         Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancellation_stops_the_process_group() {
+        let mut command = Command::new("sh");
+        command.arg("-c").arg("sleep 30 & wait");
+        let cancellation = CancellationToken::default();
+        let canceller = cancellation.clone();
+
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(30));
+            canceller.cancel();
+        });
+
+        let started = Instant::now();
+        let error = run_bounded(command, Duration::from_secs(30), &cancellation).unwrap_err();
+
+        assert!(error.to_string().contains("取消"));
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 }

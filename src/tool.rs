@@ -20,6 +20,23 @@ use anyhow::bail;
 use tracing::debug;
 
 use crate::model::{ToolCall, ToolDefinition};
+use process::CancellationToken;
+
+/// 一次智能体任务共享的工具执行上下文。
+#[derive(Clone, Default)]
+pub struct ToolContext {
+    cancellation: CancellationToken,
+}
+
+impl ToolContext {
+    pub(crate) fn cancellation_token(&self) -> CancellationToken {
+        self.cancellation.clone()
+    }
+
+    pub(crate) fn cancel(&self) {
+        self.cancellation.cancel();
+    }
+}
 
 /// 一个可以被模型请求、由 Rust 实际执行的工具。
 ///
@@ -33,6 +50,15 @@ pub trait Tool: Send + Sync {
     fn parameters(&self) -> serde_json::Value;
 
     fn execute(&self, arguments: &str) -> anyhow::Result<String>;
+
+    /// 需要支持取消的工具可覆盖此方法；其他工具保留简单同步接口。
+    fn execute_with_context(
+        &self,
+        arguments: &str,
+        _context: &ToolContext,
+    ) -> anyhow::Result<String> {
+        self.execute(arguments)
+    }
 
     /// 由工具自身的信息生成模型协议声明。
     fn definition(&self) -> ToolDefinition {
@@ -79,12 +105,12 @@ impl ToolRegistry {
     /// 根据模型给出的名称找到工具。
     ///
     /// 模型只能调用注册表中明确存在的工具。
-    pub fn execute(&self, call: &ToolCall) -> String {
+    pub fn execute(&self, call: &ToolCall, context: &ToolContext) -> String {
         let result = self
             .tools
             .get(&call.function.name)
             .ok_or_else(|| anyhow::anyhow!("未知工具：{}", call.function.name))
-            .and_then(|tool| tool.execute(&call.function.arguments));
+            .and_then(|tool| tool.execute_with_context(&call.function.arguments, context));
 
         match result {
             Ok(content) => content,

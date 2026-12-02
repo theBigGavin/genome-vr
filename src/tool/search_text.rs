@@ -5,7 +5,7 @@ use serde::Deserialize;
 use tracing::debug;
 
 use super::{
-    Tool,
+    Tool, ToolContext,
     path::resolve_existing,
     process::{MAX_OUTPUT_BYTES, ProcessOutput, run_bounded},
 };
@@ -36,7 +36,11 @@ impl SearchTextTool {
         let mut command = Command::new(&tool.program);
         command.arg("--version");
 
-        let output = run_bounded(command, Duration::from_secs(2))?;
+        let output = run_bounded(
+            command,
+            Duration::from_secs(2),
+            &super::process::CancellationToken::default(),
+        )?;
 
         if !output.status.success() {
             bail!("rg --version 执行失败");
@@ -80,6 +84,14 @@ impl Tool for SearchTextTool {
     }
 
     fn execute(&self, arguments: &str) -> anyhow::Result<String> {
+        self.execute_with_context(arguments, &ToolContext::default())
+    }
+
+    fn execute_with_context(
+        &self,
+        arguments: &str,
+        context: &ToolContext,
+    ) -> anyhow::Result<String> {
         let args: SearchTextArgs =
             serde_json::from_str(arguments).context("search_text 的参数不是有效 JSON")?;
 
@@ -121,7 +133,7 @@ impl Tool for SearchTextTool {
             .arg(&args.query)
             .arg(&path);
 
-        let output = run_bounded(command, PROCESS_TIMEOUT)?;
+        let output = run_bounded(command, PROCESS_TIMEOUT, &context.cancellation_token())?;
 
         match output.status.code() {
             Some(0) => Ok(format_matches(output, max_results)),
