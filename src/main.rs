@@ -3,20 +3,18 @@ mod config;
 mod model;
 mod tool;
 
-use std::{
-    io::{self, Write},
-    time::Duration,
-};
+use std::{ io::{ self, Write }, time::Duration };
 
 use agent::run_agent;
 use config::Config;
-use model::{HttpProvider, Message};
-use tool::{ReadFileTool, ToolRegistry};
-use tracing::{error, info};
+use model::{ HttpProvider, Message };
+use tool::{ ListDirTool, ReadFileTool, ToolRegistry };
+use tracing::{ error, info };
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
+    tracing_subscriber
+        ::fmt()
         .with_max_level(tracing::Level::DEBUG)
         .with_target(false)
         .with_writer(io::stderr)
@@ -27,26 +25,27 @@ async fn main() -> anyhow::Result<()> {
     // Config 包含 api_key，因此不打印完整配置。
     info!("配置文件加载完成");
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(60))
-        .build()?;
+    let client = reqwest::Client::builder().timeout(Duration::from_secs(60)).build()?;
 
     let mut provider = HttpProvider::new(client, config);
     //注册工具
     let mut tools = ToolRegistry::new();
     tools.register(ReadFileTool)?;
+    tools.register(ListDirTool)?;
 
-    info!(
-        tool_count = tools.len(),
-        "模型 Provider 与工具注册表初始化完成"
-    );
+    info!(tool_count = tools.len(), "模型 Provider 与工具注册表初始化完成");
 
     info!("HTTP 模型 Provider 初始化完成");
 
-    let mut messages = vec![Message::text(
-        "system",
-        "你是一个简洁、准确的助手。需要读取文件时，使用 read_file 工具。",
-    )];
+    let mut messages = vec![
+        Message::text(
+            "system",
+            "你是一个简洁、准确的助手。\
+            需要了解项目时，优先使用可用工具获取真实信息，不要猜测文件内容。\
+            工具尚未返回结果时，不要声称已经读取或查看。\
+            如果工具执行失败，说明原因并选择合理的替代方案。"
+        )
+    ];
 
     let stdin = io::stdin();
     let mut input = String::new();

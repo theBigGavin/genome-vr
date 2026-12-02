@@ -1,5 +1,5 @@
-use anyhow::{Context, bail};
-use serde::{Deserialize, Serialize};
+use anyhow::{ Context, bail };
+use serde::{ Deserialize, Serialize };
 use tracing::debug;
 
 use crate::config::Config;
@@ -75,7 +75,7 @@ impl ToolDefinition {
     pub fn function(
         name: &'static str,
         description: &'static str,
-        parameters: serde_json::Value,
+        parameters: serde_json::Value
     ) -> Self {
         Self {
             tool_type: "function",
@@ -128,7 +128,7 @@ pub trait ModelProvider {
     async fn complete(
         &mut self,
         messages: &[Message],
-        tools: &[ToolDefinition],
+        tools: &[ToolDefinition]
     ) -> anyhow::Result<AssistantMessage>;
 }
 
@@ -148,13 +148,9 @@ impl ModelProvider for HttpProvider {
     async fn complete(
         &mut self,
         messages: &[Message],
-        tools: &[ToolDefinition],
+        tools: &[ToolDefinition]
     ) -> anyhow::Result<AssistantMessage> {
-        debug!(
-            message_count = messages.len(),
-            tool_count = tools.len(),
-            "开始向模型服务发送请求"
-        );
+        debug!(message_count = messages.len(), tool_count = tools.len(), "开始向模型服务发送请求");
 
         let reply = chat(
             &self.client,
@@ -162,16 +158,12 @@ impl ModelProvider for HttpProvider {
             &self.config.api_key,
             &self.config.model,
             messages,
-            tools,
-        )
-        .await?;
+            tools
+        ).await?;
 
         let tool_call_count = reply.tool_calls.as_ref().map_or(0, Vec::len);
 
-        debug!(
-            has_text = reply.content.is_some(),
-            tool_call_count, "模型响应解析完成"
-        );
+        debug!(has_text = reply.content.is_some(), tool_call_count, "模型响应解析完成");
 
         Ok(reply)
     }
@@ -187,13 +179,24 @@ async fn chat(
     api_key: &str,
     model: &str,
     messages: &[Message],
-    tools: &[ToolDefinition],
+    tools: &[ToolDefinition]
 ) -> anyhow::Result<AssistantMessage> {
     let request = ChatRequest {
         model,
         messages: messages.to_vec(),
         tools: tools.to_vec(),
     };
+
+    let tool_names: Vec<&str> = request.tools
+        .iter()
+        .map(|tool| tool.function.name)
+        .collect();
+
+    debug!(
+    ?tool_names,
+    message_count = request.messages.len(),
+    "本次模型请求携带的工具"
+);
 
     let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
 
@@ -208,30 +211,18 @@ async fn chat(
         .post(url)
         .bearer_auth(api_key)
         .json(&request)
-        .send()
-        .await
+        .send().await
         .context("无法连接模型服务")?
         .error_for_status()
         .context("模型服务返回了 HTTP 错误")?;
 
     let response: ChatResponse = response.json().await.context("无法解析模型响应")?;
 
-    let reply = response
-        .choices
-        .into_iter()
-        .next()
-        .context("模型没有返回任何 choice")?
-        .message;
+    let reply = response.choices.into_iter().next().context("模型没有返回任何 choice")?.message;
 
-    let has_text = reply
-        .content
-        .as_deref()
-        .map_or(false, |text| !text.trim().is_empty());
+    let has_text = reply.content.as_deref().map_or(false, |text| !text.trim().is_empty());
 
-    let has_tool_calls = reply
-        .tool_calls
-        .as_ref()
-        .map_or(false, |calls| !calls.is_empty());
+    let has_tool_calls = reply.tool_calls.as_ref().map_or(false, |calls| !calls.is_empty());
 
     if !has_text && !has_tool_calls {
         bail!("模型既没有返回文本，也没有请求工具");
