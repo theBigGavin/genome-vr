@@ -1,6 +1,9 @@
-use std::time::Instant;
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
-use anyhow::bail;
+use anyhow::{anyhow, bail};
 use chrono::{Local, Utc};
 use tracing::{debug, info};
 
@@ -9,6 +12,30 @@ use crate::{
     model::{Message, ModelProvider},
     tool::ToolRegistry,
 };
+
+/// 一轮智能体任务的资源限制。
+///
+/// 单独暴露配置，测试可以使用毫秒级限制，不必等待真实生产超时。
+#[derive(Clone, Copy, Debug)]
+pub struct AgentLimits {
+    pub max_steps: usize,
+    pub max_context_chars: usize,
+    pub model_timeout: Duration,
+    pub tool_timeout: Duration,
+    pub total_timeout: Duration,
+}
+
+impl Default for AgentLimits {
+    fn default() -> Self {
+        Self {
+            max_steps: 8,
+            max_context_chars: 24_000,
+            model_timeout: Duration::from_secs(45),
+            tool_timeout: Duration::from_secs(10),
+            total_timeout: Duration::from_secs(120),
+        }
+    }
+}
 
 /// 为一次模型请求创建临时时间上下文。
 ///
@@ -31,32 +58,56 @@ fn runtime_time_message() -> Message {
     )
 }
 
-/// 驱动“模型 → 工具 → 模型”的状态循环。
-///
-/// 该函数不处理终端输入，也不知道底层模型使用什么 HTTP 协议。
+/// 使用默认限制运行一轮智能体任务。
 pub async fn run_agent<P: ModelProvider>(
     provider: &mut P,
     messages: &mut Vec<Message>,
-    tools: &ToolRegistry,
+    tools: &Arc<ToolRegistry>,
 ) -> anyhow::Result<String> {
-    // 防止模型反复请求工具，导致任务无法结束。
-    const MAX_STEPS: usize = 8;
-    // 上下文预算限制。
-    const MAX_CONTEXT_CHARS: usize = 24_000;
+    run_agent_with_limits(provider, messages, tools, AgentLimits::default()).await
+}
 
-    // 本轮任务期间注册表不变，因此不需要每一步重新构造声明。
+/// 使用指定限制运行任务。
+///
+/// 总超时通过丢弃内部 future 取消后续异步等待；已经 spawn_blocking 的
+/// 同步工具无法被安全强杀，因此只停止等待，不宣称底层操作已经终止。
+pub async fn run_agent_with_limits<P: ModelProvider>(
+    provider: &mut P,
+    messages: &mut Vec<Message>,
+    tools: &Arc<ToolRegistry>,
+    limits: AgentLimits,
+) -> anyhow::Result<String> {
+    match tokio::time::timeout(
+        limits.total_timeout,
+        run_agent_inner(provider, messages, tools, limits),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => Err(anyhow!("整轮任务超过总时间限制 {:?}", limits.total_timeout)),
+    }
+}
+
+/// 驱动“模型 → 工具 → 模型”的状态循环。
+async fn run_agent_inner<P: ModelProvider>(
+    provider: &mut P,
+    messages: &mut Vec<Message>,
+    tools: &Arc<ToolRegistry>,
+    limits: AgentLimits,
+) -> anyhow::Result<String> {
     let definitions = tools.definitions();
     let run_started = Instant::now();
 
-    for step in 1..=MAX_STEPS {
+    for step in 1..=limits.max_steps {
         debug!(
             step,
-            max_steps = MAX_STEPS,
+            max_steps = limits.max_steps,
             history_len = messages.len(),
             "开始一轮模型推理"
         );
 
-        let mut request_messages = build_context(messages, MAX_CONTEXT_CHARS);
+        let mut request_messages = build_context(messages, limits.max_context_chars);
+
         // 当前程序保证第一条是持久化的系统提示。
         // 动态时间放在它后面，仅存在于本次请求视图中。
         request_messages.insert(1, runtime_time_message());
@@ -64,13 +115,21 @@ pub async fn run_agent<P: ModelProvider>(
         debug!(
             full_history_messages = messages.len(),
             request_messages = request_messages.len(),
-            max_context_chars = MAX_CONTEXT_CHARS,
+            max_context_chars = limits.max_context_chars,
             "模型请求上下文构造完成"
         );
 
         let model_started = Instant::now();
 
-        let result = provider.complete(&request_messages, &definitions).await;
+        let result = match tokio::time::timeout(
+            limits.model_timeout,
+            provider.complete(&request_messages, &definitions),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => Err(anyhow!("模型请求超过时间限制 {:?}", limits.model_timeout)),
+        };
 
         debug!(
             step,
@@ -102,9 +161,29 @@ pub async fn run_agent<P: ModelProvider>(
                 );
 
                 let tool_started = Instant::now();
-                let output = tools.execute(&call);
+                let registry = Arc::clone(tools);
+                let pending_call = call.clone();
 
-                // 只记录结果长度，不打印可能敏感的文件内容。
+                // 文件系统操作是同步的，放进 blocking 线程池，避免阻塞异步 worker。
+                let task = tokio::task::spawn_blocking(move || registry.execute(&pending_call));
+
+                let output = match tokio::time::timeout(limits.tool_timeout, task).await {
+                    Ok(Ok(output)) => output,
+                    Ok(Err(error)) => format!("工具执行失败：异步任务错误：{error}"),
+                    Err(_) => {
+                        debug!(
+                            call_id = %call.id,
+                            tool = %call.function.name,
+                            "工具等待超时；同步底层操作可能继续运行"
+                        );
+
+                        format!(
+                            "工具执行超时：超过 {:?}；宿主已停止等待",
+                            limits.tool_timeout
+                        )
+                    }
+                };
+
                 debug!(
                     call_id = %call.id,
                     elapsed_ms = tool_started.elapsed().as_millis(),
@@ -116,10 +195,6 @@ pub async fn run_agent<P: ModelProvider>(
             }
 
             debug!("工具结果已写入历史，重新请求模型");
-
-            // 工具结果不是最终答案，需要让模型继续处理。
-            // 下一次循环会重新调用 runtime_time_message()，
-            // 因此模型看到的是新一轮请求的时间，而不是首轮旧时间。
             continue;
         }
 
@@ -141,7 +216,7 @@ pub async fn run_agent<P: ModelProvider>(
         bail!("模型返回了无法处理的消息");
     }
 
-    bail!("智能体达到最大执行步数：{MAX_STEPS}")
+    bail!("智能体达到最大执行步数：{}", limits.max_steps)
 }
 
 #[cfg(test)]
@@ -153,7 +228,7 @@ mod tests {
     use super::*;
     use crate::{
         model::{AssistantMessage, FunctionCall, ToolCall, ToolDefinition},
-        tool::ReadFileTool,
+        tool::{ReadFileTool, Tool},
     };
 
     /// 按预设顺序返回模型响应，并记录每次收到的消息历史。
@@ -185,6 +260,39 @@ mod tests {
         }
     }
 
+    struct PendingProvider;
+
+    impl ModelProvider for PendingProvider {
+        async fn complete(
+            &mut self,
+            _messages: &[Message],
+            _tools: &[ToolDefinition],
+        ) -> anyhow::Result<AssistantMessage> {
+            std::future::pending().await
+        }
+    }
+
+    struct SlowTool;
+
+    impl Tool for SlowTool {
+        fn name(&self) -> &'static str {
+            "slow_tool"
+        }
+
+        fn description(&self) -> &'static str {
+            "测试工具超时"
+        }
+
+        fn parameters(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object"})
+        }
+
+        fn execute(&self, _arguments: &str) -> anyhow::Result<String> {
+            std::thread::sleep(Duration::from_millis(50));
+            Ok("完成".to_owned())
+        }
+    }
+
     fn text_reply(content: &str) -> AssistantMessage {
         AssistantMessage {
             content: Some(content.to_owned()),
@@ -195,7 +303,6 @@ mod tests {
     #[tokio::test]
     async fn agent_executes_tool_and_returns_final_answer() -> anyhow::Result<()> {
         let provider_replies = vec![
-            // 第一次响应：模型要求读取 Cargo.toml。
             AssistantMessage {
                 content: None,
                 tool_calls: Some(vec![ToolCall {
@@ -206,7 +313,6 @@ mod tests {
                     },
                 }]),
             },
-            // 第二次响应：模型根据工具结果给出最终回答。
             text_reply("已经读取 Cargo.toml"),
         ];
 
@@ -215,15 +321,15 @@ mod tests {
             Message::text("system", "测试系统规则"),
             Message::text("user", "请读取 Cargo.toml"),
         ];
-        let mut tools = ToolRegistry::new();
-        tools.register(ReadFileTool)?;
+        let mut registry = ToolRegistry::new();
+        registry.register(ReadFileTool)?;
+        let tools = Arc::new(registry);
 
         let answer = run_agent(&mut provider, &mut messages, &tools).await?;
 
         assert_eq!(answer, "已经读取 Cargo.toml");
         assert_eq!(provider.requests.len(), 2);
 
-        // 第一次请求只有用户问题。
         assert_eq!(provider.requests[0].len(), 3);
         assert_eq!(provider.requests[0][0].role, "system");
         assert_eq!(provider.requests[0][1].role, "system");
@@ -236,7 +342,6 @@ mod tests {
 
         assert!(time_context.contains("now="));
 
-        // 第二次请求增加了 assistant 工具请求和 tool 结果。
         assert_eq!(provider.requests[1].len(), 5);
         assert_eq!(provider.requests[1][3].role, "assistant");
         assert_eq!(provider.requests[1][4].role, "tool");
@@ -252,7 +357,6 @@ mod tests {
             .expect("工具消息应该包含文件内容");
 
         assert!(tool_content.contains("[package]"));
-
         assert_eq!(messages.last().unwrap().role, "assistant");
         assert_eq!(
             messages.last().unwrap().content.as_deref(),
@@ -261,6 +365,69 @@ mod tests {
         assert_eq!(tools.len(), 1);
         assert_eq!(tools.definitions().len(), 1);
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn model_request_has_an_independent_timeout() {
+        let mut provider = PendingProvider;
+        let mut messages = vec![
+            Message::text("system", "测试系统规则"),
+            Message::text("user", "等待模型"),
+        ];
+        let tools = Arc::new(ToolRegistry::new());
+        let limits = AgentLimits {
+            model_timeout: Duration::from_millis(5),
+            total_timeout: Duration::from_secs(1),
+            ..AgentLimits::default()
+        };
+
+        let error = run_agent_with_limits(&mut provider, &mut messages, &tools, limits)
+            .await
+            .unwrap_err();
+
+        assert!(error.to_string().contains("模型请求超过时间限制"));
+    }
+
+    #[tokio::test]
+    async fn tool_timeout_becomes_a_tool_result() -> anyhow::Result<()> {
+        let mut provider = MockProvider::new(vec![
+            AssistantMessage {
+                content: None,
+                tool_calls: Some(vec![ToolCall {
+                    id: "call_slow".to_owned(),
+                    function: FunctionCall {
+                        name: "slow_tool".to_owned(),
+                        arguments: "{}".to_owned(),
+                    },
+                }]),
+            },
+            text_reply("已处理工具超时"),
+        ]);
+
+        let mut messages = vec![
+            Message::text("system", "测试系统规则"),
+            Message::text("user", "调用慢工具"),
+        ];
+        let mut registry = ToolRegistry::new();
+        registry.register(SlowTool)?;
+        let tools = Arc::new(registry);
+        let limits = AgentLimits {
+            tool_timeout: Duration::from_millis(1),
+            total_timeout: Duration::from_secs(1),
+            ..AgentLimits::default()
+        };
+
+        let answer = run_agent_with_limits(&mut provider, &mut messages, &tools, limits).await?;
+
+        assert_eq!(answer, "已处理工具超时");
+
+        let tool_result = provider.requests[1][4]
+            .content
+            .as_deref()
+            .expect("超时后仍应写回工具结果");
+
+        assert!(tool_result.contains("工具执行超时"));
         Ok(())
     }
 }

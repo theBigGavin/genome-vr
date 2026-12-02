@@ -9,6 +9,7 @@ use std::{
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
@@ -51,6 +52,9 @@ async fn main() -> anyhow::Result<()> {
     let mut tools = ToolRegistry::new();
     tools.register(ReadFileTool)?;
     tools.register(ListDirTool)?;
+
+    // spawn_blocking 执行工具时需要共享注册表，并保证其生命周期足够长。
+    let tools = Arc::new(tools);
 
     fs::create_dir_all(SESSION_DIR).context("无法创建会话目录")?;
 
@@ -151,7 +155,20 @@ async fn main() -> anyhow::Result<()> {
         let checkpoint = session.messages().len();
         session.messages_mut().push(Message::text("user", text));
 
-        match run_agent(&mut provider, session.messages_mut(), &tools).await {
+        // 运行期间 Ctrl-C 只取消本轮任务，不直接退出整个 CLI。
+        // 丢弃 run_agent future 会取消正在等待的 reqwest 请求；
+        // 已经运行中的同步 blocking 工具仍可能执行到结束。
+        let result = tokio::select! {
+            result = run_agent(&mut provider, session.messages_mut(), &tools) => result,
+            signal = tokio::signal::ctrl_c() => {
+                match signal {
+                    Ok(()) => Err(anyhow::anyhow!("用户通过 Ctrl-C 取消了本轮任务")),
+                    Err(error) => Err(anyhow::anyhow!("无法监听 Ctrl-C：{error}")),
+                }
+            }
+        };
+
+        match result {
             Ok(answer) => {
                 if let Err(error) = session.commit_or_rollback(checkpoint) {
                     // 回答仍然展示给用户，但本轮历史未保留，避免内存领先于磁盘。
