@@ -180,8 +180,10 @@ impl<P: ModelProvider> Orchestrator<P> {
         messages.push(user);
 
         let work_item = start_work_item(&mut self.store, lane_id, input)?;
+        // Worker 回答先交给主 Agent 验收，不直接向用户流式展示。
         let result =
-            run_agent_with_events(&mut self.provider, &mut messages, &self.tools, on_text).await;
+            run_agent_with_events(&mut self.provider, &mut messages, &self.tools, &mut |_| {})
+                .await;
 
         let answer = match result {
             Ok(answer) => answer,
@@ -230,13 +232,96 @@ impl<P: ModelProvider> Orchestrator<P> {
             return Err(error);
         }
 
-        let summary = answer.chars().take(500).collect::<String>();
+        let used_tools = messages[checkpoint + 1..].iter().any(|message| {
+            message
+                .tool_calls
+                .as_ref()
+                .is_some_and(|calls| !calls.is_empty())
+        });
+
+        let final_answer = if used_tools {
+            self.verify_lane_result(lane_id, input, &work_item, &answer, on_text)
+                .await
+        } else {
+            on_text(&answer);
+            answer
+        };
+
+        let summary = final_answer.chars().take(500).collect::<String>();
         if let Err(error) = self.store.update_lane_summary(lane_id, &summary) {
             // 工作已完成，摘要只是索引优化，不能把真实成功反转为失败。
             warn!(error = %format!("{error:#}"), "Lane 摘要更新失败");
         }
 
-        Ok(answer)
+        Ok(final_answer)
+    }
+
+    async fn verify_lane_result(
+        &mut self,
+        lane_id: &str,
+        input: &str,
+        work_item: &WorkItem,
+        worker_answer: &str,
+        on_text: &mut dyn FnMut(&str),
+    ) -> String {
+        let verification = async {
+            let completed = self.store.work_item(&work_item.id)?;
+            if completed.status != WorkStatus::Succeeded {
+                bail!("工作单尚未成功完成，不能验收");
+            }
+
+            let evidence = self.store.evidence_for_work_item(&work_item.id)?;
+            let evidence_json = evidence
+                .iter()
+                .map(|record| {
+                    serde_json::json!({
+                        "kind": record.kind,
+                        "artifact_location": record.artifact_location,
+                        "content_hash": record.content_hash,
+                        "description": record.description,
+                    })
+                })
+                .collect::<Vec<_>>();
+
+            let messages = vec![
+                Message::text(
+                    "system",
+                    "你是主 Agent，负责验收 Lane 结果。根据用户目标、Worker 回答、\
+                     工作单和 Evidence 给出最终回答。测试通过、文件修改等声明必须有相应证据；\
+                     证据不足时明确指出，不得补写不存在的结果。保持简洁。",
+                ),
+                Message::text(
+                    "user",
+                    serde_json::json!({
+                        "lane_id": lane_id,
+                        "user_input": input,
+                        "worker_answer": worker_answer,
+                        "work_status": completed.status.as_str(),
+                        "work_result": completed.result,
+                        "evidence": evidence_json,
+                    })
+                    .to_string(),
+                ),
+            ];
+
+            let reply = self
+                .provider
+                .complete_streaming(&messages, &[], on_text)
+                .await?;
+            reply.content.context("主 Agent 验收没有返回文本")
+        }
+        .await;
+
+        match verification {
+            Ok(answer) => answer,
+            Err(error) => {
+                warn!(error = %format!("{error:#}"), "主 Agent 验收失败，返回明确标记的原始结果");
+                let fallback =
+                    format!("{worker_answer}\n\n（主 Agent 复核不可用，以上结果未经二次验收。）");
+                on_text(&fallback);
+                fallback
+            }
+        }
     }
 }
 
@@ -430,6 +515,10 @@ mod tests {
                     content: Some("已读取并分析 Cargo.toml".to_owned()),
                     tool_calls: None,
                 },
+                AssistantMessage {
+                    content: Some("主 Agent 已依据 Evidence 复核读取结果".to_owned()),
+                    tool_calls: None,
+                },
             ]),
             continue_lane: None,
         };
@@ -438,7 +527,7 @@ mod tests {
         let mut orchestrator = Orchestrator::with_tools(provider, store, Arc::new(registry));
 
         let result = orchestrator.handle("读取 Cargo.toml 并总结").await?;
-        assert_eq!(result.answer, "已读取并分析 Cargo.toml");
+        assert_eq!(result.answer, "主 Agent 已依据 Evidence 复核读取结果");
 
         let messages = orchestrator
             .store
