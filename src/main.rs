@@ -1,5 +1,6 @@
 mod agent;
 mod config;
+mod context;
 mod model;
 mod tool;
 

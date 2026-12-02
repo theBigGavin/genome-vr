@@ -2,6 +2,7 @@ use anyhow::bail;
 use tracing::{debug, info};
 
 use crate::{
+    context::build_context,
     model::{Message, ModelProvider},
     tool::ToolRegistry,
 };
@@ -16,6 +17,8 @@ pub async fn run_agent<P: ModelProvider>(
 ) -> anyhow::Result<String> {
     // 防止模型反复请求工具，导致任务无法结束。
     const MAX_STEPS: usize = 8;
+    // 上下文预算限制。
+    const MAX_CONTEXT_CHARS: usize = 24_000;
 
     // 本轮任务期间注册表不变，因此不需要每一步重新构造声明。
     let definitions = tools.definitions();
@@ -28,7 +31,16 @@ pub async fn run_agent<P: ModelProvider>(
             "开始一轮模型推理"
         );
 
-        let reply = provider.complete(messages, &definitions).await?;
+        let request_messages = build_context(messages, MAX_CONTEXT_CHARS);
+
+        debug!(
+            full_history_messages = messages.len(),
+            request_messages = request_messages.len(),
+            max_context_chars = MAX_CONTEXT_CHARS,
+            "模型请求上下文构造完成"
+        );
+
+        let reply = provider.complete(&request_messages, &definitions).await?;
 
         if let Some(calls) = reply.tool_calls.filter(|calls| !calls.is_empty()) {
             debug!(tool_call_count = calls.len(), "模型请求执行工具");

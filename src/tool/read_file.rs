@@ -1,10 +1,10 @@
-use std::{ fs, path::Path };
+use std::{fs, path::Path};
 
-use anyhow::{ Context, bail };
+use anyhow::{Context, bail};
 use serde::Deserialize;
 use tracing::debug;
 
-use super::{ Tool, path::resolve_existing };
+use super::{Tool, path::resolve_existing};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -56,9 +56,8 @@ fn execute_read_file(arguments: &str) -> anyhow::Result<String> {
 /// 单独接收 root 主要是为了测试：测试可以传入独立临时目录，
 /// 不需要修改进程级当前目录。
 fn execute_read_file_at(root: &Path, arguments: &str) -> anyhow::Result<String> {
-    let args: ReadFileArgs = serde_json
-        ::from_str(arguments)
-        .context("read_file 的参数不是有效 JSON")?;
+    let args: ReadFileArgs =
+        serde_json::from_str(arguments).context("read_file 的参数不是有效 JSON")?;
 
     debug!(
         requested_path = %args.path,
