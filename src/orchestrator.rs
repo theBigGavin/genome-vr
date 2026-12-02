@@ -105,7 +105,7 @@ impl<P: ModelProvider> Orchestrator<P> {
     }
 
     async fn route(&mut self, input: &str) -> anyhow::Result<RouteDecision> {
-        let lanes = self.store.list_lanes()?;
+        let lanes = self.store.ensure_fresh_lane_summaries()?;
         debug!(
             input_chars = input.chars().count(),
             available_lanes = lanes.len(),

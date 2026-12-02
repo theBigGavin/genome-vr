@@ -597,6 +597,47 @@ impl WorkStore {
         Ok(summary)
     }
 
+    /// 返回可供路由使用的 Lane 索引，过期摘要先重建，失败则降级为空。
+    pub fn ensure_fresh_lane_summaries(&mut self) -> anyhow::Result<Vec<LaneInfo>> {
+        let mut lanes = self.list_lanes()?;
+
+        for lane in &mut lanes {
+            if lane.summary.is_none() {
+                continue;
+            }
+
+            let messages = self.lane_messages(&lane.id)?;
+            let source_hash = hash_lane_messages(&messages)?;
+            let fresh = self
+                .derived_summary_status(&lane.id)?
+                .is_some_and(|status| {
+                    status.covered_messages == messages.len() && status.source_hash == source_hash
+                });
+
+            if fresh {
+                continue;
+            }
+
+            debug!(lane_id = %lane.id, "Lane 摘要来源已变化，需要重建");
+
+            match self.rebuild_lane_summary(&lane.id) {
+                Ok(summary) => lane.summary = Some(summary),
+                Err(error) => {
+                    // 路由仍可使用 objective，但不能把旧摘要当作当前事实。
+                    tracing::warn!(
+                        lane_id = %lane.id,
+                        error = %format!("{error:#}"),
+                        "Lane 摘要重建失败，路由将不使用该摘要"
+                    );
+                    self.delete_derived_lane_summary(&lane.id)?;
+                    lane.summary = None;
+                }
+            }
+        }
+
+        Ok(lanes)
+    }
+
     pub fn lane_work_items(&self, lane_id: &str) -> anyhow::Result<Vec<WorkItem>> {
         let mut statement = self.connection.prepare(
             "SELECT id, lane_id, kind, status, input_json, result_json,
@@ -846,6 +887,28 @@ mod tests {
         let after = store.derived_summary_status(&lane.id)?.unwrap();
         assert_eq!(after.source_hash, before.source_hash);
         assert_eq!(after.covered_messages, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn changed_history_invalidates_and_rebuilds_summary_before_routing() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut store = WorkStore::open(&directory.path().join("work.db"))?;
+        let lane = store.create_lane("验证摘要新鲜度")?;
+        store.append_lane_message(&lane.id, &Message::text("user", "旧目标"))?;
+        store.append_lane_message(&lane.id, &Message::text("assistant", "旧结果"))?;
+        store.update_lane_summary(&lane.id, "旧结果")?;
+        let old_hash = store.derived_summary_status(&lane.id)?.unwrap().source_hash;
+
+        // 原始历史发生变化，但没有手动更新派生摘要。
+        store.append_lane_message(&lane.id, &Message::text("assistant", "新结果"))?;
+
+        let lanes = store.ensure_fresh_lane_summaries()?;
+        assert_eq!(lanes[0].summary.as_deref(), Some("新结果"));
+
+        let status = store.derived_summary_status(&lane.id)?.unwrap();
+        assert_eq!(status.covered_messages, 3);
+        assert_ne!(status.source_hash, old_hash);
         Ok(())
     }
 }
