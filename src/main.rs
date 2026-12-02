@@ -1,4 +1,4 @@
-use std::{ fs, io::{ self, Write }, time::Duration };
+use std::{ fs, io::{ self, Write }, path::Path, time::Duration };
 
 use anyhow::{ bail, Context };
 use serde::{ Deserialize, Serialize };
@@ -112,22 +112,23 @@ struct ReadFileArgs {
 }
 
 fn execute_read_file(arguments: &str) -> anyhow::Result<String> {
+    let root = std::env::current_dir().context("无法获取当前目录")?;
+
+    execute_read_file_at(&root, arguments)
+}
+
+fn execute_read_file_at(root: &Path, arguments: &str) -> anyhow::Result<String> {
     let args: ReadFileArgs = serde_json
         ::from_str(arguments)
         .context("read_file 的参数不是有效 JSON")?;
 
-    let root = std::env
-        ::current_dir()
-        .context("无法获取当前目录")?
-        .canonicalize()
-        .context("无法解析当前目录")?;
+    let root = root.canonicalize().context("无法解析工具根目录")?;
 
     let path = root
         .join(&args.path)
         .canonicalize()
         .with_context(|| format!("无法找到文件：{}", args.path))?;
 
-    // 同时阻止 ../ 路径逃逸和指向目录外的符号链接。
     if !path.starts_with(&root) {
         bail!("禁止读取当前项目目录之外的文件");
     }
@@ -311,4 +312,74 @@ async fn chat(
     }
 
     Ok(reply)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    // 正常文件能够读取，防止安全校验误伤正常功能。
+    fn reads_file_inside_root() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        fs::write(directory.path().join("note.txt"), "hello rust")?;
+
+        let content = execute_read_file_at(directory.path(), r#"{"path":"note.txt"}"#)?;
+
+        assert_eq!(content, "hello rust");
+        Ok(())
+    }
+
+    #[test]
+    // 即使模型生成错误类型，Rust 也不会执行错误操作。
+    fn rejects_invalid_arguments() {
+        let error = execute_read_file_at(Path::new("."), r#"{"path":123}"#).unwrap_err();
+
+        assert!(format!("{error:#}").contains("参数不是有效 JSON"));
+    }
+
+    #[test]
+    // ../ 不能读取项目外文件。
+    fn rejects_parent_directory_escape() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().join("project");
+
+        fs::create_dir(&root)?;
+        fs::write(directory.path().join("secret.txt"), "outside content")?;
+
+        let error = execute_read_file_at(&root, r#"{"path":"../secret.txt"}"#).unwrap_err();
+
+        assert!(error.to_string().contains("禁止读取当前项目目录之外"));
+
+        Ok(())
+    }
+
+    #[test]
+    // 工具不会把超大文件一次性送入内存和模型上下文。
+    fn rejects_large_files() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("large.txt");
+
+        fs::write(&path, vec![b'a'; 64 * 1024 + 1])?;
+
+        let error = execute_read_file_at(directory.path(), r#"{"path":"large.txt"}"#).unwrap_err();
+
+        assert!(error.to_string().contains("超过 64 KiB"));
+        Ok(())
+    }
+
+    #[test]
+    // 工具结果消息符合协议，并保留调用 ID。
+    fn tool_result_preserves_call_id() -> anyhow::Result<()> {
+        let message = Message::tool_result("call_123".to_owned(), "file content".to_owned());
+
+        let value = serde_json::to_value(message)?;
+
+        assert_eq!(value["role"], "tool");
+        assert_eq!(value["tool_call_id"], "call_123");
+        assert_eq!(value["content"], "file content");
+        assert!(value.get("tool_calls").is_none());
+
+        Ok(())
+    }
 }
