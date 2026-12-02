@@ -481,6 +481,62 @@ impl WorkStore {
         Ok(())
     }
 
+    pub fn lane_work_items(&self, lane_id: &str) -> anyhow::Result<Vec<WorkItem>> {
+        let mut statement = self.connection.prepare(
+            "SELECT id, lane_id, kind, status, input_json, result_json,
+                    assigned_worker, lease_expires_at, attempt, version, created_at, updated_at
+             FROM work_items WHERE lane_id = ?1 ORDER BY created_at",
+        )?;
+
+        let items = statement
+            .query_map([lane_id], row_to_work_item)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(items)
+    }
+
+    pub fn evidence_for_work_item(
+        &self,
+        work_item_id: &str,
+    ) -> anyhow::Result<Vec<EvidenceRecord>> {
+        let mut statement = self.connection.prepare(
+            "SELECT id, work_item_id, kind, artifact_location, content_hash, description, created_at
+             FROM evidence WHERE work_item_id = ?1 ORDER BY created_at",
+        )?;
+
+        let records = statement
+            .query_map([work_item_id], |row| {
+                let created_at = row.get::<_, String>(6)?;
+                let created_at = DateTime::parse_from_rfc3339(&created_at).map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        6,
+                        rusqlite::types::Type::Text,
+                        Box::new(error),
+                    )
+                })?;
+
+                Ok(EvidenceRecord {
+                    id: row.get(0)?,
+                    work_item_id: row.get(1)?,
+                    kind: row.get(2)?,
+                    artifact_location: row.get(3)?,
+                    content_hash: row.get(4)?,
+                    description: row.get(5)?,
+                    created_at: created_at.with_timezone(&Utc),
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        Ok(records)
+    }
+
+    pub fn delete_evidence_for_work_item(&self, work_item_id: &str) -> anyhow::Result<()> {
+        self.connection.execute(
+            "DELETE FROM evidence WHERE work_item_id = ?1",
+            [work_item_id],
+        )?;
+        Ok(())
+    }
+
     pub fn work_item(&self, id: &str) -> anyhow::Result<WorkItem> {
         query_work_item(&self.connection, id)?.with_context(|| format!("工作单不存在：{id}"))
     }

@@ -2,12 +2,14 @@ use std::sync::Arc;
 
 use anyhow::{Context, bail};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use tracing::warn;
 
 use crate::{
     agent::run_agent_with_events,
     model::{Message, ModelProvider},
     tool::ToolRegistry,
-    work::WorkStore,
+    work::{WorkItem, WorkStatus, WorkStore},
 };
 
 /// 主 Agent 的内部路由选择，不要求用户理解或管理 Lane。
@@ -177,28 +179,116 @@ impl<P: ModelProvider> Orchestrator<P> {
         self.store.append_lane_message(lane_id, &user)?;
         messages.push(user);
 
+        let work_item = start_work_item(&mut self.store, lane_id, input)?;
         let result =
             run_agent_with_events(&mut self.provider, &mut messages, &self.tools, on_text).await;
 
         let answer = match result {
             Ok(answer) => answer,
             Err(error) => {
+                self.store.transition_work_item(
+                    &work_item.id,
+                    work_item.version,
+                    WorkStatus::Failed,
+                )?;
                 self.store
                     .truncate_lane_messages(lane_id, persisted_checkpoint)?;
                 return Err(error);
             }
         };
 
-        // run_agent 只修改内存；成功后把完整工具链和最终回答一次性写入 Lane。
-        for message in &messages[checkpoint + 1..] {
-            self.store.append_lane_message(lane_id, message)?;
+        let finalized = (|| -> anyhow::Result<()> {
+            // 先保存完整工具链，再登记指向这些消息的证据。
+            for message in &messages[checkpoint + 1..] {
+                self.store.append_lane_message(lane_id, message)?;
+            }
+
+            record_turn_evidence(
+                &self.store,
+                &work_item,
+                lane_id,
+                &messages[checkpoint + 1..],
+            )?;
+
+            self.store.complete_work_item(
+                &work_item.id,
+                work_item.version,
+                serde_json::json!({"answer": answer}),
+            )?;
+            Ok(())
+        })();
+
+        if let Err(error) = finalized {
+            self.store.delete_evidence_for_work_item(&work_item.id)?;
+            let _ = self.store.transition_work_item(
+                &work_item.id,
+                work_item.version,
+                WorkStatus::Failed,
+            );
+            self.store
+                .truncate_lane_messages(lane_id, persisted_checkpoint)?;
+            return Err(error);
         }
 
         let summary = answer.chars().take(500).collect::<String>();
-        self.store.update_lane_summary(lane_id, &summary)?;
+        if let Err(error) = self.store.update_lane_summary(lane_id, &summary) {
+            // 工作已完成，摘要只是索引优化，不能把真实成功反转为失败。
+            warn!(error = %format!("{error:#}"), "Lane 摘要更新失败");
+        }
 
         Ok(answer)
     }
+}
+
+fn start_work_item(store: &mut WorkStore, lane_id: &str, input: &str) -> anyhow::Result<WorkItem> {
+    let item =
+        store.create_work_item(lane_id, "agent_turn", serde_json::json!({"input": input}))?;
+    store.transition_work_item(&item.id, item.version, WorkStatus::Ready)?;
+
+    store
+        .claim_next("lane-executor", std::time::Duration::from_secs(300))?
+        .context("Lane 工作单无法领取")
+}
+
+/// 从已经完成的合法消息链中提取工具结果，避免采用模型自述作为证据。
+fn record_turn_evidence(
+    store: &WorkStore,
+    work_item: &WorkItem,
+    lane_id: &str,
+    messages: &[Message],
+) -> anyhow::Result<()> {
+    for (index, message) in messages.iter().enumerate() {
+        let Some(calls) = &message.tool_calls else {
+            continue;
+        };
+
+        for call in calls {
+            let output = messages[index + 1..]
+                .iter()
+                .find(|candidate| {
+                    candidate.role == "tool"
+                        && candidate.tool_call_id.as_deref() == Some(call.id.as_str())
+                })
+                .and_then(|message| message.content.as_deref())
+                .with_context(|| format!("工具调用缺少结果：{}", call.id))?;
+
+            let digest = Sha256::digest(output.as_bytes());
+            store.add_evidence(
+                &work_item.id,
+                "tool_result",
+                &format!("lane://{lane_id}/tool/{}", call.id),
+                &format!("sha256:{}", hex::encode(digest)),
+                &format!(
+                    "工具 {} 返回 {} 字节；参数：{}",
+                    call.function.name,
+                    output.len(),
+                    call.function.arguments
+                ),
+            )?;
+        }
+    }
+
+    Ok(())
 }
 
 fn parse_route(content: &str) -> anyhow::Result<RouteDecision> {
@@ -367,6 +457,19 @@ mod tests {
                 .unwrap()
                 .contains("[package]")
         );
+
+        let lane_id = result.lane_id.as_deref().unwrap();
+        let work_items = orchestrator.store.lane_work_items(lane_id)?;
+        assert_eq!(work_items.len(), 1);
+        assert_eq!(work_items[0].status, WorkStatus::Succeeded);
+
+        let evidence = orchestrator
+            .store
+            .evidence_for_work_item(&work_items[0].id)?;
+        assert_eq!(evidence.len(), 1);
+        assert_eq!(evidence[0].kind, "tool_result");
+        assert!(evidence[0].content_hash.starts_with("sha256:"));
+        assert!(evidence[0].artifact_location.contains("call_lane_read"));
         Ok(())
     }
 }
