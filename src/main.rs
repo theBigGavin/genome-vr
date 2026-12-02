@@ -19,7 +19,7 @@ use chrono::Utc;
 use config::Config;
 use model::{HttpProvider, Message};
 use session::Session;
-use tool::{ListDirTool, ReadFileTool, SearchTextTool, ToolRegistry};
+use tool::{ListDirTool, ReadFileTool, SearchTextTool, ToolRegistry, WriteApprover, WriteFileTool};
 use tracing::{error, info, warn};
 
 const SESSION_DIR: &str = "sessions";
@@ -29,6 +29,45 @@ const SYSTEM_PROMPT: &str = "你是一个简洁、准确的编程助手。\
      需要了解项目时，优先使用可用工具获取真实信息，不要猜测文件内容。\
      工具尚未返回结果时，不要声称已经读取或查看。\
      如果工具执行失败，说明原因并选择合理的替代方案。";
+
+/// 终端写入审批：只有用户完整输入 yes 才批准。
+struct CliWriteApprover;
+
+impl WriteApprover for CliWriteApprover {
+    fn approve(&self, path: &Path, existing: Option<&str>, new_content: &str) -> bool {
+        println!("\n模型请求写入文件：{}", path.display());
+        println!(
+            "原内容预览：\n{}",
+            write_preview(existing.unwrap_or("<新文件>"))
+        );
+        println!("新内容预览：\n{}", write_preview(new_content));
+        print!("输入 yes 批准写入，其他输入拒绝：");
+
+        if let Err(error) = io::stdout().flush() {
+            eprintln!("无法显示写入确认提示：{error}");
+            return false;
+        }
+
+        let mut answer = String::new();
+        match io::stdin().read_line(&mut answer) {
+            Ok(_) => answer.trim() == "yes",
+            Err(error) => {
+                eprintln!("读取写入确认失败：{error}");
+                false
+            }
+        }
+    }
+}
+
+fn write_preview(content: &str) -> String {
+    const MAX_PREVIEW_CHARS: usize = 1_200;
+
+    let mut preview = content.chars().take(MAX_PREVIEW_CHARS).collect::<String>();
+    if content.chars().count() > MAX_PREVIEW_CHARS {
+        preview.push_str("\n……预览已截断");
+    }
+    preview
+}
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -52,6 +91,10 @@ async fn main() -> anyhow::Result<()> {
     let mut tools = ToolRegistry::new();
     tools.register(ReadFileTool)?;
     tools.register(ListDirTool)?;
+    tools.register(WriteFileTool::new(
+        std::env::current_dir().context("无法获取项目根目录")?,
+        Arc::new(CliWriteApprover),
+    ))?;
 
     // 搜索是可选能力：未安装 rg 时禁用该工具，不影响其他功能。
     match SearchTextTool::detect() {

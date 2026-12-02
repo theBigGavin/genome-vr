@@ -37,3 +37,52 @@ pub(super) fn resolve_existing(root: &Path, requested: &str) -> anyhow::Result<P
 
     Ok(path)
 }
+
+/// 解析一个准备写入的目标路径。
+///
+/// 已存在目标必须解析后仍位于 root 内；新目标的父目录必须已经存在。
+/// 该函数不会自动创建目录，也不会跟随指向项目外的符号链接。
+pub(super) fn resolve_for_write(root: &Path, requested: &str) -> anyhow::Result<PathBuf> {
+    if requested.trim().is_empty() {
+        bail!("写入路径不能为空");
+    }
+
+    let root = root.canonicalize().context("无法解析工具根目录")?;
+    let candidate = root.join(requested);
+
+    if candidate.exists() {
+        let path = candidate
+            .canonicalize()
+            .with_context(|| format!("无法解析写入目标：{requested}"))?;
+
+        if !path.starts_with(&root) {
+            bail!("禁止写入当前项目目录之外的路径");
+        }
+
+        if !path.is_file() {
+            bail!("写入目标不是普通文件：{}", path.display());
+        }
+
+        return Ok(path);
+    }
+
+    let parent = candidate
+        .parent()
+        .context("写入目标缺少父目录")?
+        .canonicalize()
+        .with_context(|| format!("写入目标的父目录不存在：{requested}"))?;
+
+    if !parent.starts_with(&root) {
+        bail!("禁止写入当前项目目录之外的路径");
+    }
+
+    let file_name = candidate.file_name().context("写入目标缺少文件名")?;
+
+    debug!(
+        canonical_parent = %parent.display(),
+        requested_path = requested,
+        "新文件写入路径检查通过"
+    );
+
+    Ok(parent.join(file_name))
+}
