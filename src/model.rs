@@ -1,7 +1,8 @@
-use std::time::Duration;
+use std::{collections::BTreeMap, time::Duration};
 
 use anyhow::Context;
 use chrono::{DateTime, Utc};
+use futures_util::StreamExt;
 use reqwest::{StatusCode, header::RETRY_AFTER};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -9,15 +10,14 @@ use tracing::debug;
 
 use crate::config::Config;
 
-/// 发送给模型服务的 HTTP 请求体。
 #[derive(Serialize)]
 struct ChatRequest<'a> {
     model: &'a str,
     messages: Vec<Message>,
     tools: Vec<ToolDefinition>,
+    stream: bool,
 }
 
-/// 对话历史中的一条消息。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Message {
     pub role: String,
@@ -33,7 +33,6 @@ pub struct Message {
 }
 
 impl Message {
-    /// 构造 system、user 或普通 assistant 文本消息。
     pub fn text(role: &str, content: impl Into<String>) -> Self {
         Self {
             role: role.to_owned(),
@@ -43,7 +42,6 @@ impl Message {
         }
     }
 
-    /// 构造与 assistant 工具请求对应的执行结果。
     pub fn tool_result(tool_call_id: String, content: String) -> Self {
         Self {
             role: "tool".to_owned(),
@@ -54,7 +52,6 @@ impl Message {
     }
 }
 
-/// 发送给模型的一项工具声明。
 #[derive(Clone, Serialize)]
 pub struct ToolDefinition {
     #[serde(rename = "type")]
@@ -96,7 +93,6 @@ struct Choice {
     message: AssistantMessage,
 }
 
-/// 模型一次响应中的 assistant 消息。
 #[derive(Deserialize)]
 pub struct AssistantMessage {
     pub content: Option<String>,
@@ -112,23 +108,31 @@ pub struct ToolCall {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FunctionCall {
     pub name: String,
-
-    /// 包含 JSON 文本的字符串，还需要由工具模块再次解析。
     pub arguments: String,
 }
 
-/// 智能体依赖的模型能力。
 pub trait ModelProvider {
     async fn complete(
         &mut self,
         messages: &[Message],
         tools: &[ToolDefinition],
     ) -> anyhow::Result<AssistantMessage>;
+
+    /// 默认实现兼容不支持流式的假模型：完整文本作为一次增量回调。
+    async fn complete_streaming(
+        &mut self,
+        messages: &[Message],
+        tools: &[ToolDefinition],
+        on_text: &mut dyn FnMut(&str),
+    ) -> anyhow::Result<AssistantMessage> {
+        let reply = self.complete(messages, tools).await?;
+        if let Some(content) = reply.content.as_deref() {
+            on_text(content);
+        }
+        Ok(reply)
+    }
 }
 
-/// 可分类的模型调用错误。
-///
-/// 重试策略依据错误类型判断，而不是对所有错误盲目重试。
 #[derive(Debug, Error)]
 enum ModelError {
     #[error("模型请求超时：{0}")]
@@ -173,7 +177,6 @@ impl ModelError {
     }
 }
 
-/// HTTP 模型请求的重试限制。
 #[derive(Clone, Copy, Debug)]
 pub struct RetryPolicy {
     pub max_attempts: usize,
@@ -204,7 +207,6 @@ impl RetryPolicy {
     }
 }
 
-/// 通过 OpenAI 兼容 HTTP 接口调用模型。
 pub struct HttpProvider {
     client: reqwest::Client,
     config: Config,
@@ -225,6 +227,75 @@ impl HttpProvider {
         self.retry_policy = retry_policy;
         self
     }
+
+    async fn complete_inner(
+        &mut self,
+        messages: &[Message],
+        tools: &[ToolDefinition],
+        stream: bool,
+        on_text: &mut dyn FnMut(&str),
+    ) -> anyhow::Result<AssistantMessage> {
+        let max_attempts = self.retry_policy.max_attempts.max(1);
+
+        for attempt in 1..=max_attempts {
+            debug!(
+                attempt,
+                max_attempts,
+                stream,
+                message_count = messages.len(),
+                tool_count = tools.len(),
+                "开始向模型服务发送请求"
+            );
+
+            let mut emitted = false;
+            let result = chat(
+                &self.client,
+                &self.config.base_url,
+                &self.config.api_key,
+                &self.config.model,
+                messages,
+                tools,
+                stream,
+                &mut |text| {
+                    emitted = true;
+                    on_text(text);
+                },
+            )
+            .await;
+
+            match result {
+                Ok(reply) => {
+                    debug!(
+                        attempt,
+                        stream,
+                        has_text = reply.content.is_some(),
+                        tool_call_count = reply.tool_calls.as_ref().map_or(0, Vec::len),
+                        "模型响应解析完成"
+                    );
+                    return Ok(reply);
+                }
+                Err(error) => {
+                    // 已经显示的文本不能在后台重试时再输出一遍。
+                    let can_retry = attempt < max_attempts && error.is_retryable() && !emitted;
+
+                    if !can_retry {
+                        return Err(anyhow::Error::new(error));
+                    }
+
+                    let delay = self.retry_policy.delay_for(&error, attempt);
+                    debug!(
+                        attempt,
+                        delay_ms = delay.as_millis(),
+                        error = %error,
+                        "模型调用出现可重试错误，等待后重试"
+                    );
+                    tokio::time::sleep(delay).await;
+                }
+            }
+        }
+
+        unreachable!("重试循环至少执行一次")
+    }
 }
 
 impl ModelProvider for HttpProvider {
@@ -233,66 +304,22 @@ impl ModelProvider for HttpProvider {
         messages: &[Message],
         tools: &[ToolDefinition],
     ) -> anyhow::Result<AssistantMessage> {
-        let max_attempts = self.retry_policy.max_attempts.max(1);
-
-        for attempt in 1..=max_attempts {
-            debug!(
-                attempt,
-                max_attempts,
-                message_count = messages.len(),
-                tool_count = tools.len(),
-                "开始向模型服务发送请求"
-            );
-
-            match chat(
-                &self.client,
-                &self.config.base_url,
-                &self.config.api_key,
-                &self.config.model,
-                messages,
-                tools,
-            )
+        self.complete_inner(messages, tools, false, &mut |_| {})
             .await
-            {
-                Ok(reply) => {
-                    let tool_call_count = reply.tool_calls.as_ref().map_or(0, Vec::len);
+    }
 
-                    debug!(
-                        attempt,
-                        has_text = reply.content.is_some(),
-                        tool_call_count,
-                        "模型响应解析完成"
-                    );
-
-                    return Ok(reply);
-                }
-                Err(error) => {
-                    let can_retry = attempt < max_attempts && error.is_retryable();
-
-                    if !can_retry {
-                        return Err(anyhow::Error::new(error));
-                    }
-
-                    let delay = self.retry_policy.delay_for(&error, attempt);
-
-                    debug!(
-                        attempt,
-                        delay_ms = delay.as_millis(),
-                        error = %error,
-                        "模型调用出现可重试错误，等待后重试"
-                    );
-
-                    // Agent 外层总超时仍然覆盖这段 sleep。
-                    tokio::time::sleep(delay).await;
-                }
-            }
-        }
-
-        unreachable!("重试循环至少执行一次，并在最后一次返回结果或错误")
+    async fn complete_streaming(
+        &mut self,
+        messages: &[Message],
+        tools: &[ToolDefinition],
+        on_text: &mut dyn FnMut(&str),
+    ) -> anyhow::Result<AssistantMessage> {
+        self.complete_inner(messages, tools, true, on_text).await
     }
 }
 
-/// 发送一次非流式聊天请求，不修改历史，也不执行工具。
+// 这些参数分别属于连接、认证、协议和流式回调，合并只会增加无意义包装。
+#[allow(clippy::too_many_arguments)]
 async fn chat(
     client: &reqwest::Client,
     base_url: &str,
@@ -300,11 +327,14 @@ async fn chat(
     model: &str,
     messages: &[Message],
     tools: &[ToolDefinition],
+    stream: bool,
+    on_text: &mut dyn FnMut(&str),
 ) -> Result<AssistantMessage, ModelError> {
     let request = ChatRequest {
         model,
         messages: messages.to_vec(),
         tools: tools.to_vec(),
+        stream,
     };
 
     let tool_names: Vec<&str> = request
@@ -313,14 +343,9 @@ async fn chat(
         .map(|tool| tool.function.name)
         .collect();
 
-    debug!(
-        ?tool_names,
-        message_count = request.messages.len(),
-        "本次模型请求携带的工具"
-    );
+    debug!(?tool_names, stream, "本次模型请求配置");
 
     let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
-
     let response = client
         .post(url)
         .bearer_auth(api_key)
@@ -330,12 +355,16 @@ async fn chat(
         .map_err(classify_request_error)?;
 
     let status = response.status();
+    debug!(
+        %status,
+        content_type = ?response.headers().get(reqwest::header::CONTENT_TYPE),
+        stream,
+        "收到模型 HTTP 响应头"
+    );
 
     if !status.is_success() {
         let retry_after = parse_retry_after(response.headers());
         let text = response.text().await.map_err(ModelError::Transport)?;
-
-        // 错误响应只保留有限预览，避免服务端异常返回撑满日志。
         let body = text.chars().take(2_000).collect();
 
         return Err(ModelError::Http {
@@ -345,21 +374,184 @@ async fn chat(
         });
     }
 
-    let response: ChatResponse = response.json().await.map_err(ModelError::Decode)?;
+    if stream {
+        parse_stream(response, on_text).await
+    } else {
+        let response: ChatResponse = response.json().await.map_err(ModelError::Decode)?;
+        let reply = response
+            .choices
+            .into_iter()
+            .next()
+            .context("模型没有返回任何 choice")
+            .map_err(|error| ModelError::Protocol(error.to_string()))?
+            .message;
 
-    let reply = response
-        .choices
-        .into_iter()
-        .next()
-        .context("模型没有返回任何 choice")
-        .map_err(|error| ModelError::Protocol(error.to_string()))?
-        .message;
+        validate_reply(&reply)?;
+        if let Some(content) = reply.content.as_deref() {
+            on_text(content);
+        }
+        Ok(reply)
+    }
+}
 
+#[derive(Deserialize)]
+struct StreamChunk {
+    choices: Vec<StreamChoice>,
+}
+
+#[derive(Deserialize)]
+struct StreamChoice {
+    delta: StreamDelta,
+}
+
+#[derive(Deserialize)]
+struct StreamDelta {
+    content: Option<String>,
+    tool_calls: Option<Vec<StreamToolCall>>,
+}
+
+#[derive(Deserialize)]
+struct StreamToolCall {
+    index: usize,
+    id: Option<String>,
+    function: Option<StreamFunction>,
+}
+
+#[derive(Deserialize)]
+struct StreamFunction {
+    name: Option<String>,
+    arguments: Option<String>,
+}
+
+#[derive(Default)]
+struct ToolCallBuilder {
+    id: String,
+    name: String,
+    arguments: String,
+}
+
+async fn parse_stream(
+    response: reqwest::Response,
+    on_text: &mut dyn FnMut(&str),
+) -> Result<AssistantMessage, ModelError> {
+    let mut stream = response.bytes_stream();
+    let mut buffer = Vec::new();
+    let mut content = String::new();
+    let mut builders: BTreeMap<usize, ToolCallBuilder> = BTreeMap::new();
+    let mut done = false;
+
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(ModelError::Transport)?;
+        buffer.extend_from_slice(&chunk);
+
+        while let Some(newline) = buffer.iter().position(|byte| *byte == b'\n') {
+            let line = buffer.drain(..=newline).collect::<Vec<_>>();
+            if process_sse_line(&line, &mut content, &mut builders, on_text)? {
+                done = true;
+                break;
+            }
+        }
+
+        if done {
+            break;
+        }
+    }
+
+    if !done && !buffer.is_empty() {
+        process_sse_line(&buffer, &mut content, &mut builders, on_text)?;
+    }
+
+    let content = if content.is_empty() {
+        None
+    } else {
+        Some(content)
+    };
+    let tool_calls = if builders.is_empty() {
+        None
+    } else {
+        Some(
+            builders
+                .into_values()
+                .map(|call| ToolCall {
+                    id: call.id,
+                    function: FunctionCall {
+                        name: call.name,
+                        arguments: call.arguments,
+                    },
+                })
+                .collect(),
+        )
+    };
+
+    let reply = AssistantMessage {
+        content,
+        tool_calls,
+    };
+    validate_reply(&reply)?;
+    Ok(reply)
+}
+
+/// 处理一行 SSE；网络 chunk 可以出现在任意字节位置，因此先按行重组。
+fn process_sse_line(
+    bytes: &[u8],
+    content: &mut String,
+    builders: &mut BTreeMap<usize, ToolCallBuilder>,
+    on_text: &mut dyn FnMut(&str),
+) -> Result<bool, ModelError> {
+    let line = std::str::from_utf8(bytes)
+        .map_err(|error| ModelError::Protocol(format!("SSE 不是 UTF-8：{error}")))?
+        .trim_end_matches(['\r', '\n']);
+
+    if line.is_empty() || line.starts_with(':') {
+        return Ok(false);
+    }
+
+    let Some(data) = line.strip_prefix("data:") else {
+        return Ok(false);
+    };
+    let data = data.trim_start();
+
+    if data == "[DONE]" {
+        return Ok(true);
+    }
+
+    let chunk: StreamChunk = serde_json::from_str(data)
+        .map_err(|error| ModelError::Protocol(format!("无法解析 SSE JSON：{error}")))?;
+
+    for choice in chunk.choices {
+        if let Some(text) = choice.delta.content
+            && !text.is_empty()
+        {
+            content.push_str(&text);
+            on_text(&text);
+        }
+
+        for fragment in choice.delta.tool_calls.unwrap_or_default() {
+            let builder = builders.entry(fragment.index).or_default();
+
+            if let Some(id) = fragment.id {
+                builder.id.push_str(&id);
+            }
+
+            if let Some(function) = fragment.function {
+                if let Some(name) = function.name {
+                    builder.name.push_str(&name);
+                }
+                if let Some(arguments) = function.arguments {
+                    builder.arguments.push_str(&arguments);
+                }
+            }
+        }
+    }
+
+    Ok(false)
+}
+
+fn validate_reply(reply: &AssistantMessage) -> Result<(), ModelError> {
     let has_text = reply
         .content
         .as_deref()
         .is_some_and(|text| !text.trim().is_empty());
-
     let has_tool_calls = reply
         .tool_calls
         .as_ref()
@@ -371,7 +563,17 @@ async fn chat(
         ));
     }
 
-    Ok(reply)
+    if let Some(calls) = &reply.tool_calls {
+        for call in calls {
+            if call.id.is_empty() || call.function.name.is_empty() {
+                return Err(ModelError::Protocol(
+                    "工具调用缺少 id 或 function.name".to_owned(),
+                ));
+            }
+        }
+    }
+
+    Ok(())
 }
 
 fn classify_request_error(error: reqwest::Error) -> ModelError {
@@ -384,7 +586,6 @@ fn classify_request_error(error: reqwest::Error) -> ModelError {
     }
 }
 
-/// 支持 Retry-After 秒数和 HTTP 日期两种常见形式。
 fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
     let value = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
 
@@ -419,7 +620,6 @@ mod tests {
         assert_eq!(value["tool_call_id"], "call_123");
         assert_eq!(value["content"], "file content");
         assert!(value.get("tool_calls").is_none());
-
         Ok(())
     }
 
@@ -430,16 +630,13 @@ mod tests {
             body: "invalid key".to_owned(),
             retry_after: None,
         };
-
         assert!(!error.is_retryable());
     }
 
-    /// 启动只监听本机的临时 HTTP 服务，验证第一次限流、第二次成功的完整重试链路。
     #[tokio::test]
     async fn rate_limited_request_is_retried() -> anyhow::Result<()> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
-
         let responses = vec![
             (
                 "429 Too Many Requests",
@@ -458,20 +655,13 @@ mod tests {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let mut buffer = [0_u8; 8192];
                 let _ = socket.read(&mut buffer).await.unwrap();
-
                 let retry_header = retry_after
                     .map(|seconds| format!("Retry-After: {seconds}\r\n"))
                     .unwrap_or_default();
-
                 let response = format!(
-                    "HTTP/1.1 {status}\r\n\
-                     Content-Type: application/json\r\n\
-                     Content-Length: {}\r\n\
-                     {retry_header}\
-                     Connection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{retry_header}Connection: close\r\n\r\n{body}",
                     body.len()
                 );
-
                 socket.write_all(response.as_bytes()).await.unwrap();
             }
         });
@@ -481,7 +671,6 @@ mod tests {
             api_key: "test-key".to_owned(),
             model: "test-model".to_owned(),
         };
-
         let mut provider =
             HttpProvider::new(reqwest::Client::new(), config).with_retry_policy(RetryPolicy {
                 max_attempts: 2,
@@ -491,8 +680,65 @@ mod tests {
 
         let reply = provider.complete(&[], &[]).await?;
         server.await?;
-
         assert_eq!(reply.content.as_deref(), Some("重试成功"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn streaming_text_and_fragmented_tool_call_are_assembled() -> anyhow::Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+
+        let body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\" world\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"Cargo.toml\\\"}\"}}]}}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buffer = [0_u8; 8192];
+            let _ = socket.read(&mut buffer).await.unwrap();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+
+            // 强制拆成两次 TCP 写入，验证解析不依赖网络 chunk 边界。
+            let split = response.len() / 2;
+            socket
+                .write_all(&response.as_bytes()[..split])
+                .await
+                .unwrap();
+            socket
+                .write_all(&response.as_bytes()[split..])
+                .await
+                .unwrap();
+        });
+
+        let config = Config {
+            base_url: format!("http://{address}"),
+            api_key: "test-key".to_owned(),
+            model: "test-model".to_owned(),
+        };
+        let mut provider = HttpProvider::new(reqwest::Client::new(), config);
+        let mut streamed = String::new();
+
+        let reply = provider
+            .complete_streaming(&[], &[], &mut |text| streamed.push_str(text))
+            .await?;
+        server.await?;
+
+        assert_eq!(streamed, "hello world");
+        assert_eq!(reply.content.as_deref(), Some("hello world"));
+        let calls = reply.tool_calls.expect("应该包含工具调用");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].id, "call_1");
+        assert_eq!(calls[0].function.name, "read_file");
+        assert_eq!(calls[0].function.arguments, r#"{"path":"Cargo.toml"}"#);
         Ok(())
     }
 }

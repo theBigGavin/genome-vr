@@ -13,7 +13,7 @@ use std::{
     time::Duration,
 };
 
-use agent::run_agent;
+use agent::run_agent_with_events;
 use anyhow::{Context, bail};
 use chrono::Utc;
 use config::Config;
@@ -252,11 +252,27 @@ async fn main() -> anyhow::Result<()> {
         let checkpoint = session.messages().len();
         session.messages_mut().push(Message::text("user", text));
 
+        let mut streamed = false;
+        let mut on_text = |delta: &str| {
+            if !streamed {
+                print!("助手> ");
+                streamed = true;
+            }
+
+            print!("{delta}");
+            if let Err(error) = io::stdout().flush() {
+                eprintln!("无法显示流式回答：{error}");
+            }
+        };
+
         // 运行期间 Ctrl-C 只取消本轮任务，不直接退出整个 CLI。
-        // 丢弃 run_agent future 会取消正在等待的 reqwest 请求；
-        // 已经运行中的同步 blocking 工具仍可能执行到结束。
         let result = tokio::select! {
-            result = run_agent(&mut provider, session.messages_mut(), &tools) => result,
+            result = run_agent_with_events(
+                &mut provider,
+                session.messages_mut(),
+                &tools,
+                &mut on_text,
+            ) => result,
             signal = tokio::signal::ctrl_c() => {
                 match signal {
                     Ok(()) => Err(anyhow::anyhow!("用户通过 Ctrl-C 取消了本轮任务")),
@@ -268,16 +284,24 @@ async fn main() -> anyhow::Result<()> {
         match result {
             Ok(answer) => {
                 if let Err(error) = session.commit_or_rollback(checkpoint) {
-                    // 回答仍然展示给用户，但本轮历史未保留，避免内存领先于磁盘。
                     error!(
                         error = %format!("{error:#}"),
                         "本轮回答已生成，但会话保存失败，本轮内存历史已回滚"
                     );
                 }
 
-                println!("助手> {answer}\n");
+                if streamed {
+                    println!("\n");
+                } else {
+                    // 非流式 Provider 或没有增量文本时仍保留完整回答输出。
+                    println!("助手> {answer}\n");
+                }
             }
             Err(error) => {
+                if streamed {
+                    println!();
+                }
+
                 session.messages_mut().truncate(checkpoint);
 
                 error!(

@@ -30,7 +30,7 @@ impl Default for AgentLimits {
         Self {
             max_steps: 8,
             max_context_chars: 24_000,
-            model_timeout: Duration::from_secs(45),
+            model_timeout: Duration::from_secs(90),
             tool_timeout: Duration::from_secs(10),
             total_timeout: Duration::from_secs(300),
         }
@@ -58,7 +58,8 @@ fn runtime_time_message() -> Message {
     )
 }
 
-/// 使用默认限制运行一轮智能体任务。
+/// 使用默认限制运行一轮智能体任务，不输出流式事件。
+#[cfg(test)]
 pub async fn run_agent<P: ModelProvider>(
     provider: &mut P,
     messages: &mut Vec<Message>,
@@ -67,19 +68,39 @@ pub async fn run_agent<P: ModelProvider>(
     run_agent_with_limits(provider, messages, tools, AgentLimits::default()).await
 }
 
-/// 使用指定限制运行任务。
-///
-/// 总超时通过丢弃内部 future 取消后续异步等待；已经 spawn_blocking 的
-/// 同步工具无法被安全强杀，因此只停止等待，不宣称底层操作已经终止。
+/// 使用默认限制运行任务，并把文本增量交给调用方。
+pub async fn run_agent_with_events<P: ModelProvider>(
+    provider: &mut P,
+    messages: &mut Vec<Message>,
+    tools: &Arc<ToolRegistry>,
+    on_text: &mut dyn FnMut(&str),
+) -> anyhow::Result<String> {
+    run_agent_with_limits_and_events(provider, messages, tools, AgentLimits::default(), on_text)
+        .await
+}
+
+/// 使用指定限制运行任务，不输出流式事件。
+#[cfg(test)]
 pub async fn run_agent_with_limits<P: ModelProvider>(
     provider: &mut P,
     messages: &mut Vec<Message>,
     tools: &Arc<ToolRegistry>,
     limits: AgentLimits,
 ) -> anyhow::Result<String> {
+    run_agent_with_limits_and_events(provider, messages, tools, limits, &mut |_| {}).await
+}
+
+/// 总超时通过丢弃内部 future 取消异步等待，并触发工具协作取消。
+pub async fn run_agent_with_limits_and_events<P: ModelProvider>(
+    provider: &mut P,
+    messages: &mut Vec<Message>,
+    tools: &Arc<ToolRegistry>,
+    limits: AgentLimits,
+    on_text: &mut dyn FnMut(&str),
+) -> anyhow::Result<String> {
     match tokio::time::timeout(
         limits.total_timeout,
-        run_agent_inner(provider, messages, tools, limits),
+        run_agent_inner(provider, messages, tools, limits, on_text),
     )
     .await
     {
@@ -103,6 +124,7 @@ async fn run_agent_inner<P: ModelProvider>(
     messages: &mut Vec<Message>,
     tools: &Arc<ToolRegistry>,
     limits: AgentLimits,
+    on_text: &mut dyn FnMut(&str),
 ) -> anyhow::Result<String> {
     if messages.is_empty() {
         bail!("消息历史为空，缺少系统提示和当前用户问题");
@@ -138,7 +160,7 @@ async fn run_agent_inner<P: ModelProvider>(
 
         let result = match tokio::time::timeout(
             limits.model_timeout,
-            provider.complete(&request_messages, &definitions),
+            provider.complete_streaming(&request_messages, &definitions, on_text),
         )
         .await
         {
