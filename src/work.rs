@@ -6,6 +6,8 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::Value;
 use uuid::Uuid;
 
+use crate::model::Message;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LaneStatus {
     Active,
@@ -71,6 +73,13 @@ impl WorkStatus {
                 | (Blocked, Ready | Cancelled)
         )
     }
+}
+
+#[derive(Clone, Debug)]
+pub struct LaneInfo {
+    pub id: String,
+    pub objective: String,
+    pub summary: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -160,9 +169,17 @@ impl WorkStore {
                 content_hash TEXT NOT NULL,
                 description TEXT NOT NULL,
                 created_at TEXT NOT NULL
-            );",
+            );
+            CREATE TABLE IF NOT EXISTS lane_messages (
+                sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                lane_id TEXT NOT NULL REFERENCES lanes(id),
+                message_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS lane_messages_order
+                ON lane_messages(lane_id, sequence);",
         )?;
-        connection.execute("PRAGMA user_version = 1", [])?;
+        connection.execute("PRAGMA user_version = 2", [])?;
 
         Ok(Self { connection })
     }
@@ -383,6 +400,68 @@ impl WorkStore {
         )?;
 
         Ok(evidence)
+    }
+
+    /// 主 Agent 路由所需的轻量 Lane 索引，不加载完整消息。
+    pub fn list_lanes(&self) -> anyhow::Result<Vec<LaneInfo>> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT id, objective, summary FROM lanes ORDER BY updated_at DESC")?;
+
+        let lanes = statement
+            .query_map([], |row| {
+                Ok(LaneInfo {
+                    id: row.get(0)?,
+                    objective: row.get(1)?,
+                    summary: row.get(2)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        Ok(lanes)
+    }
+
+    pub fn append_lane_message(&self, lane_id: &str, message: &Message) -> anyhow::Result<()> {
+        self.connection.execute(
+            "INSERT INTO lane_messages (lane_id, message_json, created_at)
+             VALUES (?1, ?2, ?3)",
+            params![
+                lane_id,
+                serde_json::to_string(message)?,
+                Utc::now().to_rfc3339()
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn lane_messages(&self, lane_id: &str) -> anyhow::Result<Vec<Message>> {
+        let mut statement = self.connection.prepare(
+            "SELECT message_json FROM lane_messages WHERE lane_id = ?1 ORDER BY sequence",
+        )?;
+
+        let messages = statement
+            .query_map([lane_id], |row| row.get::<_, String>(0))?
+            .map(|row| {
+                let text = row?;
+                serde_json::from_str(&text).map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        0,
+                        rusqlite::types::Type::Text,
+                        Box::new(error),
+                    )
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        Ok(messages)
+    }
+
+    pub fn update_lane_summary(&self, lane_id: &str, summary: &str) -> anyhow::Result<()> {
+        self.connection.execute(
+            "UPDATE lanes SET summary = ?2, version = version + 1, updated_at = ?3 WHERE id = ?1",
+            params![lane_id, summary, Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
     }
 
     pub fn work_item(&self, id: &str) -> anyhow::Result<WorkItem> {

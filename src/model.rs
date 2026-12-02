@@ -111,6 +111,8 @@ pub struct FunctionCall {
     pub arguments: String,
 }
 
+// 这是进程内 Provider 接口，所有实现均由本 crate 控制；目前不要求跨线程发送 Future。
+#[allow(async_fn_in_trait)]
 pub trait ModelProvider {
     async fn complete(
         &mut self,
