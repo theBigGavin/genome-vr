@@ -456,6 +456,23 @@ impl WorkStore {
         Ok(messages)
     }
 
+    /// 删除指定序号之后的消息，用于失败轮次回滚。
+    pub fn truncate_lane_messages(
+        &self,
+        lane_id: &str,
+        persisted_len: usize,
+    ) -> anyhow::Result<()> {
+        self.connection.execute(
+            "DELETE FROM lane_messages
+             WHERE lane_id = ?1 AND sequence IN (
+                 SELECT sequence FROM lane_messages
+                 WHERE lane_id = ?1 ORDER BY sequence LIMIT -1 OFFSET ?2
+             )",
+            params![lane_id, persisted_len],
+        )?;
+        Ok(())
+    }
+
     pub fn update_lane_summary(&self, lane_id: &str, summary: &str) -> anyhow::Result<()> {
         self.connection.execute(
             "UPDATE lanes SET summary = ?2, version = version + 1, updated_at = ?3 WHERE id = ?1",

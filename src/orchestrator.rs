@@ -55,6 +55,11 @@ impl<P: ModelProvider> Orchestrator<P> {
         &self.store
     }
 
+    /// 切换 Session 时替换工作存储，Provider 与工具注册表保持复用。
+    pub fn replace_store(&mut self, store: WorkStore) {
+        self.store = store;
+    }
+
     pub async fn handle(&mut self, input: &str) -> anyhow::Result<OrchestratorResult> {
         self.handle_with_events(input, &mut |_| {}).await
     }
@@ -114,7 +119,9 @@ impl<P: ModelProvider> Orchestrator<P> {
                  {\"action\":\"direct\"} 用于无需任务上下文的简单交流；\
                  {\"action\":\"continue\",\"lane_id\":\"...\"} 用于继续已有目标；\
                  {\"action\":\"new\",\"objective\":\"简短目标\"} 用于新的独立目标。\
-                 不得编造不存在的 lane_id，不要输出 Markdown。",
+                 不得编造不存在的 lane_id，不要输出 Markdown。\
+                 只要请求涉及本地文件、代码项目、运行命令、当前环境或其他工具能力，\
+                 就必须选择 new 或 continue，严禁 direct。",
             ),
             Message::text(
                 "user",
@@ -152,7 +159,9 @@ impl<P: ModelProvider> Orchestrator<P> {
         let mut messages = self.store.lane_messages(lane_id)?;
 
         // 系统提示由执行器每次注入，不作为历史消息重复保存。
-        if messages.first().map(|message| message.role.as_str()) != Some("system") {
+        let system_injected =
+            messages.first().map(|message| message.role.as_str()) != Some("system");
+        if system_injected {
             messages.insert(
                 0,
                 Message::text(
@@ -163,12 +172,22 @@ impl<P: ModelProvider> Orchestrator<P> {
         }
 
         let checkpoint = messages.len();
+        let persisted_checkpoint = checkpoint - usize::from(system_injected);
         let user = Message::text("user", input);
         self.store.append_lane_message(lane_id, &user)?;
         messages.push(user);
 
-        let answer =
-            run_agent_with_events(&mut self.provider, &mut messages, &self.tools, on_text).await?;
+        let result =
+            run_agent_with_events(&mut self.provider, &mut messages, &self.tools, on_text).await;
+
+        let answer = match result {
+            Ok(answer) => answer,
+            Err(error) => {
+                self.store
+                    .truncate_lane_messages(lane_id, persisted_checkpoint)?;
+                return Err(error);
+            }
+        };
 
         // run_agent 只修改内存；成功后把完整工具链和最终回答一次性写入 Lane。
         for message in &messages[checkpoint + 1..] {

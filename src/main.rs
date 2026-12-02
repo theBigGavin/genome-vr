@@ -1,13 +1,14 @@
 mod session;
 
 use genome_vr::{
-    agent::run_agent_with_events,
     config::Config,
     model::{HttpProvider, Message},
+    orchestrator::Orchestrator,
     tool::{
         CommandApprover, ListDirTool, PatchFileTool, ReadFileTool, RunCommandTool, SearchTextTool,
         ToolRegistry, WriteApprover, WriteFileTool,
     },
+    work::WorkStore,
 };
 
 use std::{
@@ -121,7 +122,7 @@ async fn main() -> anyhow::Result<()> {
         .timeout(Duration::from_secs(60))
         .build()?;
 
-    let mut provider = HttpProvider::new(client, config);
+    let provider = HttpProvider::new(client, config);
     //注册工具
     let project_root = std::env::current_dir().context("无法获取项目根目录")?;
     let mut tools = ToolRegistry::new();
@@ -156,12 +157,15 @@ async fn main() -> anyhow::Result<()> {
     let default_path = session_path(DEFAULT_SESSION)?;
 
     let mut session = Session::load_or_create(&default_path, SYSTEM_PROMPT)?;
+    let work_store = work_store_for(&session)?;
+    let tool_count = tools.len();
+    let mut orchestrator = Orchestrator::with_tools(provider, work_store, tools);
 
     info!(
         session_path = %session.path().display(),
         restored_messages = session.messages().len(),
-        tool_count = tools.len(),
-        "智能体初始化完成"
+        tool_count,
+        "Orchestrator 初始化完成"
     );
 
     let stdin = io::stdin();
@@ -194,10 +198,10 @@ async fn main() -> anyhow::Result<()> {
                     print_help();
                 }
 
-                "/new" => match create_session() {
-                    Ok(new_session) => {
-                        session = new_session;
-
+                "/new" => match create_session().and_then(|new_session| {
+                    activate_session(&mut orchestrator, &mut session, new_session)
+                }) {
+                    Ok(()) => {
                         println!(
                             "已创建新会话：{}\n",
                             session.path().file_stem().unwrap().to_string_lossy()
@@ -223,10 +227,10 @@ async fn main() -> anyhow::Result<()> {
                     if let Some(id) = text.strip_prefix("/use ") {
                         let id = id.trim();
 
-                        match open_existing_session(id) {
-                            Ok(loaded) => {
-                                session = loaded;
-
+                        match open_existing_session(id).and_then(|loaded| {
+                            activate_session(&mut orchestrator, &mut session, loaded)
+                        }) {
+                            Ok(()) => {
                                 println!(
                                     "已切换到会话：{id}，共 {} 条消息\n",
                                     session.messages().len()
@@ -265,12 +269,7 @@ async fn main() -> anyhow::Result<()> {
 
         // 运行期间 Ctrl-C 只取消本轮任务，不直接退出整个 CLI。
         let result = tokio::select! {
-            result = run_agent_with_events(
-                &mut provider,
-                session.messages_mut(),
-                &tools,
-                &mut on_text,
-            ) => result,
+            result = orchestrator.handle_with_events(text, &mut on_text) => result,
             signal = tokio::signal::ctrl_c() => {
                 match signal {
                     Ok(()) => Err(anyhow::anyhow!("用户通过 Ctrl-C 取消了本轮任务")),
@@ -280,7 +279,12 @@ async fn main() -> anyhow::Result<()> {
         };
 
         match result {
-            Ok(answer) => {
+            Ok(result) => {
+                // Session 只保存主对话；Lane 的工具细节由 WorkStore 单独持久化。
+                session
+                    .messages_mut()
+                    .push(Message::text("assistant", result.answer.clone()));
+
                 if let Err(error) = session.commit_or_rollback(checkpoint) {
                     error!(
                         error = %format!("{error:#}"),
@@ -292,7 +296,7 @@ async fn main() -> anyhow::Result<()> {
                     println!("\n");
                 } else {
                     // 非流式 Provider 或没有增量文本时仍保留完整回答输出。
-                    println!("助手> {answer}\n");
+                    println!("助手> {}\n", result.answer);
                 }
             }
             Err(error) => {
@@ -349,6 +353,28 @@ fn open_existing_session(id: &str) -> anyhow::Result<Session> {
     }
 
     Session::load_or_create(&path, SYSTEM_PROMPT)
+}
+
+fn work_store_for(session: &Session) -> anyhow::Result<WorkStore> {
+    let id = session
+        .path()
+        .file_stem()
+        .context("会话路径缺少 ID")?
+        .to_string_lossy();
+
+    WorkStore::open(&Path::new(".agent").join(id.as_ref()).join("work.db"))
+}
+
+fn activate_session(
+    orchestrator: &mut Orchestrator<HttpProvider>,
+    session: &mut Session,
+    loaded: Session,
+) -> anyhow::Result<()> {
+    // 先成功打开对应工作库，再同时切换，避免 Session 与 Lane 存储错配。
+    let store = work_store_for(&loaded)?;
+    orchestrator.replace_store(store);
+    *session = loaded;
+    Ok(())
 }
 
 fn list_sessions(current: &Session) -> anyhow::Result<()> {
