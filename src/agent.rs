@@ -32,7 +32,7 @@ impl Default for AgentLimits {
             max_context_chars: 24_000,
             model_timeout: Duration::from_secs(45),
             tool_timeout: Duration::from_secs(10),
-            total_timeout: Duration::from_secs(120),
+            total_timeout: Duration::from_secs(300),
         }
     }
 }
