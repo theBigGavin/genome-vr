@@ -1,0 +1,521 @@
+use std::{path::Path, time::Duration};
+
+use anyhow::{Context, bail};
+use chrono::{DateTime, Utc};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use serde_json::Value;
+use uuid::Uuid;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaneStatus {
+    Active,
+    Paused,
+    Completed,
+}
+
+impl LaneStatus {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Paused => "paused",
+            Self::Completed => "completed",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkStatus {
+    Pending,
+    Ready,
+    Running,
+    Blocked,
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+
+impl WorkStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Ready => "ready",
+            Self::Running => "running",
+            Self::Blocked => "blocked",
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    fn from_str(value: &str) -> anyhow::Result<Self> {
+        match value {
+            "pending" => Ok(Self::Pending),
+            "ready" => Ok(Self::Ready),
+            "running" => Ok(Self::Running),
+            "blocked" => Ok(Self::Blocked),
+            "succeeded" => Ok(Self::Succeeded),
+            "failed" => Ok(Self::Failed),
+            "cancelled" => Ok(Self::Cancelled),
+            _ => bail!("未知 WorkStatus：{value}"),
+        }
+    }
+
+    fn can_transition_to(self, next: Self) -> bool {
+        use WorkStatus::*;
+
+        matches!(
+            (self, next),
+            (Pending, Ready | Cancelled)
+                | (Ready, Running | Blocked | Cancelled)
+                | (Running, Blocked | Succeeded | Failed | Cancelled)
+                | (Blocked, Ready | Cancelled)
+        )
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct LaneRecord {
+    pub id: String,
+    pub objective: String,
+    pub status: LaneStatus,
+    pub summary: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub version: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct WorkItem {
+    pub id: String,
+    pub lane_id: String,
+    pub kind: String,
+    pub status: WorkStatus,
+    pub input: Value,
+    pub result: Option<Value>,
+    pub assigned_worker: Option<String>,
+    pub lease_expires_at: Option<DateTime<Utc>>,
+    pub attempt: u32,
+    pub version: u64,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Clone, Debug)]
+pub struct EvidenceRecord {
+    pub id: String,
+    pub work_item_id: String,
+    pub kind: String,
+    pub artifact_location: String,
+    pub content_hash: String,
+    pub description: String,
+    pub created_at: DateTime<Utc>,
+}
+
+/// SQLite 工作存储：结构化状态是唯一事实来源，JSONL 只保留对话与审计导出。
+pub struct WorkStore {
+    connection: Connection,
+}
+
+impl WorkStore {
+    pub fn open(path: &Path) -> anyhow::Result<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("无法创建工作存储目录：{}", parent.display()))?;
+        }
+
+        let connection = Connection::open(path)
+            .with_context(|| format!("无法打开工作数据库：{}", path.display()))?;
+        connection.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;")?;
+        connection.execute_batch(
+            "CREATE TABLE IF NOT EXISTS lanes (
+                id TEXT PRIMARY KEY,
+                objective TEXT NOT NULL,
+                status TEXT NOT NULL,
+                summary TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                version INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS work_items (
+                id TEXT PRIMARY KEY,
+                lane_id TEXT NOT NULL REFERENCES lanes(id),
+                kind TEXT NOT NULL,
+                status TEXT NOT NULL,
+                input_json TEXT NOT NULL,
+                result_json TEXT,
+                assigned_worker TEXT,
+                lease_expires_at TEXT,
+                attempt INTEGER NOT NULL,
+                version INTEGER NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS work_ready
+                ON work_items(status, created_at);
+            CREATE TABLE IF NOT EXISTS evidence (
+                id TEXT PRIMARY KEY,
+                work_item_id TEXT NOT NULL REFERENCES work_items(id),
+                kind TEXT NOT NULL,
+                artifact_location TEXT NOT NULL,
+                content_hash TEXT NOT NULL,
+                description TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );",
+        )?;
+        connection.execute("PRAGMA user_version = 1", [])?;
+
+        Ok(Self { connection })
+    }
+
+    pub fn create_lane(&self, objective: &str) -> anyhow::Result<LaneRecord> {
+        let now = Utc::now();
+        let lane = LaneRecord {
+            id: Uuid::new_v4().to_string(),
+            objective: objective.to_owned(),
+            status: LaneStatus::Active,
+            summary: None,
+            created_at: now,
+            updated_at: now,
+            version: 1,
+        };
+
+        self.connection.execute(
+            "INSERT INTO lanes
+             (id, objective, status, summary, created_at, updated_at, version)
+             VALUES (?1, ?2, ?3, NULL, ?4, ?4, 1)",
+            params![
+                lane.id,
+                lane.objective,
+                lane.status.as_str(),
+                now.to_rfc3339()
+            ],
+        )?;
+
+        Ok(lane)
+    }
+
+    pub fn create_work_item(
+        &self,
+        lane_id: &str,
+        kind: &str,
+        input: Value,
+    ) -> anyhow::Result<WorkItem> {
+        let now = Utc::now();
+        let item = WorkItem {
+            id: Uuid::new_v4().to_string(),
+            lane_id: lane_id.to_owned(),
+            kind: kind.to_owned(),
+            status: WorkStatus::Pending,
+            input,
+            result: None,
+            assigned_worker: None,
+            lease_expires_at: None,
+            attempt: 0,
+            version: 1,
+            created_at: now,
+            updated_at: now,
+        };
+
+        self.connection.execute(
+            "INSERT INTO work_items
+             (id, lane_id, kind, status, input_json, result_json,
+              assigned_worker, lease_expires_at, attempt, version, created_at, updated_at)
+             VALUES (?1, ?2, ?3, 'pending', ?4, NULL, NULL, NULL, 0, 1, ?5, ?5)",
+            params![
+                item.id,
+                item.lane_id,
+                item.kind,
+                item.input.to_string(),
+                now.to_rfc3339()
+            ],
+        )?;
+
+        Ok(item)
+    }
+
+    pub fn transition_work_item(
+        &self,
+        id: &str,
+        expected_version: u64,
+        next: WorkStatus,
+    ) -> anyhow::Result<WorkItem> {
+        let current = self.work_item(id)?;
+
+        if current.version != expected_version {
+            bail!(
+                "工作单版本冲突：预期 {expected_version}，实际 {}",
+                current.version
+            );
+        }
+        if !current.status.can_transition_to(next) {
+            bail!(
+                "非法状态迁移：{} → {}",
+                current.status.as_str(),
+                next.as_str()
+            );
+        }
+
+        self.connection.execute(
+            "UPDATE work_items
+             SET status = ?3, version = version + 1, updated_at = ?4
+             WHERE id = ?1 AND version = ?2",
+            params![id, expected_version, next.as_str(), Utc::now().to_rfc3339()],
+        )?;
+
+        self.work_item(id)
+    }
+
+    /// 原子领取最早的 Ready 工作单，并写入执行租约。
+    pub fn claim_next(
+        &mut self,
+        worker_id: &str,
+        lease: Duration,
+    ) -> anyhow::Result<Option<WorkItem>> {
+        let transaction = self.transaction_with_immediate()?;
+        let now = Utc::now();
+        let expires = now + lease;
+
+        let candidate = {
+            let mut statement = transaction.prepare(
+                "SELECT id FROM work_items WHERE status = 'ready' ORDER BY created_at LIMIT 1",
+            )?;
+            statement
+                .query_row([], |row| row.get::<_, String>(0))
+                .optional()?
+        };
+
+        let Some(id) = candidate else {
+            return Ok(None);
+        };
+
+        let changed = transaction.execute(
+            "UPDATE work_items
+             SET status = 'running', assigned_worker = ?2, lease_expires_at = ?3,
+                 attempt = attempt + 1, version = version + 1, updated_at = ?4
+             WHERE id = ?1 AND status = 'ready'",
+            params![id, worker_id, expires.to_rfc3339(), now.to_rfc3339()],
+        )?;
+
+        if changed != 1 {
+            return Ok(None);
+        }
+
+        let item = query_work_item(&transaction, &id)?.expect("刚更新的工作单必须存在");
+        transaction.commit()?;
+        Ok(Some(item))
+    }
+
+    pub fn complete_work_item(
+        &self,
+        id: &str,
+        expected_version: u64,
+        result: Value,
+    ) -> anyhow::Result<WorkItem> {
+        let current = self.work_item(id)?;
+        if current.status != WorkStatus::Running {
+            bail!("只有 Running 工作单可以完成");
+        }
+
+        let changed = self.connection.execute(
+            "UPDATE work_items
+             SET status = 'succeeded', result_json = ?3, lease_expires_at = NULL,
+                 version = version + 1, updated_at = ?4
+             WHERE id = ?1 AND version = ?2 AND status = 'running'",
+            params![
+                id,
+                expected_version,
+                result.to_string(),
+                Utc::now().to_rfc3339()
+            ],
+        )?;
+
+        if changed != 1 {
+            bail!("工作单完成时发生版本冲突");
+        }
+
+        self.work_item(id)
+    }
+
+    /// 将租约过期的 Running 工作重新放回 Ready，保留 attempt 供审计。
+    pub fn release_expired(&self, now: DateTime<Utc>) -> anyhow::Result<usize> {
+        let count = self.connection.execute(
+            "UPDATE work_items
+             SET status = 'ready', assigned_worker = NULL, lease_expires_at = NULL,
+                 version = version + 1, updated_at = ?1
+             WHERE status = 'running' AND lease_expires_at IS NOT NULL
+               AND julianday(lease_expires_at) <= julianday(?1)",
+            params![now.to_rfc3339()],
+        )?;
+        Ok(count)
+    }
+
+    pub fn add_evidence(
+        &self,
+        work_item_id: &str,
+        kind: &str,
+        artifact_location: &str,
+        content_hash: &str,
+        description: &str,
+    ) -> anyhow::Result<EvidenceRecord> {
+        let evidence = EvidenceRecord {
+            id: Uuid::new_v4().to_string(),
+            work_item_id: work_item_id.to_owned(),
+            kind: kind.to_owned(),
+            artifact_location: artifact_location.to_owned(),
+            content_hash: content_hash.to_owned(),
+            description: description.to_owned(),
+            created_at: Utc::now(),
+        };
+
+        self.connection.execute(
+            "INSERT INTO evidence
+             (id, work_item_id, kind, artifact_location, content_hash, description, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                evidence.id,
+                evidence.work_item_id,
+                evidence.kind,
+                evidence.artifact_location,
+                evidence.content_hash,
+                evidence.description,
+                evidence.created_at.to_rfc3339()
+            ],
+        )?;
+
+        Ok(evidence)
+    }
+
+    pub fn work_item(&self, id: &str) -> anyhow::Result<WorkItem> {
+        query_work_item(&self.connection, id)?.with_context(|| format!("工作单不存在：{id}"))
+    }
+
+    fn transaction_with_immediate(&mut self) -> anyhow::Result<Transaction<'_>> {
+        Ok(self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?)
+    }
+}
+
+fn query_work_item(connection: &Connection, id: &str) -> anyhow::Result<Option<WorkItem>> {
+    let item = connection
+        .query_row(
+            "SELECT id, lane_id, kind, status, input_json, result_json,
+                    assigned_worker, lease_expires_at, attempt, version, created_at, updated_at
+             FROM work_items WHERE id = ?1",
+            [id],
+            row_to_work_item,
+        )
+        .optional()?;
+
+    Ok(item)
+}
+
+fn row_to_work_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<WorkItem> {
+    let input = row.get::<_, String>(4)?;
+    let result = row.get::<_, Option<String>>(5)?;
+    let status = row.get::<_, String>(3)?;
+    let lease = row.get::<_, Option<String>>(7)?;
+    let created_at = row.get::<_, String>(10)?;
+    let updated_at = row.get::<_, String>(11)?;
+
+    let parse_error = |message: String| {
+        rusqlite::Error::FromSqlConversionFailure(
+            0,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                message,
+            )),
+        )
+    };
+
+    Ok(WorkItem {
+        id: row.get(0)?,
+        lane_id: row.get(1)?,
+        kind: row.get(2)?,
+        status: WorkStatus::from_str(&status).map_err(|error| parse_error(error.to_string()))?,
+        input: serde_json::from_str(&input).map_err(|error| parse_error(error.to_string()))?,
+        result: result
+            .map(|text| serde_json::from_str(&text))
+            .transpose()
+            .map_err(|error| parse_error(error.to_string()))?,
+        assigned_worker: row.get(6)?,
+        lease_expires_at: lease
+            .map(|text| DateTime::parse_from_rfc3339(&text).map(|date| date.with_timezone(&Utc)))
+            .transpose()
+            .map_err(|error| parse_error(error.to_string()))?,
+        attempt: row.get(8)?,
+        version: row.get(9)?,
+        created_at: DateTime::parse_from_rfc3339(&created_at)
+            .map_err(|error| parse_error(error.to_string()))?
+            .with_timezone(&Utc),
+        updated_at: DateTime::parse_from_rfc3339(&updated_at)
+            .map_err(|error| parse_error(error.to_string()))?
+            .with_timezone(&Utc),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn work_item_lifecycle_and_evidence_are_persistent() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut store = WorkStore::open(&directory.path().join("work.db"))?;
+        let lane = store.create_lane("修复并验证 add")?;
+        let item =
+            store.create_work_item(&lane.id, "edit", serde_json::json!({"path": "src/lib.rs"}))?;
+
+        store.transition_work_item(&item.id, item.version, WorkStatus::Ready)?;
+        let item = store
+            .claim_next("worker-a", Duration::from_secs(30))?
+            .expect("应该领取到工作单");
+        assert_eq!(item.status, WorkStatus::Running);
+        assert_eq!(item.attempt, 1);
+
+        let item = store.complete_work_item(
+            &item.id,
+            item.version,
+            serde_json::json!({"tests": "passed"}),
+        )?;
+        assert_eq!(item.status, WorkStatus::Succeeded);
+
+        let evidence = store.add_evidence(
+            &item.id,
+            "test_result",
+            "artifacts/test-output.txt",
+            "sha256:test",
+            "cargo test 退出码 0",
+        )?;
+        assert_eq!(evidence.work_item_id, item.id);
+
+        assert!(
+            store
+                .transition_work_item(&item.id, item.version, WorkStatus::Running)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn expired_worker_lease_returns_work_to_ready() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut store = WorkStore::open(&directory.path().join("work.db"))?;
+        let lane = store.create_lane("测试崩溃恢复")?;
+        let item = store.create_work_item(&lane.id, "test", Value::Null)?;
+        store.transition_work_item(&item.id, item.version, WorkStatus::Ready)?;
+        let item = store
+            .claim_next("worker-a", Duration::from_millis(1))?
+            .unwrap();
+
+        std::thread::sleep(Duration::from_millis(3));
+        assert_eq!(store.release_expired(Utc::now())?, 1);
+
+        let recovered = store.work_item(&item.id)?;
+        assert_eq!(recovered.status, WorkStatus::Ready);
+        assert_eq!(recovered.attempt, 1);
+        assert!(recovered.assigned_worker.is_none());
+        Ok(())
+    }
+}
