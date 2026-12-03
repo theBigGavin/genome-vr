@@ -94,17 +94,29 @@ impl<P: ModelProvider> Orchestrator<P> {
         input: &str,
         on_event: &mut dyn FnMut(StreamEvent),
     ) -> anyhow::Result<OrchestratorResult> {
+        self.handle_with_context(input, &[], on_event).await
+    }
+
+    /// 使用主 Session 的最近对话辅助路由、确认和直接回答。
+    pub async fn handle_with_context(
+        &mut self,
+        input: &str,
+        history: &[Message],
+        on_event: &mut dyn FnMut(StreamEvent),
+    ) -> anyhow::Result<OrchestratorResult> {
         if let Some(proposal) = self.store.pending_proposals()?.into_iter().next()
-            && let Some(result) = self.handle_pending(&proposal, input, on_event).await?
+            && let Some(result) = self
+                .handle_pending(&proposal, input, history, on_event)
+                .await?
         {
             return Ok(result);
         }
 
-        let decision = self.route(input).await?;
+        let decision = self.route(input, history).await?;
 
         match decision.action {
             RouteAction::Direct => {
-                let answer = self.answer_directly(input, on_event).await?;
+                let answer = self.answer_directly(input, history, on_event).await?;
                 Ok(OrchestratorResult {
                     answer,
                     lane_id: None,
@@ -185,6 +197,7 @@ impl<P: ModelProvider> Orchestrator<P> {
         &mut self,
         proposal: &ProposalRecord,
         input: &str,
+        history: &[Message],
         on_event: &mut dyn FnMut(StreamEvent),
     ) -> anyhow::Result<Option<OrchestratorResult>> {
         if proposal
@@ -201,7 +214,7 @@ impl<P: ModelProvider> Orchestrator<P> {
             }));
         }
 
-        let decision = self.classify_confirmation(proposal, input).await?;
+        let decision = self.classify_confirmation(proposal, input, history).await?;
         match decision {
             ConfirmationDecision::Confirm => {
                 self.store
@@ -246,31 +259,31 @@ impl<P: ModelProvider> Orchestrator<P> {
         &mut self,
         proposal: &ProposalRecord,
         input: &str,
+        history: &[Message],
     ) -> anyhow::Result<ConfirmationDecision> {
-        let messages = vec![
-            Message::text(
-                "system",
-                "你在分析用户对待确认提案的真实意图，只输出 JSON：\
-                 {\"decision\":\"confirm\"} 表示明确同意执行；\
-                 {\"decision\":\"reject\"} 表示拒绝；\
-                 {\"decision\":\"postpone\"} 表示暂缓；\
-                 {\"decision\":\"new_topic\"} 表示跳到其他话题；\
-                 {\"decision\":\"unclear\"} 表示仍不确定。\
-                 超时、沉默或含糊措辞都不能视为 confirm。",
+        let mut messages = vec![Message::text(
+            "system",
+            "你在分析用户对待确认提案的真实意图，只输出 JSON：\
+             {\"decision\":\"confirm\"} 表示明确同意执行；\
+             {\"decision\":\"reject\"} 表示拒绝；\
+             {\"decision\":\"postpone\"} 表示暂缓；\
+             {\"decision\":\"new_topic\"} 表示跳到其他话题；\
+             {\"decision\":\"unclear\"} 表示仍不确定。\
+             超时、沉默或含糊措辞都不能视为 confirm。",
+        )];
+        messages.extend_from_slice(history);
+        messages.push(Message::text(
+            "user",
+            format!(
+                "提案动作：{}；任务类型：{}；用户输入：{}",
+                match proposal.action {
+                    ProposalAction::NewLane => "新建 Lane",
+                    ProposalAction::ContinueLane => "继续已有 Lane",
+                },
+                proposal.task_class,
+                input
             ),
-            Message::text(
-                "user",
-                format!(
-                    "提案动作：{}；任务类型：{}；用户输入：{}",
-                    match proposal.action {
-                        ProposalAction::NewLane => "新建 Lane",
-                        ProposalAction::ContinueLane => "继续已有 Lane",
-                    },
-                    proposal.task_class,
-                    input
-                ),
-            ),
-        ];
+        ));
 
         let reply = self.provider.complete(&messages, &[]).await?;
         let content = reply.content.context("确认意图分析没有返回文本")?;
@@ -322,7 +335,7 @@ impl<P: ModelProvider> Orchestrator<P> {
         })
     }
 
-    async fn route(&mut self, input: &str) -> anyhow::Result<RouteDecision> {
+    async fn route(&mut self, input: &str, history: &[Message]) -> anyhow::Result<RouteDecision> {
         let lanes = self.store.ensure_fresh_lane_summaries()?;
         debug!(
             input_chars = input.chars().count(),
@@ -337,22 +350,21 @@ impl<P: ModelProvider> Orchestrator<P> {
             })).collect::<Vec<_>>()
         }))?;
 
-        let messages = vec![
-            Message::text(
-                "system",
-                "你是主 Agent 的内部路由器。根据用户输入和 Lane 索引，只输出 JSON：\
-                 {\"action\":\"direct\"} 用于无需任务上下文的简单交流；\
-                 {\"action\":\"continue\",\"lane_id\":\"...\"} 用于继续已有目标；\
-                 {\"action\":\"new\",\"objective\":\"简短目标\"} 用于新的独立目标。\
-                 不得编造不存在的 lane_id，不要输出 Markdown。\
-                 只要请求涉及本地文件、代码项目、运行命令、当前环境或其他工具能力，\
-                 就必须选择 new 或 continue，严禁 direct。",
-            ),
-            Message::text(
-                "user",
-                format!("用户输入：\n{input}\n\n可用 Lane：\n{lane_json}"),
-            ),
-        ];
+        let mut messages = vec![Message::text(
+            "system",
+            "你是主 Agent 的内部路由器。根据用户输入、最近主会话和 Lane 索引，只输出 JSON：\
+             {\"action\":\"direct\"} 用于无需任务上下文的简单交流；\
+             {\"action\":\"continue\",\"lane_id\":\"...\"} 用于继续已有目标；\
+             {\"action\":\"new\",\"objective\":\"简短目标\"} 用于新的独立目标。\
+             不得编造不存在的 lane_id，不要输出 Markdown。\
+             只要请求涉及本地文件、代码项目、运行命令、当前环境或其他工具能力，\
+             就必须选择 new 或 continue，严禁 direct。",
+        )];
+        messages.extend_from_slice(history);
+        messages.push(Message::text(
+            "user",
+            format!("用户输入：\n{input}\n\n可用 Lane：\n{lane_json}"),
+        ));
 
         let reply = self.provider.complete(&messages, &[]).await?;
         let content = reply.content.context("路由器没有返回文本")?;
@@ -370,12 +382,12 @@ impl<P: ModelProvider> Orchestrator<P> {
     async fn answer_directly(
         &mut self,
         input: &str,
+        history: &[Message],
         on_event: &mut dyn FnMut(StreamEvent),
     ) -> anyhow::Result<String> {
-        let messages = vec![
-            Message::text("system", "你是一个简洁、准确的长期助手。"),
-            Message::text("user", input),
-        ];
+        let mut messages = vec![Message::text("system", "你是一个简洁、准确的长期助手。")];
+        messages.extend_from_slice(history);
+        messages.push(Message::text("user", input));
         let reply = self
             .provider
             .complete_streaming(&messages, &[], on_event)
@@ -862,6 +874,50 @@ mod tests {
         assert_eq!(evidence[0].kind, "tool_result");
         assert!(evidence[0].content_hash.starts_with("sha256:"));
         assert!(evidence[0].artifact_location.contains("call_lane_read"));
+        Ok(())
+    }
+
+    struct HistoryProvider {
+        requests: Vec<Vec<Message>>,
+    }
+
+    impl ModelProvider for HistoryProvider {
+        async fn complete(
+            &mut self,
+            messages: &[Message],
+            _tools: &[ToolDefinition],
+        ) -> anyhow::Result<AssistantMessage> {
+            self.requests.push(messages.to_vec());
+            Ok(text_message(r#"{"action":"direct"}"#))
+        }
+    }
+
+    #[tokio::test]
+    async fn restored_session_history_is_included_in_routing() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = WorkStore::open(&directory.path().join("work.db"))?;
+        let provider = HistoryProvider {
+            requests: Vec::new(),
+        };
+        let mut orchestrator = Orchestrator::new(provider, store);
+        let history = vec![
+            Message::text("user", "我们之前在修复 add"),
+            Message::text("assistant", "已经确认补丁和测试结果"),
+        ];
+
+        orchestrator
+            .handle_with_context("继续那个任务", &history, &mut |_| {})
+            .await?;
+
+        let first_request = &orchestrator.provider.requests[0];
+        assert!(
+            first_request
+                .iter()
+                .any(|message| { message.content.as_deref() == Some("我们之前在修复 add") })
+        );
+        assert!(first_request.iter().any(|message| {
+            message.content.as_deref() == Some("已经确认补丁和测试结果")
+        }));
         Ok(())
     }
 

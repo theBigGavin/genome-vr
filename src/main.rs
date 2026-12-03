@@ -2,6 +2,7 @@ mod session;
 
 use genome_vr::{
     config::Config,
+    context::build_context,
     input::Input,
     logging,
     model::{HttpProvider, Message},
@@ -274,6 +275,8 @@ async fn main() -> anyhow::Result<()> {
         // 如果一轮任务在中途失败，就恢复到这里，
         // 避免残缺的 assistant/tool 消息污染后续对话。
         let checkpoint = session.messages().len();
+        let history = build_context(&session.messages()[..checkpoint], 8_000);
+
         session.messages_mut().push(Message::text("user", text));
 
         let mut on_event = |event| {
@@ -284,7 +287,7 @@ async fn main() -> anyhow::Result<()> {
 
         // 运行期间 Ctrl-C 只取消本轮任务，不直接退出整个 CLI。
         let result = tokio::select! {
-            result = orchestrator.handle_with_stream_events(text, &mut on_event) => result,
+            result = orchestrator.handle_with_context(text, &history, &mut on_event) => result,
             signal = tokio::signal::ctrl_c() => {
                 match signal {
                     Ok(()) => Err(anyhow::anyhow!("用户通过 Ctrl-C 取消了本轮任务")),
