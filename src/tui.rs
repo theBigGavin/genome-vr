@@ -293,6 +293,46 @@ impl EditState {
     }
 }
 
+#[derive(Default)]
+struct ScrollState {
+    /// 距离最新内容的显示行数；0 表示始终跟随底部。
+    offset: usize,
+    previous_width: Option<usize>,
+    previous_rows: usize,
+}
+
+impl ScrollState {
+    fn page_up(&mut self, total_rows: usize, body_height: usize) {
+        let amount = body_height.saturating_sub(1).max(1);
+        let max_offset = total_rows.saturating_sub(body_height);
+        self.offset = self.offset.saturating_add(amount).min(max_offset);
+    }
+
+    fn page_down(&mut self, body_height: usize) {
+        let amount = body_height.saturating_sub(1).max(1);
+        self.offset = self.offset.saturating_sub(amount);
+    }
+
+    /// 返回视口起点和最大滚动量，并在查看历史时固定原有内容。
+    fn visible_start(
+        &mut self,
+        total_rows: usize,
+        width: usize,
+        body_height: usize,
+    ) -> (usize, usize) {
+        if self.previous_width == Some(width) && self.offset > 0 && total_rows > self.previous_rows
+        {
+            self.offset = self.offset.saturating_add(total_rows - self.previous_rows);
+        }
+        self.previous_width = Some(width);
+        self.previous_rows = total_rows;
+
+        let max_offset = total_rows.saturating_sub(body_height);
+        self.offset = self.offset.min(max_offset);
+        (max_offset - self.offset, max_offset)
+    }
+}
+
 /// 主循环从输入层收到的一行输入或后台完成通知。
 pub enum TuiInput {
     Line(String),
@@ -316,6 +356,7 @@ pub struct Tui {
     streamed_text: bool,
     input: Input,
     edit: EditState,
+    scroll: ScrollState,
 }
 
 impl Tui {
@@ -347,6 +388,7 @@ impl Tui {
                 history,
                 ..EditState::default()
             },
+            scroll: ScrollState::default(),
         })
     }
 
@@ -515,6 +557,8 @@ impl Tui {
                     KeyCode::End => self.edit.cursor = self.edit.chars.len(),
                     KeyCode::Up => self.edit.previous(),
                     KeyCode::Down => self.edit.next(),
+                    KeyCode::PageUp => self.page_up(),
+                    KeyCode::PageDown => self.page_down(),
                     KeyCode::Esc => return Ok(TuiInput::Exit),
                     KeyCode::Char(character)
                         if !key
@@ -528,6 +572,19 @@ impl Tui {
                 }
             }
         }
+    }
+
+    fn page_up(&mut self) {
+        let (width, height) = crossterm::terminal::size().unwrap_or((80, 24));
+        let body_height = height.max(8).saturating_sub(4) as usize;
+        let total_rows = self.rendered_rows(width.max(20) as usize).len();
+        self.scroll.page_up(total_rows, body_height);
+    }
+
+    fn page_down(&mut self) {
+        let (_, height) = crossterm::terminal::size().unwrap_or((80, 24));
+        let body_height = height.max(8).saturating_sub(4) as usize;
+        self.scroll.page_down(body_height);
     }
 
     fn push_output(&mut self, text: &str, kind: LineKind) {
@@ -587,7 +644,9 @@ impl Tui {
         let text_width = width as usize;
         let body_height = height.saturating_sub(4) as usize;
         let rows = self.rendered_rows(text_width);
-        let start = rows.len().saturating_sub(body_height);
+        let (start, max_offset) = self
+            .scroll
+            .visible_start(rows.len(), text_width, body_height);
 
         execute!(io::stdout(), Clear(ClearType::All), MoveTo(0, 0))?;
         execute!(
@@ -600,7 +659,7 @@ impl Tui {
             ResetColor
         )?;
 
-        for (index, (line, kind)) in rows.iter().skip(start).enumerate() {
+        for (index, (line, kind)) in rows.iter().skip(start).take(body_height).enumerate() {
             execute!(
                 io::stdout(),
                 MoveTo(0, (index + 1) as u16),
@@ -618,13 +677,21 @@ impl Tui {
             self.context_chars,
             self.max_tool_calls
         );
+        let navigation = if self.scroll.offset > 0 {
+            format!(
+                "PgDn 向下 · 已向上滚动 {}/{} 行",
+                self.scroll.offset, max_offset
+            )
+        } else {
+            "↑↓ 历史 · PgUp/PgDn 滚动 · Ctrl-C 退出".to_owned()
+        };
         execute!(
             io::stdout(),
             MoveTo(0, height - 3),
             SetForegroundColor(Color::DarkGrey),
             Print(fit(&status, width)),
             MoveTo(0, height - 2),
-            Print(fit("↑↓ 历史 · Ctrl-C 退出 · /help 查看命令", width)),
+            Print(fit(&navigation, width)),
             ResetColor
         )?;
 
@@ -782,6 +849,49 @@ mod tests {
         assert!(UnicodeWidthStr::width(visible.as_str()) <= 6);
         assert!(cursor <= 5);
         assert!(visible.ends_with('试'));
+    }
+
+    #[test]
+    fn scrolling_is_clamped_and_page_down_returns_to_the_bottom() {
+        let mut scroll = ScrollState::default();
+        assert_eq!(scroll.visible_start(100, 80, 20), (80, 80));
+
+        for _ in 0..20 {
+            scroll.page_up(100, 20);
+        }
+        assert_eq!(scroll.visible_start(100, 80, 20), (0, 80));
+
+        scroll.page_down(20);
+        assert_eq!(scroll.visible_start(100, 80, 20), (19, 80));
+        for _ in 0..20 {
+            scroll.page_down(20);
+        }
+        assert_eq!(scroll.visible_start(100, 80, 20), (80, 80));
+    }
+
+    #[test]
+    fn appended_rows_do_not_move_a_scrolled_viewport() {
+        let mut scroll = ScrollState::default();
+        scroll.visible_start(100, 80, 20);
+        scroll.page_up(100, 20);
+        assert_eq!(scroll.visible_start(100, 80, 20).0, 61);
+
+        let (start, max_offset) = scroll.visible_start(110, 80, 20);
+        assert_eq!(start, 61);
+        assert_eq!(max_offset, 90);
+        assert_eq!(scroll.offset, 29);
+    }
+
+    #[test]
+    fn resizing_does_not_count_rewrapped_rows_as_new_output() {
+        let mut scroll = ScrollState::default();
+        scroll.visible_start(100, 80, 20);
+        scroll.page_up(100, 20);
+        scroll.visible_start(100, 80, 20);
+
+        let (start, _) = scroll.visible_start(140, 40, 20);
+        assert_eq!(start, 101);
+        assert_eq!(scroll.offset, 19);
     }
 
     #[test]
