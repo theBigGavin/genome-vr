@@ -1,4 +1,7 @@
-use std::{path::Path, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use anyhow::{Context, bail};
 use chrono::{DateTime, Utc};
@@ -134,9 +137,14 @@ pub struct EvidenceRecord {
 /// SQLite 工作存储：结构化状态是唯一事实来源，JSONL 只保留对话与审计导出。
 pub struct WorkStore {
     pub(crate) connection: Connection,
+    path: PathBuf,
 }
 
 impl WorkStore {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     pub fn open(path: &Path) -> anyhow::Result<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
@@ -198,7 +206,10 @@ impl WorkStore {
         )?;
         crate::discussion::migrate(&connection)?;
 
-        Ok(Self { connection })
+        Ok(Self {
+            connection,
+            path: path.to_path_buf(),
+        })
     }
 
     pub fn create_lane(&self, objective: &str) -> anyhow::Result<LaneRecord> {

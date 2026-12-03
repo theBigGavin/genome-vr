@@ -3,6 +3,7 @@
 //! 当前二进制仍在迁移到该架构；库中的工作存储可以独立测试和使用。
 
 pub mod agent;
+pub mod background;
 pub mod config;
 pub mod context;
 pub mod discussion;

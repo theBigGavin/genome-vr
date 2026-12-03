@@ -93,7 +93,7 @@ struct Choice {
     message: AssistantMessage,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct AssistantMessage {
     pub content: Option<String>,
     pub tool_calls: Option<Vec<ToolCall>>,
@@ -216,6 +216,7 @@ impl RetryPolicy {
     }
 }
 
+#[derive(Clone)]
 pub struct HttpProvider {
     client: reqwest::Client,
     config: Config,

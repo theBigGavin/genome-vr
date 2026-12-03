@@ -7,7 +7,7 @@ use serde::Deserialize;
 ///
 /// 不实现 Debug，降低意外使用 `println!("{config:?}")`
 /// 打印 api_key 的风险。
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct Config {
     pub base_url: String,
     pub api_key: String,

@@ -97,6 +97,11 @@ impl<W: Write> Terminal<W> {
         }
     }
 
+    /// 开始一轮新的主对话，重置上一轮是否收到流式文本的状态。
+    pub fn begin_turn(&mut self) {
+        self.streamed_text = false;
+    }
+
     pub fn has_streamed_text(&self) -> bool {
         self.streamed_text
     }
@@ -166,6 +171,17 @@ mod tests {
             String::from_utf8(terminal.into_inner()).unwrap(),
             "助手> 回答\n"
         );
+    }
+
+    #[test]
+    fn begin_turn_resets_streaming_state_for_non_streaming_messages() {
+        let mut terminal = Terminal::new(Vec::new(), false);
+        terminal.agent_delta("first").unwrap();
+        terminal.finish_agent_message().unwrap();
+        assert!(terminal.has_streamed_text());
+
+        terminal.begin_turn();
+        assert!(!terminal.has_streamed_text());
     }
 
     #[test]

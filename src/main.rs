@@ -1,6 +1,7 @@
 mod session;
 
 use genome_vr::{
+    background::BackgroundResult,
     config::Config,
     context::build_context,
     input::Input,
@@ -187,6 +188,7 @@ async fn main() -> anyhow::Result<()> {
     let work_store = work_store_for(&session)?;
     let tool_count = tools.len();
     let mut orchestrator = Orchestrator::with_tools(provider, work_store, tools);
+    let mut background_events = orchestrator.enable_background();
 
     info!(
         session_path = %session.path().display(),
@@ -234,6 +236,22 @@ async fn main() -> anyhow::Result<()> {
                         eprintln!("创建会话失败：{error:#}\n");
                     }
                 },
+
+                "/wait" => {
+                    match tokio::time::timeout(Duration::from_secs(120), background_events.recv())
+                        .await
+                    {
+                        Ok(Some(event)) => {
+                            handle_background_result(event, &mut session, &mut terminal)?;
+                        }
+                        Ok(None) => {
+                            println!("没有正在执行的后台任务。\n");
+                        }
+                        Err(_) => {
+                            println!("等待后台任务超时，请稍后继续。\n");
+                        }
+                    }
+                }
 
                 "/history" => {
                     print_history(&session);
@@ -286,6 +304,8 @@ async fn main() -> anyhow::Result<()> {
 
         session.messages_mut().push(Message::text("user", text));
 
+        terminal.begin_turn();
+
         let mut on_event = |event| {
             if let Err(error) = terminal.handle_event(event) {
                 eprintln!("无法显示流式回答：{error}");
@@ -295,6 +315,12 @@ async fn main() -> anyhow::Result<()> {
         // 运行期间 Ctrl-C 只取消本轮任务，不直接退出整个 CLI。
         let result = tokio::select! {
             result = orchestrator.handle_with_context(text, &history, &mut on_event) => result,
+            event = background_events.recv() => {
+                if let Some(event) = event {
+                    handle_background_result(event, &mut session, &mut terminal)?;
+                }
+                continue;
+            },
             signal = tokio::signal::ctrl_c() => {
                 match signal {
                     Ok(()) => Err(anyhow::anyhow!("用户通过 Ctrl-C 取消了本轮任务")),
@@ -376,14 +402,18 @@ fn open_existing_session(id: &str) -> anyhow::Result<Session> {
     Session::load_or_create(&path, SYSTEM_PROMPT)
 }
 
-fn work_store_for(session: &Session) -> anyhow::Result<WorkStore> {
+fn work_db_path(session: &Session) -> anyhow::Result<PathBuf> {
     let id = session
         .path()
         .file_stem()
         .context("会话路径缺少 ID")?
         .to_string_lossy();
 
-    WorkStore::open(&Path::new(".agent").join(id.as_ref()).join("work.db"))
+    Ok(Path::new(".agent").join(id.as_ref()).join("work.db"))
+}
+
+fn work_store_for(session: &Session) -> anyhow::Result<WorkStore> {
+    WorkStore::open(&work_db_path(session)?)
 }
 
 fn activate_session(
@@ -434,6 +464,38 @@ fn list_sessions(current: &Session) -> anyhow::Result<()> {
     }
 
     println!("  使用 /use <id> 切换会话\n");
+    Ok(())
+}
+
+fn handle_background_result(
+    event: BackgroundResult,
+    session: &mut Session,
+    terminal: &mut Terminal<io::Stdout>,
+) -> anyhow::Result<()> {
+    if event.session_path != work_db_path(session)? {
+        info!(
+            session_path = %event.session_path.display(),
+            "后台任务已完成，结果已保存在对应 Session 工作库"
+        );
+        return Ok(());
+    }
+
+    match event.result {
+        Ok(result) => {
+            let checkpoint = session.messages().len();
+            session
+                .messages_mut()
+                .push(Message::text("assistant", result.answer.clone()));
+            session.commit_or_rollback(checkpoint)?;
+
+            info!(lane_id = ?result.lane_id, "后台任务完成并写回主 Session");
+            terminal.agent_message(&result.answer)?;
+        }
+        Err(error) => {
+            eprintln!("后台任务失败：{error}\n");
+        }
+    }
+
     Ok(())
 }
 
@@ -535,6 +597,7 @@ fn print_notes(orchestrator: &Orchestrator<HttpProvider>, session: &Session) -> 
 fn print_help() {
     println!(
         "/new          创建新会话\n\
+         /wait         等待后台任务完成\n\
          /history      查看当前会话\n\
          /notes        查看讨论与笔记\n\
          /sessions     列出会话，* 表示当前会话\n\

@@ -7,6 +7,7 @@ use tracing::{debug, warn};
 
 use crate::{
     agent::{run_agent_with_stream_events, runtime_time_message},
+    background::{BackgroundManager, BackgroundResult, BackgroundRunner},
     discussion::{ProposalAction, ProposalRecord},
     model::{Message, ModelProvider, StreamEvent},
     tool::ToolRegistry,
@@ -40,6 +41,7 @@ enum ConfirmationDecision {
     Unclear,
 }
 
+#[derive(Debug)]
 pub struct OrchestratorResult {
     pub answer: String,
     pub lane_id: Option<String>,
@@ -50,6 +52,7 @@ pub struct Orchestrator<P: ModelProvider> {
     provider: P,
     store: WorkStore,
     tools: Arc<ToolRegistry>,
+    background: Option<Box<dyn BackgroundRunner>>,
 }
 
 impl<P: ModelProvider> Orchestrator<P> {
@@ -62,6 +65,7 @@ impl<P: ModelProvider> Orchestrator<P> {
             provider,
             store,
             tools,
+            background: None,
         }
     }
 
@@ -69,9 +73,25 @@ impl<P: ModelProvider> Orchestrator<P> {
         &self.store
     }
 
-    /// 切换 Session 时替换工作存储，Provider 与工具注册表保持复用。
+    /// 切换 Session 时替换工作存储，Provider、工具注册表和后台事件通道保持复用。
     pub fn replace_store(&mut self, store: WorkStore) {
+        if let Some(background) = self.background.as_mut() {
+            background.set_work_db(store.path().to_path_buf());
+        }
         self.store = store;
+    }
+
+    /// 启用后台 Lane 执行，并取出完成事件接收器。
+    pub fn enable_background(&mut self) -> tokio::sync::mpsc::UnboundedReceiver<BackgroundResult>
+    where
+        P: Clone + Send + 'static,
+    {
+        let mut manager =
+            BackgroundManager::new(self.provider.clone(), &self.store, Arc::clone(&self.tools));
+        let receiver = manager.take_receiver();
+        self.background = Some(Box::new(manager));
+
+        receiver.expect("后台接收器只应被取出一次")
     }
 
     pub async fn handle(&mut self, input: &str) -> anyhow::Result<OrchestratorResult> {
@@ -226,8 +246,14 @@ impl<P: ModelProvider> Orchestrator<P> {
             ConfirmationDecision::Confirm => {
                 self.store
                     .confirm_proposal(&proposal.id, &proposal.content_hash)?;
-                let result = self.dispatch_proposal(proposal, on_event).await?;
-                Ok(Some(result))
+
+                if let Some(background) = &self.background {
+                    let result = background.spawn(proposal.clone())?;
+                    Ok(Some(result))
+                } else {
+                    let result = self.dispatch_proposal(proposal, on_event).await?;
+                    Ok(Some(result))
+                }
             }
             ConfirmationDecision::Discuss => {
                 let answer = self
@@ -382,7 +408,7 @@ impl<P: ModelProvider> Orchestrator<P> {
         Ok(decision)
     }
 
-    async fn dispatch_proposal(
+    pub async fn dispatch_proposal(
         &mut self,
         proposal: &ProposalRecord,
         on_event: &mut dyn FnMut(StreamEvent),
