@@ -300,6 +300,8 @@ impl<P: ModelProvider> Orchestrator<P> {
             "你正在协助用户讨论一个尚未确认的执行提案。\
              你的任务是回答疑问、解释方案、比较取舍并根据讨论完善建议。\
              当前不能执行任何工具、修改文件或运行命令，也不能把讨论视为确认执行。\
+             不得声称已经读取、查看、修改或执行了任何文件、目录、命令或工具，\
+             不得编造包名、路径、文件内容、测试结果或其他具体事实；不确定时明确说明。\
              如果用户仍在讨论，不要催促其确认；回答后自然说明可以继续讨论，也可以明确确认执行。",
         )];
         messages.extend_from_slice(history);
@@ -373,7 +375,7 @@ impl<P: ModelProvider> Orchestrator<P> {
 
         let reply = self.provider.complete(&messages, &[]).await?;
         let content = reply.content.context("确认意图分析没有返回文本")?;
-        let decision = serde_json::from_str(&content).context("确认意图不是有效 JSON")?;
+        let decision = parse_confirmation_decision(&content)?;
         debug!(proposal_id = %proposal.id, decision = ?decision, "用户确认意图分析完成");
         Ok(decision)
     }
@@ -385,10 +387,10 @@ impl<P: ModelProvider> Orchestrator<P> {
     ) -> anyhow::Result<OrchestratorResult> {
         let discussion = self.store.discussion(&proposal.discussion_id)?;
         let notes = self.store.notes_for_discussion(&discussion.id)?;
+        // 讨论用于澄清，不应把“为什么”这类追问误当成新的执行目标。
+        // 只有结构化修订流程才能改变原始目标；当前一律执行提案最初的用户请求。
         let input = notes
-            .iter()
-            .rev()
-            .find(|note| note.sources.iter().any(|source| source == "user_input"))
+            .first()
             .map(|note| note.content.as_str())
             .context("提案缺少原始用户输入")?;
 
@@ -664,12 +666,32 @@ impl<P: ModelProvider> Orchestrator<P> {
                 })
                 .collect::<Vec<_>>();
 
+            let tool_outputs = self
+                .store
+                .lane_messages(lane_id)?
+                .into_iter()
+                .filter(|message| message.role == "tool")
+                .map(|message| {
+                    serde_json::json!({
+                        "tool_call_id": message.tool_call_id,
+                        "content": message
+                            .content
+                            .as_deref()
+                            .unwrap_or_default()
+                            .chars()
+                            .take(4_000)
+                            .collect::<String>(),
+                    })
+                })
+                .collect::<Vec<_>>();
+
             let messages = vec![
                 Message::text(
                     "system",
                     "你是主 Agent，负责验收 Lane 结果。根据用户目标、Worker 回答、\
-                     工作单和 Evidence 给出最终回答。测试通过、文件修改等声明必须有相应证据；\
-                     证据不足时明确指出，不得补写不存在的结果。保持简洁。",
+                     工作单、Evidence 和真实工具输出给出最终回答。测试通过、文件修改等声明必须有相应证据；\
+                     必须核对用户指定路径与工具参数，回答中的具体名称、数值和结论必须能在工具输出中找到依据；\
+                     证据不足或目标不一致时明确指出，不得补写不存在的结果。保持简洁。",
                 ),
                 Message::text(
                     "user",
@@ -680,6 +702,7 @@ impl<P: ModelProvider> Orchestrator<P> {
                         "work_status": completed.status.as_str(),
                         "work_result": completed.result,
                         "evidence": evidence_json,
+                        "tool_outputs": tool_outputs,
                     })
                     .to_string(),
                 ),
@@ -773,6 +796,12 @@ fn record_turn_evidence(
     }
 
     Ok(())
+}
+
+fn parse_confirmation_decision(content: &str) -> anyhow::Result<ConfirmationDecision> {
+    let trimmed = content.trim();
+    let json = extract_json_object(trimmed).unwrap_or(trimmed);
+    serde_json::from_str(json).context("确认意图不是有效 JSON")
 }
 
 fn parse_route(content: &str) -> anyhow::Result<RouteDecision> {
@@ -941,6 +970,15 @@ mod tests {
     ) -> anyhow::Result<OrchestratorResult> {
         let _proposal = orchestrator.handle(input).await?;
         orchestrator.handle("确认").await
+    }
+
+    #[test]
+    fn confirmation_parser_accepts_text_around_json() -> anyhow::Result<()> {
+        let decision =
+            parse_confirmation_decision("可以按这个方向执行。{\"decision\":\"confirm\"}")?;
+
+        assert!(matches!(decision, ConfirmationDecision::Confirm));
+        Ok(())
     }
 
     #[test]
@@ -1141,6 +1179,10 @@ mod tests {
         assert_eq!(confirmed.answer, "按讨论后的方案完成修复");
         assert_eq!(orchestrator.store.list_lanes()?.len(), 1);
         assert!(orchestrator.store.pending_proposals()?.is_empty());
+        let messages = orchestrator
+            .store
+            .lane_messages(confirmed.lane_id.as_deref().unwrap())?;
+        assert_eq!(messages[0].content.as_deref(), Some("修复 add"));
         Ok(())
     }
 
