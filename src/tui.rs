@@ -7,10 +7,10 @@ use std::{
 
 use anyhow::Context;
 use crossterm::{
-    cursor::{MoveTo, MoveToColumn},
+    cursor::MoveTo,
     event::{
-        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
-        MouseEventKind,
+        self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+        Event, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind,
     },
     execute,
     style::{Color, Print, ResetColor, SetForegroundColor},
@@ -160,11 +160,21 @@ impl TuiHandle {
 
 fn suspend_fullscreen() -> io::Result<()> {
     disable_raw_mode()?;
-    execute!(io::stdout(), DisableMouseCapture, LeaveAlternateScreen)
+    execute!(
+        io::stdout(),
+        DisableBracketedPaste,
+        DisableMouseCapture,
+        LeaveAlternateScreen
+    )
 }
 
 fn resume_fullscreen() -> io::Result<()> {
-    execute!(io::stdout(), EnterAlternateScreen, EnableMouseCapture)?;
+    execute!(
+        io::stdout(),
+        EnterAlternateScreen,
+        EnableMouseCapture,
+        EnableBracketedPaste
+    )?;
     enable_raw_mode()
 }
 
@@ -244,6 +254,7 @@ struct EditState {
     history: Vec<String>,
     history_index: Option<usize>,
     draft: Vec<char>,
+    preferred_column: Option<usize>,
 }
 
 impl EditState {
@@ -256,29 +267,116 @@ impl EditState {
         self.cursor = 0;
         self.history_index = None;
         self.draft.clear();
+        self.preferred_column = None;
     }
 
     fn set_text(&mut self, text: &str) {
         self.chars = text.chars().collect();
         self.cursor = self.chars.len();
+        self.preferred_column = None;
     }
 
     fn insert(&mut self, character: char) {
         self.chars.insert(self.cursor, character);
         self.cursor += 1;
+        self.preferred_column = None;
+    }
+
+    fn insert_str(&mut self, text: &str) {
+        for character in normalize_paste(text).chars() {
+            self.chars.insert(self.cursor, character);
+            self.cursor += 1;
+        }
+        self.preferred_column = None;
     }
 
     fn backspace(&mut self) {
         if self.cursor > 0 {
             self.cursor -= 1;
             self.chars.remove(self.cursor);
+            self.preferred_column = None;
         }
     }
 
     fn delete(&mut self) {
         if self.cursor < self.chars.len() {
             self.chars.remove(self.cursor);
+            self.preferred_column = None;
         }
+    }
+
+    fn move_left(&mut self) {
+        self.cursor = self.cursor.saturating_sub(1);
+        self.preferred_column = None;
+    }
+
+    fn move_right(&mut self) {
+        if self.cursor < self.chars.len() {
+            self.cursor += 1;
+        }
+        self.preferred_column = None;
+    }
+
+    fn line_start(&self) -> usize {
+        self.chars[..self.cursor]
+            .iter()
+            .rposition(|character| *character == '\n')
+            .map(|index| index + 1)
+            .unwrap_or(0)
+    }
+
+    fn line_end(&self) -> usize {
+        self.chars[self.cursor..]
+            .iter()
+            .position(|character| *character == '\n')
+            .map(|index| self.cursor + index)
+            .unwrap_or(self.chars.len())
+    }
+
+    fn move_home(&mut self) {
+        self.cursor = self.line_start();
+        self.preferred_column = None;
+    }
+
+    fn move_end(&mut self) {
+        self.cursor = self.line_end();
+        self.preferred_column = None;
+    }
+
+    fn move_up(&mut self) -> bool {
+        let line_start = self.line_start();
+        if line_start == 0 {
+            return false;
+        }
+        let previous_end = line_start - 1;
+        let previous_start = self.chars[..previous_end]
+            .iter()
+            .rposition(|character| *character == '\n')
+            .map(|index| index + 1)
+            .unwrap_or(0);
+        let current_column = chars_width(&self.chars[line_start..self.cursor]);
+        let desired = *self.preferred_column.get_or_insert(current_column);
+        self.cursor =
+            previous_start + index_for_width(&self.chars[previous_start..previous_end], desired);
+        true
+    }
+
+    fn move_down(&mut self) -> bool {
+        let line_start = self.line_start();
+        let line_end = self.line_end();
+        if line_end == self.chars.len() {
+            return false;
+        }
+        let next_start = line_end + 1;
+        let next_end = self.chars[next_start..]
+            .iter()
+            .position(|character| *character == '\n')
+            .map(|index| next_start + index)
+            .unwrap_or(self.chars.len());
+        let current_column = chars_width(&self.chars[line_start..self.cursor]);
+        let desired = *self.preferred_column.get_or_insert(current_column);
+        self.cursor = next_start + index_for_width(&self.chars[next_start..next_end], desired);
+        true
     }
 
     fn previous(&mut self) {
@@ -310,6 +408,7 @@ impl EditState {
             self.cursor = self.chars.len();
             self.history_index = None;
             self.draft.clear();
+            self.preferred_column = None;
         }
     }
 }
@@ -400,10 +499,20 @@ pub struct Tui {
 impl Tui {
     pub fn new(input: Input, handle: TuiHandle) -> anyhow::Result<Self> {
         if handle.active {
-            execute!(io::stdout(), EnterAlternateScreen, EnableMouseCapture)
-                .context("无法进入全屏终端")?;
+            execute!(
+                io::stdout(),
+                EnterAlternateScreen,
+                EnableMouseCapture,
+                EnableBracketedPaste
+            )
+            .context("无法进入全屏终端")?;
             if let Err(error) = enable_raw_mode() {
-                let _ = execute!(io::stdout(), DisableMouseCapture, LeaveAlternateScreen);
+                let _ = execute!(
+                    io::stdout(),
+                    DisableBracketedPaste,
+                    DisableMouseCapture,
+                    LeaveAlternateScreen
+                );
                 return Err(error).context("无法启用终端原始模式");
             }
         }
@@ -630,6 +739,10 @@ impl Tui {
             };
             let key = match event {
                 Event::Key(key) => key,
+                Event::Paste(text) => {
+                    self.edit.insert_str(&text);
+                    continue;
+                }
                 Event::Mouse(mouse) => {
                     match mouse.kind {
                         MouseEventKind::ScrollUp => self.scroll_up_lines(3),
@@ -648,11 +761,21 @@ impl Tui {
                 KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                     return Ok(TuiInput::Exit);
                 }
+                KeyCode::Char('j') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.edit.insert('\n');
+                }
                 KeyCode::Char('d')
                     if key.modifiers.contains(KeyModifiers::CONTROL)
                         && self.edit.chars.is_empty() =>
                 {
                     return Ok(TuiInput::Exit);
+                }
+                KeyCode::Enter
+                    if key
+                        .modifiers
+                        .intersects(KeyModifiers::ALT | KeyModifiers::SHIFT) =>
+                {
+                    self.edit.insert('\n');
                 }
                 KeyCode::Enter => {
                     let text = self.edit.text();
@@ -668,19 +791,24 @@ impl Tui {
                 }
                 KeyCode::Backspace => self.edit.backspace(),
                 KeyCode::Delete => self.edit.delete(),
-                KeyCode::Left => self.edit.cursor = self.edit.cursor.saturating_sub(1),
-                KeyCode::Right => {
-                    if self.edit.cursor < self.edit.chars.len() {
-                        self.edit.cursor += 1;
+                KeyCode::Left => self.edit.move_left(),
+                KeyCode::Right => self.edit.move_right(),
+                KeyCode::Home => self.edit.move_home(),
+                KeyCode::End => self.edit.move_end(),
+                KeyCode::Up => {
+                    if !self.edit.move_up() {
+                        self.edit.previous();
                     }
                 }
-                KeyCode::Home => self.edit.cursor = 0,
-                KeyCode::End => self.edit.cursor = self.edit.chars.len(),
-                KeyCode::Up => self.edit.previous(),
-                KeyCode::Down => self.edit.next(),
+                KeyCode::Down => {
+                    if !self.edit.move_down() {
+                        self.edit.next();
+                    }
+                }
                 KeyCode::PageUp => self.page_up(),
                 KeyCode::PageDown => self.page_down(),
                 KeyCode::Esc => return Ok(TuiInput::Exit),
+                KeyCode::Char('\n') => self.edit.insert('\n'),
                 KeyCode::Char(character)
                     if !key
                         .modifiers
@@ -773,7 +901,17 @@ impl Tui {
         let width = terminal_width.max(20);
         let height = terminal_height.max(8);
         let text_width = width as usize;
-        let body_height = height.saturating_sub(4) as usize;
+        let max_input_rows = ((height as usize) / 3).clamp(1, 5);
+        let input = multiline_input_view(
+            &self.edit.chars,
+            self.edit.cursor,
+            text_width,
+            max_input_rows,
+        );
+        let input_height = input.rows.len() as u16;
+        let status_row = height.saturating_sub(input_height + 2);
+        let input_start = height.saturating_sub(input_height);
+        let body_height = height.saturating_sub(input_height + 3) as usize;
         let rows = self.rendered_rows(text_width);
         let (start, max_offset) = self
             .scroll
@@ -813,34 +951,36 @@ impl Tui {
                 "滚轮/PgDn 向下 · 已向上滚动 {}/{} 行",
                 self.scroll.offset, max_offset
             )
+        } else if input.total_rows > input.rows.len() {
+            format!("输入共 {} 行 · Alt+Enter 换行", input.total_rows)
         } else {
-            "↑↓ 历史 · 滚轮/PgUp/PgDn 滚动 · Ctrl-C 退出".to_owned()
+            "Alt+Enter 换行 · ↑↓ 历史 · 滚轮/PgUp/PgDn 滚动".to_owned()
         };
         execute!(
             io::stdout(),
-            MoveTo(0, height - 3),
+            MoveTo(0, status_row),
             SetForegroundColor(Color::DarkGrey),
             Print(fit(&status, width)),
-            MoveTo(0, height - 2),
+            MoveTo(0, status_row + 1),
             Print(fit(&navigation, width)),
             ResetColor
         )?;
 
-        let prefix = "你> ";
-        let prefix_width = UnicodeWidthStr::width(prefix);
-        let available = text_width.saturating_sub(prefix_width);
-        let (visible, cursor_offset) = input_view(&self.edit.chars, self.edit.cursor, available);
+        for (index, row) in input.rows.iter().enumerate() {
+            execute!(
+                io::stdout(),
+                MoveTo(0, input_start + index as u16),
+                SetForegroundColor(Color::Cyan),
+                Print(row),
+                ResetColor
+            )?;
+        }
+
+        let cursor_column = input.cursor_column.min(text_width.saturating_sub(1));
         execute!(
             io::stdout(),
-            MoveTo(0, height - 1),
-            SetForegroundColor(Color::Cyan),
-            Print(prefix),
-            ResetColor,
-            Print(visible)
+            MoveTo(cursor_column as u16, input_start + input.cursor_row as u16)
         )?;
-
-        let cursor_column = (prefix_width + cursor_offset).min(text_width.saturating_sub(1));
-        execute!(io::stdout(), MoveToColumn(cursor_column as u16))?;
         io::stdout().flush()
     }
 }
@@ -849,7 +989,12 @@ impl Drop for Tui {
     fn drop(&mut self) {
         if self.handle.active {
             let _ = disable_raw_mode();
-            let _ = execute!(io::stdout(), DisableMouseCapture, LeaveAlternateScreen);
+            let _ = execute!(
+                io::stdout(),
+                DisableBracketedPaste,
+                DisableMouseCapture,
+                LeaveAlternateScreen
+            );
         }
     }
 }
@@ -895,6 +1040,102 @@ fn wrap_text(text: &str, width: usize) -> Vec<String> {
         rows.push(row);
     }
     rows
+}
+
+fn chars_width(chars: &[char]) -> usize {
+    chars
+        .iter()
+        .map(|character| UnicodeWidthChar::width(*character).unwrap_or(0))
+        .sum()
+}
+
+fn index_for_width(chars: &[char], desired: usize) -> usize {
+    let mut width = 0;
+    for (index, character) in chars.iter().enumerate() {
+        let character_width = UnicodeWidthChar::width(*character).unwrap_or(0);
+        if width + character_width > desired {
+            return index;
+        }
+        width += character_width;
+    }
+    chars.len()
+}
+
+fn normalize_paste(text: &str) -> String {
+    text.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace('\t', "    ")
+        .chars()
+        .filter(|character| !character.is_control() || *character == '\n')
+        .collect()
+}
+
+struct MultilineInputView {
+    rows: Vec<String>,
+    cursor_row: usize,
+    cursor_column: usize,
+    total_rows: usize,
+}
+
+fn multiline_input_view(
+    chars: &[char],
+    cursor: usize,
+    width: usize,
+    max_rows: usize,
+) -> MultilineInputView {
+    const PREFIX: &str = "你> ";
+    const CONTINUATION: &str = "    ";
+
+    let cursor = cursor.min(chars.len());
+    let prefix_width = UnicodeWidthStr::width(PREFIX);
+    let content_width = width.saturating_sub(prefix_width);
+    let mut bounds = Vec::new();
+    let mut start = 0;
+    for (index, character) in chars.iter().enumerate() {
+        if *character == '\n' {
+            bounds.push((start, index));
+            start = index + 1;
+        }
+    }
+    bounds.push((start, chars.len()));
+
+    let current_line = bounds
+        .iter()
+        .position(|(start, end)| cursor >= *start && cursor <= *end)
+        .unwrap_or(bounds.len() - 1);
+    let max_rows = max_rows.max(1);
+    let window_start = current_line.saturating_sub(max_rows - 1);
+    let mut rows = Vec::new();
+    let mut cursor_row = 0;
+    let mut cursor_column = prefix_width;
+
+    for (line_index, (start, end)) in bounds.iter().enumerate().skip(window_start).take(max_rows) {
+        let local_cursor = if line_index == current_line {
+            cursor - *start
+        } else {
+            end - start
+        };
+        let (visible, offset) = input_view(&chars[*start..*end], local_cursor, content_width);
+        rows.push(format!(
+            "{}{visible}",
+            if line_index == 0 {
+                PREFIX
+            } else {
+                CONTINUATION
+            }
+        ));
+        if line_index == current_line {
+            cursor_row = line_index - window_start;
+            cursor_column = prefix_width + offset;
+        }
+    }
+
+    MultilineInputView {
+        rows,
+        cursor_row,
+        cursor_column,
+        total_rows: bounds.len(),
+    }
 }
 
 /// 返回输入窗口及光标的显示列，确保中文不会被按字符数误算。
@@ -943,6 +1184,53 @@ mod tests {
         edit.backspace();
         edit.delete();
         assert_eq!(edit.text(), "修复 add（溢出");
+    }
+
+    #[test]
+    fn multiline_edit_moves_vertically_by_display_width() {
+        let mut edit = EditState::default();
+        edit.set_text("第一行\n短\n第三行");
+        edit.cursor = 8;
+
+        assert!(edit.move_up());
+        assert_eq!(edit.cursor, 5);
+        assert!(edit.move_up());
+        assert_eq!(edit.cursor, 2);
+        assert!(!edit.move_up());
+        assert!(edit.move_down());
+        assert_eq!(edit.cursor, 5);
+        assert!(edit.move_down());
+        assert_eq!(edit.cursor, 8);
+
+        edit.move_home();
+        assert_eq!(edit.cursor, 6);
+        edit.move_end();
+        assert_eq!(edit.cursor, 9);
+    }
+
+    #[test]
+    fn paste_is_normalized_without_submitting_lines() {
+        let mut edit = EditState::default();
+        edit.insert_str("/粘贴\r\n第二行\tX\u{7}");
+        assert_eq!(edit.text(), "/粘贴\n第二行    X");
+
+        let view = multiline_input_view(&edit.chars, edit.cursor, 40, 2);
+        assert_eq!(view.rows.len(), 2);
+        assert_eq!(view.total_rows, 2);
+        assert_eq!(view.cursor_row, 1);
+        assert!(view.rows[1].ends_with("第二行    X"));
+    }
+
+    #[test]
+    fn multiline_input_window_keeps_the_cursor_visible() {
+        let mut edit = EditState::default();
+        edit.set_text("第一\n第二\n第三");
+        let view = multiline_input_view(&edit.chars, edit.cursor, 30, 2);
+        assert_eq!(view.rows.len(), 2);
+        assert_eq!(view.total_rows, 3);
+        assert_eq!(view.cursor_row, 1);
+        assert!(view.rows[0].ends_with("第二"));
+        assert!(view.rows[1].ends_with("第三"));
     }
 
     #[test]

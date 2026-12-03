@@ -79,6 +79,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn history_round_trip_preserves_multiline_input() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("history.txt");
+        let mut input = Input::open(&path)?;
+        input.record("第一行\n第二行")?;
+
+        let restored = Input::open(&path)?;
+        assert_eq!(restored.entries(), vec!["第一行\n第二行".to_owned()]);
+        Ok(())
+    }
+
+    #[test]
     fn history_round_trip_preserves_chinese_input() -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("history.txt");
