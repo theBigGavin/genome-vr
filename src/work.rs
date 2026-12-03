@@ -133,7 +133,7 @@ pub struct EvidenceRecord {
 
 /// SQLite 工作存储：结构化状态是唯一事实来源，JSONL 只保留对话与审计导出。
 pub struct WorkStore {
-    connection: Connection,
+    pub(crate) connection: Connection,
 }
 
 impl WorkStore {
@@ -196,7 +196,7 @@ impl WorkStore {
                 created_at TEXT NOT NULL
             );",
         )?;
-        connection.execute("PRAGMA user_version = 3", [])?;
+        crate::discussion::migrate(&connection)?;
 
         Ok(Self { connection })
     }
