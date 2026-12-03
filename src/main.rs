@@ -2,6 +2,7 @@ mod session;
 
 use genome_vr::{
     config::Config,
+    input::Input,
     model::{HttpProvider, Message},
     orchestrator::Orchestrator,
     terminal::{Terminal, log_writer},
@@ -191,21 +192,16 @@ async fn main() -> anyhow::Result<()> {
         "Orchestrator 初始化完成"
     );
 
-    let stdin = io::stdin();
-    let mut input = String::new();
+    let mut input = Input::open(Path::new(".agent/input_history.txt"))?;
     let mut terminal = Terminal::stdout();
 
     loop {
-        terminal.user_prompt()?;
-        io::stdout().flush()?;
-
-        input.clear();
-
-        if stdin.read_line(&mut input)? == 0 {
+        let prompt = terminal.user_prompt_text();
+        let Some(line) = input.read_line(&prompt)? else {
             break;
-        }
+        };
 
-        let text = input.trim();
+        let text = line.trim();
 
         if text.is_empty() {
             continue;

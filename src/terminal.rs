@@ -58,12 +58,17 @@ impl<W: Write> Terminal<W> {
         }
     }
 
-    pub fn user_prompt(&mut self) -> io::Result<()> {
+    pub fn user_prompt_text(&self) -> String {
         if self.styled {
-            self.write("\x1b[1;36m你>\x1b[0m ".as_bytes())
+            "\x1b[1;36m你>\x1b[0m ".to_owned()
         } else {
-            self.write("你> ".as_bytes())
+            "你> ".to_owned()
         }
+    }
+
+    pub fn user_prompt(&mut self) -> io::Result<()> {
+        let prompt = self.user_prompt_text();
+        self.write(prompt.as_bytes())
     }
 
     pub fn agent_delta(&mut self, text: &str) -> io::Result<()> {

@@ -6,6 +6,7 @@ pub mod agent;
 pub mod config;
 pub mod context;
 pub mod discussion;
+pub mod input;
 pub mod model;
 pub mod orchestrator;
 pub mod terminal;
