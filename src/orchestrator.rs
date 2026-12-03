@@ -205,13 +205,13 @@ impl<P: ModelProvider> Orchestrator<P> {
             .is_some_and(|expires| expires <= chrono::Utc::now())
         {
             self.store.pause_discussion(&proposal.discussion_id)?;
-            let answer =
-                "之前的提案已过期，没有执行任何操作。你可以重新说明希望推进的方向。".to_owned();
-            on_event(StreamEvent::Text(answer.clone()));
-            return Ok(Some(OrchestratorResult {
-                answer,
-                lane_id: None,
-            }));
+            debug!(
+                proposal_id = %proposal.id,
+                "过期提案已失效，继续处理新的用户输入"
+            );
+
+            // 过期只是不再执行旧提案，不能替代或阻断当前问题的正常路由。
+            return Ok(None);
         }
 
         let decision = self.classify_confirmation(proposal, input, history).await?;
@@ -1003,6 +1003,37 @@ mod tests {
         assert!(result.lane_id.is_none());
         assert!(orchestrator.store.pending_proposals()?.is_empty());
         assert!(orchestrator.store.list_lanes()?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn expired_proposal_does_not_block_history_question() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = WorkStore::open(&directory.path().join("work.db"))?;
+        let discussion = store.create_discussion("旧提案")?;
+        let proposal = store.create_proposal(
+            &discussion.id,
+            crate::discussion::ProposalAction::NewLane,
+            None,
+            "code_change",
+            Some(chrono::Utc::now() - chrono::Duration::seconds(1)),
+        )?;
+        let provider = FallibleProvider {
+            replies: VecDeque::from([
+                Ok(text_message(r#"{"action":"direct"}"#)),
+                Ok(text_message("历史任务回顾")),
+            ]),
+        };
+        let mut orchestrator = Orchestrator::new(provider, store);
+
+        let result = orchestrator.handle("我之前让你做了什么事?").await?;
+
+        assert_eq!(result.answer, "历史任务回顾");
+        assert!(orchestrator.store.pending_proposals()?.is_empty());
+        assert_eq!(
+            orchestrator.store.proposal(&proposal.id)?.status,
+            crate::discussion::ProposalStatus::Expired
+        );
         Ok(())
     }
 
