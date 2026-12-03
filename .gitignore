@@ -4,3 +4,5 @@ config.toml
 sessions/
 session.jsonl
 .agent/
+experience/calculator/target/
+experience/calculator/Cargo.lock
