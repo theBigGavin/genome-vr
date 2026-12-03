@@ -54,7 +54,10 @@ pub fn runtime_time_message() -> Message {
         format!(
             "宿主观察时间：now={compact_utc}；\
              本地时间：{local_rfc3339}。\
-             这是本次模型请求构造时的时间，不是最终回答完成时间。"
+             这是本次模型请求构造时的时间，不是最终回答完成时间。\
+             当用户询问日期、时间、现在、今天、昨天、最近、是否过期、耗时或任何时间相关问题时，\
+             必须优先使用本条注入的 UTC 和本地时间，禁止回答“没有时间信息”，\
+             禁止自行估算或编造当前时间；涉及比较或计算时，以本条时间为参照并说明。"
         ),
     )
 }
@@ -308,6 +311,17 @@ mod tests {
         model::{AssistantMessage, FunctionCall, ToolCall, ToolDefinition},
         tool::{ReadFileTool, Tool},
     };
+
+    #[test]
+    fn time_message_requires_using_injected_time_for_time_questions() {
+        let message = runtime_time_message();
+        let content = message.content.as_deref().unwrap_or_default();
+
+        assert!(content.contains("时间相关问题"));
+        assert!(content.contains("禁止回答“没有时间信息”"));
+        assert!(content.contains("禁止自行估算或编造当前时间"));
+        assert!(content.contains("必须优先使用本条注入的 UTC 和本地时间"));
+    }
 
     #[test]
     fn default_model_timeout_covers_provider_retries() {
