@@ -8,6 +8,7 @@ use chrono::{Local, Utc};
 use tracing::{debug, info};
 
 use crate::{
+    config::Config,
     context::build_context,
     model::{Message, ModelProvider, StreamEvent},
     tool::{ToolContext, ToolRegistry},
@@ -19,6 +20,7 @@ use crate::{
 #[derive(Clone, Copy, Debug)]
 pub struct AgentLimits {
     pub max_steps: usize,
+    pub max_tool_calls: usize,
     pub max_context_chars: usize,
     pub model_timeout: Duration,
     pub tool_timeout: Duration,
@@ -28,12 +30,23 @@ pub struct AgentLimits {
 impl Default for AgentLimits {
     fn default() -> Self {
         Self {
-            max_steps: 8,
+            max_steps: 16,
+            max_tool_calls: 32,
             max_context_chars: 24_000,
             // 单次模型步骤最多包含 3 次 HTTP 尝试；超时必须覆盖重试，而不是只覆盖第一次。
             model_timeout: Duration::from_secs(210),
             tool_timeout: Duration::from_secs(10),
             total_timeout: Duration::from_secs(600),
+        }
+    }
+}
+
+impl AgentLimits {
+    pub fn from_config(config: &Config) -> Self {
+        Self {
+            max_steps: config.max_steps,
+            max_tool_calls: config.max_tool_calls,
+            ..Self::default()
         }
     }
 }
@@ -128,7 +141,7 @@ pub async fn run_agent_with_limits_and_events<P: ModelProvider>(
     .await
 }
 
-async fn run_agent_with_limits_and_stream_events<P: ModelProvider>(
+pub(crate) async fn run_agent_with_limits_and_stream_events<P: ModelProvider>(
     provider: &mut P,
     messages: &mut Vec<Message>,
     tools: &Arc<ToolRegistry>,
@@ -169,6 +182,7 @@ async fn run_agent_inner<P: ModelProvider>(
 
     let definitions = tools.definitions();
     let run_started = Instant::now();
+    let mut tool_calls_used = 0_usize;
     let tool_context = ToolContext::default();
     let _cancel_on_drop = CancelToolsOnDrop(tool_context.clone());
 
@@ -230,8 +244,19 @@ async fn run_agent_inner<P: ModelProvider>(
             });
 
             for call in calls {
+                if tool_calls_used >= limits.max_tool_calls {
+                    bail!(
+                        "工具调用次数超过限制：{} / {}",
+                        tool_calls_used,
+                        limits.max_tool_calls
+                    );
+                }
+                tool_calls_used += 1;
+
                 debug!(
                     call_id = %call.id,
+                    tool_calls_used,
+                    max_tool_calls = limits.max_tool_calls,
                     tool = %call.function.name,
                     arguments = %call.function.arguments,
                     "开始执行工具"
@@ -615,6 +640,38 @@ mod tests {
             .unwrap_err();
 
         assert!(error.to_string().contains("整轮任务超过总时间限制"));
+    }
+
+    #[tokio::test]
+    async fn max_tool_calls_is_enforced() {
+        let tool_call = |id: &str| ToolCall {
+            id: id.to_owned(),
+            function: FunctionCall {
+                name: "slow_tool".to_owned(),
+                arguments: "{}".to_owned(),
+            },
+        };
+        let mut provider = MockProvider::new(vec![AssistantMessage {
+            content: None,
+            tool_calls: Some(vec![tool_call("call_1"), tool_call("call_2")]),
+        }]);
+        let mut messages = vec![
+            Message::text("system", "测试系统规则"),
+            Message::text("user", "连续调用两个工具"),
+        ];
+        let mut registry = ToolRegistry::new();
+        registry.register(SlowTool).unwrap();
+        let tools = Arc::new(registry);
+        let limits = AgentLimits {
+            max_tool_calls: 1,
+            ..AgentLimits::default()
+        };
+
+        let error = run_agent_with_limits(&mut provider, &mut messages, &tools, limits)
+            .await
+            .unwrap_err();
+
+        assert!(error.to_string().contains("工具调用次数超过限制：1 / 1"));
     }
 
     #[tokio::test]

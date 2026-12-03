@@ -16,6 +16,7 @@ struct ChatRequest<'a> {
     messages: Vec<Message>,
     tools: Vec<ToolDefinition>,
     stream: bool,
+    max_tokens: u32,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -232,6 +233,10 @@ impl HttpProvider {
         }
     }
 
+    pub fn agent_limits(&self) -> crate::agent::AgentLimits {
+        crate::agent::AgentLimits::from_config(&self.config)
+    }
+
     #[cfg(test)]
     pub fn with_retry_policy(mut self, retry_policy: RetryPolicy) -> Self {
         self.retry_policy = retry_policy;
@@ -263,6 +268,7 @@ impl HttpProvider {
                 &self.config.base_url,
                 &self.config.api_key,
                 &self.config.model,
+                self.config.max_tokens,
                 messages,
                 tools,
                 stream,
@@ -340,6 +346,7 @@ async fn chat(
     base_url: &str,
     api_key: &str,
     model: &str,
+    max_tokens: u32,
     messages: &[Message],
     tools: &[ToolDefinition],
     stream: bool,
@@ -350,6 +357,7 @@ async fn chat(
         messages: messages.to_vec(),
         tools: tools.to_vec(),
         stream,
+        max_tokens,
     };
 
     let tool_names: Vec<&str> = request
@@ -627,6 +635,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn request_includes_configured_max_tokens() {
+        let request = ChatRequest {
+            model: "test-model",
+            messages: Vec::new(),
+            tools: Vec::new(),
+            stream: false,
+            max_tokens: 8192,
+        };
+        let value = serde_json::to_value(request).unwrap();
+        assert_eq!(value["max_tokens"], 8192);
+    }
+
+    #[test]
     fn tool_result_preserves_call_id() -> anyhow::Result<()> {
         let message = Message::tool_result("call_123".to_owned(), "file content".to_owned());
         let value = serde_json::to_value(message)?;
@@ -685,6 +706,9 @@ mod tests {
             base_url: format!("http://{address}"),
             api_key: "test-key".to_owned(),
             model: "test-model".to_owned(),
+            max_tokens: 4096,
+            max_steps: 16,
+            max_tool_calls: 32,
         };
         let mut provider =
             HttpProvider::new(reqwest::Client::new(), config).with_retry_policy(RetryPolicy {
@@ -738,6 +762,9 @@ mod tests {
             base_url: format!("http://{address}"),
             api_key: "test-key".to_owned(),
             model: "test-model".to_owned(),
+            max_tokens: 4096,
+            max_steps: 16,
+            max_tool_calls: 32,
         };
         let mut provider = HttpProvider::new(reqwest::Client::new(), config);
         let mut streamed = String::new();

@@ -1,6 +1,6 @@
 use std::fs;
 
-use anyhow::Context;
+use anyhow::{Context, bail};
 use serde::Deserialize;
 
 /// 应用启动时需要的模型服务配置。
@@ -12,6 +12,27 @@ pub struct Config {
     pub base_url: String,
     pub api_key: String,
     pub model: String,
+
+    #[serde(default = "default_max_tokens")]
+    pub max_tokens: u32,
+
+    #[serde(default = "default_max_steps")]
+    pub max_steps: usize,
+
+    #[serde(default = "default_max_tool_calls")]
+    pub max_tool_calls: usize,
+}
+
+const fn default_max_tokens() -> u32 {
+    4096
+}
+
+const fn default_max_steps() -> usize {
+    16
+}
+
+const fn default_max_tool_calls() -> usize {
+    32
 }
 
 impl Config {
@@ -22,8 +43,60 @@ impl Config {
     pub fn load(path: &str) -> anyhow::Result<Self> {
         let text = fs::read_to_string(path).with_context(|| format!("无法读取配置文件：{path}"))?;
 
-        let config = toml::from_str(&text).with_context(|| format!("无法解析配置文件：{path}"))?;
+        let config: Self =
+            toml::from_str(&text).with_context(|| format!("无法解析配置文件：{path}"))?;
+
+        if config.max_tokens == 0 {
+            bail!("max_tokens 必须大于 0");
+        }
+        if config.max_steps == 0 {
+            bail!("max_steps 必须大于 0");
+        }
+        if config.max_tool_calls == 0 {
+            bail!("max_tool_calls 必须大于 0");
+        }
 
         Ok(config)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn limits_have_defaults_and_can_be_overridden() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        fs::write(
+            &path,
+            r#"
+base_url = "http://localhost:1234"
+api_key = "secret"
+model = "test"
+"#,
+        )
+        .unwrap();
+        let defaults = Config::load(path.to_str().unwrap()).unwrap();
+        assert_eq!(defaults.max_tokens, 4096);
+        assert_eq!(defaults.max_steps, 16);
+        assert_eq!(defaults.max_tool_calls, 32);
+
+        fs::write(
+            &path,
+            r#"
+base_url = "http://localhost:1234"
+api_key = "secret"
+model = "test"
+max_tokens = 8192
+max_steps = 24
+max_tool_calls = 64
+"#,
+        )
+        .unwrap();
+        let custom = Config::load(path.to_str().unwrap()).unwrap();
+        assert_eq!(custom.max_tokens, 8192);
+        assert_eq!(custom.max_steps, 24);
+        assert_eq!(custom.max_tool_calls, 64);
     }
 }

@@ -187,7 +187,8 @@ async fn main() -> anyhow::Result<()> {
     let mut session = Session::load_or_create(&default_path, SYSTEM_PROMPT)?;
     let work_store = work_store_for(&session)?;
     let tool_count = tools.len();
-    let mut orchestrator = Orchestrator::with_tools(provider, work_store, tools);
+    let limits = provider.agent_limits();
+    let mut orchestrator = Orchestrator::with_limits(provider, work_store, tools, limits);
     let mut background_events = orchestrator.enable_background();
 
     info!(

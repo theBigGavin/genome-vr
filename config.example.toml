@@ -1,0 +1,12 @@
+base_url = "https://your-openai-compatible-endpoint/v1"
+api_key = "replace-with-your-api-key"
+model = "your-model-name"
+
+# 模型单次生成上限
+max_tokens = 4096
+
+# 每轮 Agent 最多推理步数
+max_steps = 16
+
+# 每轮任务最多实际执行工具次数
+max_tool_calls = 32

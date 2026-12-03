@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 use tracing::{debug, warn};
 
 use crate::{
-    agent::{run_agent_with_stream_events, runtime_time_message},
+    agent::{AgentLimits, run_agent_with_limits_and_stream_events, runtime_time_message},
     background::{BackgroundManager, BackgroundResult, BackgroundRunner},
     discussion::{ProposalAction, ProposalRecord},
     model::{Message, ModelProvider, StreamEvent},
@@ -52,6 +52,7 @@ pub struct Orchestrator<P: ModelProvider> {
     provider: P,
     store: WorkStore,
     tools: Arc<ToolRegistry>,
+    limits: AgentLimits,
     background: Option<Box<dyn BackgroundRunner>>,
 }
 
@@ -65,8 +66,20 @@ impl<P: ModelProvider> Orchestrator<P> {
             provider,
             store,
             tools,
+            limits: AgentLimits::default(),
             background: None,
         }
+    }
+
+    pub fn with_limits(
+        provider: P,
+        store: WorkStore,
+        tools: Arc<ToolRegistry>,
+        limits: AgentLimits,
+    ) -> Self {
+        let mut orchestrator = Self::with_tools(provider, store, tools);
+        orchestrator.limits = limits;
+        orchestrator
     }
 
     pub fn store(&self) -> &WorkStore {
@@ -590,10 +603,11 @@ impl<P: ModelProvider> Orchestrator<P> {
 
         let work_item = start_work_item(&mut self.store, lane_id, input)?;
         // Worker 回答先交给主 Agent 验收，不直接向用户流式展示。
-        let result = run_agent_with_stream_events(
+        let result = run_agent_with_limits_and_stream_events(
             &mut self.provider,
             &mut messages,
             &self.tools,
+            self.limits,
             &mut |_| {},
         )
         .await;
