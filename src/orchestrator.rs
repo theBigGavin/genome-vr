@@ -160,16 +160,21 @@ impl<P: ModelProvider> Orchestrator<P> {
         };
 
         let discussion = self.store.create_discussion(&objective)?;
-        self.store.add_note(
+        self.store.add_structured_note(
             &discussion.id,
-            input,
-            vec![
-                "user_input".to_owned(),
-                target_lane_id
-                    .clone()
-                    .unwrap_or_else(|| "router".to_owned()),
-            ],
-            vec!["等待用户确认是否推进".to_owned()],
+            crate::discussion::NewNote {
+                kind: crate::discussion::NoteKind::UserInput,
+                title: "原始用户目标".to_owned(),
+                facts: vec![format!("用户希望：{input}")],
+                content: input.to_owned(),
+                sources: vec![
+                    "user_input".to_owned(),
+                    target_lane_id
+                        .clone()
+                        .unwrap_or_else(|| "router".to_owned()),
+                ],
+                open_questions: vec!["等待用户确认是否推进".to_owned()],
+            },
         )?;
         let proposal = self.store.create_proposal(
             &discussion.id,
@@ -271,11 +276,16 @@ impl<P: ModelProvider> Orchestrator<P> {
         on_event: &mut dyn FnMut(StreamEvent),
     ) -> anyhow::Result<OrchestratorResult> {
         let discussion = self.store.discussion(&proposal.discussion_id)?;
-        self.store.add_note(
+        self.store.add_structured_note(
             &discussion.id,
-            input,
-            vec!["user_input".to_owned(), "discussion".to_owned()],
-            Vec::new(),
+            crate::discussion::NewNote {
+                kind: crate::discussion::NoteKind::UserInput,
+                title: "用户补充讨论".to_owned(),
+                facts: vec![format!("用户补充：{input}")],
+                content: input.to_owned(),
+                sources: vec!["user_input".to_owned(), "discussion".to_owned()],
+                open_questions: Vec::new(),
+            },
         )?;
 
         let notes = self.store.notes_for_discussion(&discussion.id)?;
@@ -308,11 +318,16 @@ impl<P: ModelProvider> Orchestrator<P> {
         let answer = reply.content.context("提案讨论没有返回文本")?;
 
         // 同时保存用户补充和助手回答，后续确认可沿用到最新讨论。
-        self.store.add_note(
+        self.store.add_structured_note(
             &discussion.id,
-            &answer,
-            vec!["assistant".to_owned(), "discussion".to_owned()],
-            Vec::new(),
+            crate::discussion::NewNote {
+                kind: crate::discussion::NoteKind::AssistantAnalysis,
+                title: "提案讨论与方案说明".to_owned(),
+                facts: vec![format!("助手分析：{answer}")],
+                content: answer.clone(),
+                sources: vec!["assistant".to_owned(), "discussion".to_owned()],
+                open_questions: Vec::new(),
+            },
         )?;
         self.store.renew_proposal(
             &proposal.id,
@@ -392,6 +407,38 @@ impl<P: ModelProvider> Orchestrator<P> {
                 (lane_id, answer)
             }
         };
+
+        if let Some(work_item) = self.store.lane_work_items(&lane_id)?.last() {
+            let evidence = self.store.evidence_for_work_item(&work_item.id)?;
+            let mut facts = vec![
+                format!(
+                    "工作单 {} 状态：{}",
+                    work_item.id,
+                    work_item.status.as_str()
+                ),
+                format!("执行结果：{answer}"),
+            ];
+            facts.extend(
+                evidence.iter().map(|record| {
+                    format!("证据：{}（{}）", record.description, record.content_hash)
+                }),
+            );
+
+            self.store.add_structured_note(
+                &discussion.id,
+                crate::discussion::NewNote {
+                    kind: crate::discussion::NoteKind::ExecutionSummary,
+                    title: "执行结果与证据".to_owned(),
+                    facts,
+                    content: answer.clone(),
+                    sources: vec![
+                        format!("work_item:{}", work_item.id),
+                        format!("lane:{lane_id}"),
+                    ],
+                    open_questions: Vec::new(),
+                },
+            )?;
+        }
 
         let summary = format!(
             "提案 {} 已确认并执行。结果摘要：{}",

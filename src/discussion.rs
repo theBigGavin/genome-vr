@@ -103,11 +103,53 @@ pub struct DiscussionRecord {
     pub updated_at: DateTime<Utc>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoteKind {
+    UserInput,
+    Investigation,
+    AssistantAnalysis,
+    ExecutionSummary,
+}
+
+impl NoteKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::UserInput => "user_input",
+            Self::Investigation => "investigation",
+            Self::AssistantAnalysis => "assistant_analysis",
+            Self::ExecutionSummary => "execution_summary",
+        }
+    }
+
+    fn from_str(value: &str) -> anyhow::Result<Self> {
+        match value {
+            "user_input" => Ok(Self::UserInput),
+            "investigation" => Ok(Self::Investigation),
+            "assistant_analysis" => Ok(Self::AssistantAnalysis),
+            "execution_summary" => Ok(Self::ExecutionSummary),
+            _ => bail!("未知 NoteKind：{value}"),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct NewNote {
+    pub kind: NoteKind,
+    pub title: String,
+    pub facts: Vec<String>,
+    pub content: String,
+    pub sources: Vec<String>,
+    pub open_questions: Vec<String>,
+}
+
 #[derive(Clone, Debug)]
 pub struct NoteRecord {
     pub id: String,
     pub discussion_id: String,
     pub version: u64,
+    pub kind: NoteKind,
+    pub title: String,
+    pub facts: Vec<String>,
     pub content: String,
     pub sources: Vec<String>,
     pub open_questions: Vec<String>,
@@ -160,8 +202,49 @@ pub(crate) fn migrate(connection: &Connection) -> anyhow::Result<()> {
             created_at TEXT NOT NULL,
             expires_at TEXT
         );
-        PRAGMA user_version = 4;",
+        PRAGMA user_version = 5;",
     )?;
+    ensure_column(
+        connection,
+        "notes",
+        "kind",
+        "TEXT NOT NULL DEFAULT 'investigation'",
+    )?;
+    ensure_column(connection, "notes", "title", "TEXT NOT NULL DEFAULT ''")?;
+    ensure_column(
+        connection,
+        "notes",
+        "facts_json",
+        "TEXT NOT NULL DEFAULT '[]'",
+    )?;
+
+    // 为结构化升级前的记录补齐可读标题和事实，避免旧笔记迁移后信息缺失。
+    connection.execute("UPDATE notes SET title = '讨论笔记' WHERE title = ''", [])?;
+    connection.execute(
+        "UPDATE notes SET facts_json = json_array(content) WHERE facts_json = '[]'",
+        [],
+    )?;
+    Ok(())
+}
+
+fn ensure_column(
+    connection: &Connection,
+    table: &str,
+    column: &str,
+    definition: &str,
+) -> anyhow::Result<()> {
+    let mut statement = connection.prepare(&format!("PRAGMA table_info({table})"))?;
+    let columns = statement
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let exists = columns.iter().any(|name| name == column);
+
+    if !exists {
+        connection.execute(
+            &format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"),
+            [],
+        )?;
+    }
     Ok(())
 }
 
@@ -196,6 +279,33 @@ impl WorkStore {
         sources: Vec<String>,
         open_questions: Vec<String>,
     ) -> anyhow::Result<NoteRecord> {
+        self.add_structured_note(
+            discussion_id,
+            NewNote {
+                kind: NoteKind::Investigation,
+                title: "讨论笔记".to_owned(),
+                facts: Vec::new(),
+                content: content.to_owned(),
+                sources,
+                open_questions,
+            },
+        )
+    }
+
+    pub fn add_structured_note(
+        &self,
+        discussion_id: &str,
+        note: NewNote,
+    ) -> anyhow::Result<NoteRecord> {
+        let NewNote {
+            kind,
+            title,
+            facts,
+            content,
+            sources,
+            open_questions,
+        } = note;
+
         if content.trim().is_empty() {
             bail!("笔记内容不能为空");
         }
@@ -214,8 +324,11 @@ impl WorkStore {
             id: Uuid::new_v4().to_string(),
             discussion_id: discussion_id.to_owned(),
             version,
+            kind,
+            title: title.to_owned(),
+            facts,
             content: content.to_owned(),
-            content_hash: hash_text(content),
+            content_hash: hash_text(&content),
             sources,
             open_questions,
             created_at: Utc::now(),
@@ -223,13 +336,16 @@ impl WorkStore {
 
         self.connection.execute(
             "INSERT INTO notes
-             (id, discussion_id, version, content, sources_json,
-              open_questions_json, content_hash, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+             (id, discussion_id, version, kind, title, facts_json, content,
+              sources_json, open_questions_json, content_hash, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 note.id,
                 note.discussion_id,
                 note.version,
+                note.kind.as_str(),
+                note.title,
+                serde_json::to_string(&note.facts)?,
                 note.content,
                 serde_json::to_string(&note.sources)?,
                 serde_json::to_string(&note.open_questions)?,
@@ -247,14 +363,14 @@ impl WorkStore {
 
     pub fn notes_for_discussion(&self, discussion_id: &str) -> anyhow::Result<Vec<NoteRecord>> {
         let mut statement = self.connection.prepare(
-            "SELECT id, discussion_id, version, content, sources_json,
-                    open_questions_json, content_hash, created_at
+            "SELECT id, discussion_id, version, kind, title, facts_json, content,
+                    sources_json, open_questions_json, content_hash, created_at
              FROM notes WHERE discussion_id = ?1 ORDER BY version",
         )?;
 
         let notes = statement
             .query_map([discussion_id], |row| {
-                let created_at = row.get::<_, String>(7)?;
+                let created_at = row.get::<_, String>(10)?;
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
@@ -262,15 +378,32 @@ impl WorkStore {
                     row.get::<_, String>(3)?,
                     row.get::<_, String>(4)?,
                     row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, String>(8)?,
                     created_at,
                 ))
             })?
             .map(|row| {
-                let (id, discussion_id, version, content, sources, questions, created_at) = row?;
+                let (
+                    id,
+                    discussion_id,
+                    version,
+                    kind,
+                    title,
+                    facts,
+                    content,
+                    sources,
+                    questions,
+                    created_at,
+                ) = row?;
                 Ok(NoteRecord {
                     id,
                     discussion_id,
                     version,
+                    kind: NoteKind::from_str(&kind)?,
+                    title,
+                    facts: serde_json::from_str(&facts)?,
                     content_hash: hash_text(&content),
                     content,
                     sources: serde_json::from_str(&sources)?,
@@ -525,6 +658,20 @@ impl WorkStore {
             .collect::<rusqlite::Result<Vec<_>>>()?;
 
         ids.into_iter().map(|id| self.discussion(&id)).collect()
+    }
+
+    pub fn proposals_for_discussion(
+        &self,
+        discussion_id: &str,
+    ) -> anyhow::Result<Vec<ProposalRecord>> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT id FROM proposals WHERE discussion_id = ?1 ORDER BY created_at")?;
+        let ids = statement
+            .query_map([discussion_id], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        ids.into_iter().map(|id| self.proposal(&id)).collect()
     }
 
     pub fn pending_proposals(&self) -> anyhow::Result<Vec<ProposalRecord>> {

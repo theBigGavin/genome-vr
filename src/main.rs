@@ -485,14 +485,43 @@ fn print_notes(orchestrator: &Orchestrator<HttpProvider>, session: &Session) -> 
             println!("  概要：{summary}");
         }
 
+        for proposal in store.proposals_for_discussion(&discussion.id)? {
+            let action = match proposal.action {
+                genome_vr::discussion::ProposalAction::NewLane => "新建 Lane",
+                genome_vr::discussion::ProposalAction::ContinueLane => "继续已有 Lane",
+            };
+            println!(
+                "  提案：{}；动作：{}；类型：{}；状态：{}",
+                proposal.id,
+                action,
+                proposal.task_class,
+                proposal.status.as_str()
+            );
+            println!("    创建时间：{}", proposal.created_at.to_rfc3339());
+            if let Some(expires_at) = proposal.expires_at {
+                println!("    失效时间：{}", expires_at.to_rfc3339());
+            }
+            if let Some(lane_id) = &proposal.target_lane_id {
+                println!("    目标 Lane：{lane_id}");
+            }
+            println!("    内容哈希：{}", proposal.content_hash);
+        }
+
         let notes = store.notes_for_discussion(&discussion.id)?;
         for note in notes {
             println!(
-                "  v{} [{}] {}",
+                "  v{} [{}] {}（{}）",
                 note.version,
-                note.sources.join(","),
-                note.content
+                note.kind.as_str(),
+                note.title,
+                note.created_at.to_rfc3339()
             );
+            println!("    内容：{}", note.content);
+            for fact in note.facts {
+                println!("    事实：{fact}");
+            }
+            println!("    来源：{}", note.sources.join(","));
+            println!("    内容哈希：{}", note.content_hash);
             if !note.open_questions.is_empty() {
                 println!("    未决问题：{}", note.open_questions.join("；"));
             }
