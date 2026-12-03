@@ -3,6 +3,7 @@ mod session;
 use genome_vr::{
     config::Config,
     input::Input,
+    logging,
     model::{HttpProvider, Message},
     orchestrator::Orchestrator,
     terminal::{Terminal, log_writer},
@@ -26,7 +27,7 @@ use chrono::Utc;
 use session::Session;
 use similar::{ChangeTag, TextDiff};
 use tracing::{error, info, warn};
-use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
+use tracing_subscriber::{Layer as _, layer::SubscriberExt, util::SubscriberInitExt};
 
 const SESSION_DIR: &str = "sessions";
 const DEFAULT_SESSION: &str = "default";
@@ -121,15 +122,16 @@ async fn main() -> anyhow::Result<()> {
             tracing_subscriber::fmt::layer()
                 .with_writer(log_writer())
                 .with_target(false)
-                .with_ansi(false),
+                .with_ansi(false)
+                .with_filter(logging::terminal_filter()),
         )
         .with(
             tracing_subscriber::fmt::layer()
                 .with_writer(file_writer)
                 .with_target(false)
-                .with_ansi(false),
+                .with_ansi(false)
+                .with_filter(logging::file_filter()),
         )
-        .with(tracing_subscriber::filter::LevelFilter::DEBUG)
         .try_init()?;
 
     // 必须在 main 结束时才释放，否则后台日志线程可能丢失最后一批事件。
