@@ -42,7 +42,7 @@ impl Default for AgentLimits {
 ///
 /// 这条消息不写入完整会话，因此每次模型请求都能重新生成，
 /// 不会积累大量已经过期的“当前时间”。
-fn runtime_time_message() -> Message {
+pub fn runtime_time_message() -> Message {
     let utc = Utc::now();
     let local = utc.with_timezone(&Local);
 

@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 use tracing::{debug, warn};
 
 use crate::{
-    agent::run_agent_with_stream_events,
+    agent::{run_agent_with_stream_events, runtime_time_message},
     discussion::{ProposalAction, ProposalRecord},
     model::{Message, ModelProvider, StreamEvent},
     tool::ToolRegistry,
@@ -304,6 +304,7 @@ impl<P: ModelProvider> Orchestrator<P> {
              不得编造包名、路径、文件内容、测试结果或其他具体事实；不确定时明确说明。\
              如果用户仍在讨论，不要催促其确认；回答后自然说明可以继续讨论，也可以明确确认执行。",
         )];
+        messages.insert(1, runtime_time_message());
         messages.extend_from_slice(history);
         messages.push(Message::text(
             "user",
@@ -359,6 +360,7 @@ impl<P: ModelProvider> Orchestrator<P> {
              {\"decision\":\"unclear\"} 表示仍不确定。\
              超时、沉默或含糊措辞都不能视为 confirm。",
         )];
+        messages.insert(1, runtime_time_message());
         messages.extend_from_slice(history);
         messages.push(Message::text(
             "user",
@@ -484,6 +486,7 @@ impl<P: ModelProvider> Orchestrator<P> {
              如果用户只是询问过去做了什么、讨论内容或当前状态，即使涉及代码和工具，\
              也必须 direct，不得把回顾历史当成新任务。",
         )];
+        messages.insert(1, runtime_time_message());
         messages.extend_from_slice(history);
         messages.push(Message::text(
             "user",
@@ -519,6 +522,7 @@ impl<P: ModelProvider> Orchestrator<P> {
         }))?;
 
         let mut messages = vec![Message::text("system", "你是一个简洁、准确的长期助手。")];
+        messages.insert(1, runtime_time_message());
         messages.extend_from_slice(history);
         messages.push(Message::text(
             "user",
@@ -693,6 +697,7 @@ impl<P: ModelProvider> Orchestrator<P> {
                      必须核对用户指定路径与工具参数，回答中的具体名称、数值和结论必须能在工具输出中找到依据；\
                      证据不足或目标不一致时明确指出，不得补写不存在的结果。保持简洁。",
                 ),
+                runtime_time_message(),
                 Message::text(
                     "user",
                     serde_json::json!({
@@ -1139,6 +1144,14 @@ mod tests {
         );
         assert!(first_request.iter().any(|message| {
             message.content.as_deref() == Some("已经确认补丁和测试结果")
+        }));
+
+        let direct_request = orchestrator.provider.requests.last().unwrap();
+        assert!(direct_request.iter().any(|message| {
+            message
+                .content
+                .as_deref()
+                .is_some_and(|content| content.contains("宿主观察时间"))
         }));
         Ok(())
     }
