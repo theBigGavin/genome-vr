@@ -8,5 +8,6 @@ pub mod context;
 pub mod discussion;
 pub mod model;
 pub mod orchestrator;
+pub mod terminal;
 pub mod tool;
 pub mod work;

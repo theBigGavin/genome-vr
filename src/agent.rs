@@ -9,7 +9,7 @@ use tracing::{debug, info};
 
 use crate::{
     context::build_context,
-    model::{Message, ModelProvider},
+    model::{Message, ModelProvider, StreamEvent},
     tool::{ToolContext, ToolRegistry},
 };
 
@@ -79,6 +79,23 @@ pub async fn run_agent_with_events<P: ModelProvider>(
         .await
 }
 
+/// 使用默认限制运行任务，并把结构化流式事件交给调用方。
+pub async fn run_agent_with_stream_events<P: ModelProvider>(
+    provider: &mut P,
+    messages: &mut Vec<Message>,
+    tools: &Arc<ToolRegistry>,
+    on_event: &mut dyn FnMut(StreamEvent),
+) -> anyhow::Result<String> {
+    run_agent_with_limits_and_stream_events(
+        provider,
+        messages,
+        tools,
+        AgentLimits::default(),
+        on_event,
+    )
+    .await
+}
+
 /// 使用指定限制运行任务，不输出流式事件。
 #[cfg(test)]
 pub async fn run_agent_with_limits<P: ModelProvider>(
@@ -98,9 +115,25 @@ pub async fn run_agent_with_limits_and_events<P: ModelProvider>(
     limits: AgentLimits,
     on_text: &mut dyn FnMut(&str),
 ) -> anyhow::Result<String> {
+    run_agent_with_limits_and_stream_events(provider, messages, tools, limits, &mut |event| {
+        match event {
+            StreamEvent::Text(text) => on_text(&text),
+            StreamEvent::Finished => on_text("\n"),
+        }
+    })
+    .await
+}
+
+async fn run_agent_with_limits_and_stream_events<P: ModelProvider>(
+    provider: &mut P,
+    messages: &mut Vec<Message>,
+    tools: &Arc<ToolRegistry>,
+    limits: AgentLimits,
+    on_event: &mut dyn FnMut(StreamEvent),
+) -> anyhow::Result<String> {
     match tokio::time::timeout(
         limits.total_timeout,
-        run_agent_inner(provider, messages, tools, limits, on_text),
+        run_agent_inner(provider, messages, tools, limits, on_event),
     )
     .await
     {
@@ -124,7 +157,7 @@ async fn run_agent_inner<P: ModelProvider>(
     messages: &mut Vec<Message>,
     tools: &Arc<ToolRegistry>,
     limits: AgentLimits,
-    on_text: &mut dyn FnMut(&str),
+    on_event: &mut dyn FnMut(StreamEvent),
 ) -> anyhow::Result<String> {
     if messages.is_empty() {
         bail!("消息历史为空，缺少系统提示和当前用户问题");
@@ -160,7 +193,7 @@ async fn run_agent_inner<P: ModelProvider>(
 
         let result = match tokio::time::timeout(
             limits.model_timeout,
-            provider.complete_streaming(&request_messages, &definitions, on_text),
+            provider.complete_streaming(&request_messages, &definitions, on_event),
         )
         .await
         {

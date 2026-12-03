@@ -6,9 +6,9 @@ use sha2::{Digest, Sha256};
 use tracing::{debug, warn};
 
 use crate::{
-    agent::run_agent_with_events,
+    agent::run_agent_with_stream_events,
     discussion::{ProposalAction, ProposalRecord},
-    model::{Message, ModelProvider},
+    model::{Message, ModelProvider, StreamEvent},
     tool::ToolRegistry,
     work::{WorkItem, WorkStatus, WorkStore},
 };
@@ -80,10 +80,22 @@ impl<P: ModelProvider> Orchestrator<P> {
     pub async fn handle_with_events(
         &mut self,
         input: &str,
-        on_text: &mut dyn FnMut(&str),
+        on_event: &mut dyn FnMut(&str),
+    ) -> anyhow::Result<OrchestratorResult> {
+        self.handle_with_stream_events(input, &mut |event| match event {
+            StreamEvent::Text(text) => on_event(&text),
+            StreamEvent::Finished => on_event("\n"),
+        })
+        .await
+    }
+
+    pub async fn handle_with_stream_events(
+        &mut self,
+        input: &str,
+        on_event: &mut dyn FnMut(StreamEvent),
     ) -> anyhow::Result<OrchestratorResult> {
         if let Some(proposal) = self.store.pending_proposals()?.into_iter().next()
-            && let Some(result) = self.handle_pending(&proposal, input, on_text).await?
+            && let Some(result) = self.handle_pending(&proposal, input, on_event).await?
         {
             return Ok(result);
         }
@@ -92,14 +104,14 @@ impl<P: ModelProvider> Orchestrator<P> {
 
         match decision.action {
             RouteAction::Direct => {
-                let answer = self.answer_directly(input, on_text).await?;
+                let answer = self.answer_directly(input, on_event).await?;
                 Ok(OrchestratorResult {
                     answer,
                     lane_id: None,
                 })
             }
             RouteAction::Continue | RouteAction::New => {
-                self.create_task_proposal(decision, input, on_text).await
+                self.create_task_proposal(decision, input, on_event).await
             }
         }
     }
@@ -108,7 +120,7 @@ impl<P: ModelProvider> Orchestrator<P> {
         &mut self,
         decision: RouteDecision,
         input: &str,
-        on_text: &mut dyn FnMut(&str),
+        on_event: &mut dyn FnMut(StreamEvent),
     ) -> anyhow::Result<OrchestratorResult> {
         let (action, target_lane_id, objective) = match decision.action {
             RouteAction::Continue => {
@@ -161,7 +173,7 @@ impl<P: ModelProvider> Orchestrator<P> {
             discussion_id = %discussion.id,
             "已创建待确认执行提案"
         );
-        on_text(&answer);
+        on_event(StreamEvent::Text(answer.clone()));
 
         Ok(OrchestratorResult {
             answer,
@@ -173,7 +185,7 @@ impl<P: ModelProvider> Orchestrator<P> {
         &mut self,
         proposal: &ProposalRecord,
         input: &str,
-        on_text: &mut dyn FnMut(&str),
+        on_event: &mut dyn FnMut(StreamEvent),
     ) -> anyhow::Result<Option<OrchestratorResult>> {
         if proposal
             .expires_at
@@ -182,7 +194,7 @@ impl<P: ModelProvider> Orchestrator<P> {
             self.store.pause_discussion(&proposal.discussion_id)?;
             let answer =
                 "之前的提案已过期，没有执行任何操作。你可以重新说明希望推进的方向。".to_owned();
-            on_text(&answer);
+            on_event(StreamEvent::Text(answer.clone()));
             return Ok(Some(OrchestratorResult {
                 answer,
                 lane_id: None,
@@ -194,13 +206,13 @@ impl<P: ModelProvider> Orchestrator<P> {
             ConfirmationDecision::Confirm => {
                 self.store
                     .confirm_proposal(&proposal.id, &proposal.content_hash)?;
-                let result = self.dispatch_proposal(proposal, on_text).await?;
+                let result = self.dispatch_proposal(proposal, on_event).await?;
                 Ok(Some(result))
             }
             ConfirmationDecision::Reject => {
                 self.store.reject_proposal(&proposal.id)?;
                 let answer = "已取消这项提案，没有创建执行任务。".to_owned();
-                on_text(&answer);
+                on_event(StreamEvent::Text(answer.clone()));
                 Ok(Some(OrchestratorResult {
                     answer,
                     lane_id: None,
@@ -209,7 +221,7 @@ impl<P: ModelProvider> Orchestrator<P> {
             ConfirmationDecision::Postpone => {
                 self.store.pause_discussion(&proposal.discussion_id)?;
                 let answer = "已保留讨论记录，暂不执行；之后可以继续讨论这个方向。".to_owned();
-                on_text(&answer);
+                on_event(StreamEvent::Text(answer.clone()));
                 Ok(Some(OrchestratorResult {
                     answer,
                     lane_id: None,
@@ -221,7 +233,7 @@ impl<P: ModelProvider> Orchestrator<P> {
             }
             ConfirmationDecision::Unclear => {
                 let answer = "我还不确定你的意思。如果希望执行刚才的提案，请明确回复“确认”；否则可以拒绝或换个话题。".to_owned();
-                on_text(&answer);
+                on_event(StreamEvent::Text(answer.clone()));
                 Ok(Some(OrchestratorResult {
                     answer,
                     lane_id: None,
@@ -270,7 +282,7 @@ impl<P: ModelProvider> Orchestrator<P> {
     async fn dispatch_proposal(
         &mut self,
         proposal: &ProposalRecord,
-        on_text: &mut dyn FnMut(&str),
+        on_event: &mut dyn FnMut(StreamEvent),
     ) -> anyhow::Result<OrchestratorResult> {
         let discussion = self.store.discussion(&proposal.discussion_id)?;
         let notes = self.store.notes_for_discussion(&discussion.id)?;
@@ -282,7 +294,7 @@ impl<P: ModelProvider> Orchestrator<P> {
         let (lane_id, answer) = match proposal.action {
             ProposalAction::NewLane => {
                 let lane = self.store.create_lane(&discussion.topic)?;
-                let answer = self.execute_lane(&lane.id, input, on_text).await?;
+                let answer = self.execute_lane(&lane.id, input, on_event).await?;
                 (lane.id, answer)
             }
             ProposalAction::ContinueLane => {
@@ -290,7 +302,7 @@ impl<P: ModelProvider> Orchestrator<P> {
                     .target_lane_id
                     .clone()
                     .context("继续提案缺少目标 Lane")?;
-                let answer = self.execute_lane(&lane_id, input, on_text).await?;
+                let answer = self.execute_lane(&lane_id, input, on_event).await?;
                 (lane_id, answer)
             }
         };
@@ -358,7 +370,7 @@ impl<P: ModelProvider> Orchestrator<P> {
     async fn answer_directly(
         &mut self,
         input: &str,
-        on_text: &mut dyn FnMut(&str),
+        on_event: &mut dyn FnMut(StreamEvent),
     ) -> anyhow::Result<String> {
         let messages = vec![
             Message::text("system", "你是一个简洁、准确的长期助手。"),
@@ -366,7 +378,7 @@ impl<P: ModelProvider> Orchestrator<P> {
         ];
         let reply = self
             .provider
-            .complete_streaming(&messages, &[], on_text)
+            .complete_streaming(&messages, &[], on_event)
             .await?;
         reply.content.context("主 Agent 没有返回文本")
     }
@@ -375,7 +387,7 @@ impl<P: ModelProvider> Orchestrator<P> {
         &mut self,
         lane_id: &str,
         input: &str,
-        on_text: &mut dyn FnMut(&str),
+        on_event: &mut dyn FnMut(StreamEvent),
     ) -> anyhow::Result<String> {
         let mut messages = self.store.lane_messages(lane_id)?;
 
@@ -400,9 +412,13 @@ impl<P: ModelProvider> Orchestrator<P> {
 
         let work_item = start_work_item(&mut self.store, lane_id, input)?;
         // Worker 回答先交给主 Agent 验收，不直接向用户流式展示。
-        let result =
-            run_agent_with_events(&mut self.provider, &mut messages, &self.tools, &mut |_| {})
-                .await;
+        let result = run_agent_with_stream_events(
+            &mut self.provider,
+            &mut messages,
+            &self.tools,
+            &mut |_| {},
+        )
+        .await;
 
         let answer = match result {
             Ok(answer) => answer,
@@ -459,10 +475,10 @@ impl<P: ModelProvider> Orchestrator<P> {
         });
 
         let final_answer = if used_tools {
-            self.verify_lane_result(lane_id, input, &work_item, &answer, on_text)
+            self.verify_lane_result(lane_id, input, &work_item, &answer, on_event)
                 .await
         } else {
-            on_text(&answer);
+            on_event(StreamEvent::Text(answer.clone()));
             answer
         };
 
@@ -481,7 +497,7 @@ impl<P: ModelProvider> Orchestrator<P> {
         input: &str,
         work_item: &WorkItem,
         worker_answer: &str,
-        on_text: &mut dyn FnMut(&str),
+        on_event: &mut dyn FnMut(StreamEvent),
     ) -> String {
         let verification = async {
             let completed = self.store.work_item(&work_item.id)?;
@@ -525,7 +541,7 @@ impl<P: ModelProvider> Orchestrator<P> {
 
             let reply = self
                 .provider
-                .complete_streaming(&messages, &[], on_text)
+                .complete_streaming(&messages, &[], on_event)
                 .await?;
             reply.content.context("主 Agent 验收没有返回文本")
         }
@@ -545,7 +561,7 @@ impl<P: ModelProvider> Orchestrator<P> {
                 warn!(error = %format!("{error:#}"), "主 Agent 验收失败，返回明确标记的原始结果");
                 let fallback =
                     format!("{worker_answer}\n\n（主 Agent 复核不可用，以上结果未经二次验收。）");
-                on_text(&fallback);
+                on_event(StreamEvent::Text(fallback.clone()));
                 fallback
             }
         }
@@ -863,7 +879,7 @@ mod tests {
 
         assert_eq!(result.answer, "普通回答");
         assert!(result.lane_id.is_none());
-        assert_eq!(output, "普通回答");
+        assert_eq!(output, "普通回答\n");
         assert!(orchestrator.store.list_lanes()?.is_empty());
         Ok(())
     }

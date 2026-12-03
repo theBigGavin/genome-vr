@@ -111,6 +111,12 @@ pub struct FunctionCall {
     pub arguments: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StreamEvent {
+    Text(String),
+    Finished,
+}
+
 // 这是进程内 Provider 接口，所有实现均由本 crate 控制；目前不要求跨线程发送 Future。
 #[allow(async_fn_in_trait)]
 pub trait ModelProvider {
@@ -125,12 +131,13 @@ pub trait ModelProvider {
         &mut self,
         messages: &[Message],
         tools: &[ToolDefinition],
-        on_text: &mut dyn FnMut(&str),
+        on_event: &mut dyn FnMut(StreamEvent),
     ) -> anyhow::Result<AssistantMessage> {
         let reply = self.complete(messages, tools).await?;
         if let Some(content) = reply.content.as_deref() {
-            on_text(content);
+            on_event(StreamEvent::Text(content.to_owned()));
         }
+        on_event(StreamEvent::Finished);
         Ok(reply)
     }
 }
@@ -235,7 +242,7 @@ impl HttpProvider {
         messages: &[Message],
         tools: &[ToolDefinition],
         stream: bool,
-        on_text: &mut dyn FnMut(&str),
+        on_event: &mut dyn FnMut(StreamEvent),
     ) -> anyhow::Result<AssistantMessage> {
         let max_attempts = self.retry_policy.max_attempts.max(1);
 
@@ -260,17 +267,16 @@ impl HttpProvider {
                 stream,
                 &mut |text| {
                     emitted = true;
-                    on_text(text);
+                    on_event(text);
                 },
             )
             .await;
 
             match result {
                 Ok(reply) => {
-                    // 在 Provider 的后续日志之前结束本次流式文本行，
-                    // 避免日志直接粘到用户正在阅读的回答后面。
-                    if stream && reply.content.is_some() {
-                        on_text("\n");
+                    // 明确的结束事件由呈现层处理，不把换行伪装成模型文本。
+                    if stream {
+                        on_event(StreamEvent::Finished);
                     }
 
                     debug!(
@@ -320,9 +326,9 @@ impl ModelProvider for HttpProvider {
         &mut self,
         messages: &[Message],
         tools: &[ToolDefinition],
-        on_text: &mut dyn FnMut(&str),
+        on_event: &mut dyn FnMut(StreamEvent),
     ) -> anyhow::Result<AssistantMessage> {
-        self.complete_inner(messages, tools, true, on_text).await
+        self.complete_inner(messages, tools, true, on_event).await
     }
 }
 
@@ -336,7 +342,7 @@ async fn chat(
     messages: &[Message],
     tools: &[ToolDefinition],
     stream: bool,
-    on_text: &mut dyn FnMut(&str),
+    on_event: &mut dyn FnMut(StreamEvent),
 ) -> Result<AssistantMessage, ModelError> {
     let request = ChatRequest {
         model,
@@ -383,7 +389,7 @@ async fn chat(
     }
 
     if stream {
-        parse_stream(response, on_text).await
+        parse_stream(response, on_event).await
     } else {
         let response: ChatResponse = response.json().await.map_err(ModelError::Decode)?;
         let reply = response
@@ -396,7 +402,7 @@ async fn chat(
 
         validate_reply(&reply)?;
         if let Some(content) = reply.content.as_deref() {
-            on_text(content);
+            on_event(StreamEvent::Text(content.to_owned()));
         }
         Ok(reply)
     }
@@ -440,7 +446,7 @@ struct ToolCallBuilder {
 
 async fn parse_stream(
     response: reqwest::Response,
-    on_text: &mut dyn FnMut(&str),
+    on_event: &mut dyn FnMut(StreamEvent),
 ) -> Result<AssistantMessage, ModelError> {
     let mut stream = response.bytes_stream();
     let mut buffer = Vec::new();
@@ -454,7 +460,7 @@ async fn parse_stream(
 
         while let Some(newline) = buffer.iter().position(|byte| *byte == b'\n') {
             let line = buffer.drain(..=newline).collect::<Vec<_>>();
-            if process_sse_line(&line, &mut content, &mut builders, on_text)? {
+            if process_sse_line(&line, &mut content, &mut builders, on_event)? {
                 done = true;
                 break;
             }
@@ -466,7 +472,7 @@ async fn parse_stream(
     }
 
     if !done && !buffer.is_empty() {
-        process_sse_line(&buffer, &mut content, &mut builders, on_text)?;
+        process_sse_line(&buffer, &mut content, &mut builders, on_event)?;
     }
 
     let content = if content.is_empty() {
@@ -504,7 +510,7 @@ fn process_sse_line(
     bytes: &[u8],
     content: &mut String,
     builders: &mut BTreeMap<usize, ToolCallBuilder>,
-    on_text: &mut dyn FnMut(&str),
+    on_event: &mut dyn FnMut(StreamEvent),
 ) -> Result<bool, ModelError> {
     let line = std::str::from_utf8(bytes)
         .map_err(|error| ModelError::Protocol(format!("SSE 不是 UTF-8：{error}")))?
@@ -531,7 +537,7 @@ fn process_sse_line(
             && !text.is_empty()
         {
             content.push_str(&text);
-            on_text(&text);
+            on_event(StreamEvent::Text(text.to_owned()));
         }
 
         for fragment in choice.delta.tool_calls.unwrap_or_default() {
@@ -734,14 +740,18 @@ mod tests {
         };
         let mut provider = HttpProvider::new(reqwest::Client::new(), config);
         let mut streamed = String::new();
+        let mut finished = false;
 
         let reply = provider
-            .complete_streaming(&[], &[], &mut |text| streamed.push_str(text))
+            .complete_streaming(&[], &[], &mut |event| match event {
+                StreamEvent::Text(text) => streamed.push_str(&text),
+                StreamEvent::Finished => finished = true,
+            })
             .await?;
         server.await?;
 
-        assert_eq!(streamed.trim_end(), "hello world");
-        assert!(streamed.ends_with('\n'));
+        assert_eq!(streamed, "hello world");
+        assert!(finished);
         assert_eq!(reply.content.as_deref(), Some("hello world"));
         let calls = reply.tool_calls.expect("应该包含工具调用");
         assert_eq!(calls.len(), 1);

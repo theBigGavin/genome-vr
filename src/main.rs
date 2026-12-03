@@ -4,6 +4,7 @@ use genome_vr::{
     config::Config,
     model::{HttpProvider, Message},
     orchestrator::Orchestrator,
+    terminal::{Terminal, log_writer},
     tool::{
         CommandApprover, ListDirTool, PatchFileTool, ReadFileTool, RunCommandTool, SearchTextTool,
         ToolRegistry, WriteApprover, WriteFileTool,
@@ -13,7 +14,7 @@ use genome_vr::{
 
 use std::{
     fs,
-    io::{self, IsTerminal, Write},
+    io::{self, Write},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -24,49 +25,7 @@ use chrono::Utc;
 use session::Session;
 use similar::{ChangeTag, TextDiff};
 use tracing::{error, info, warn};
-use tracing_subscriber::{
-    fmt::writer::BoxMakeWriter, layer::SubscriberExt, util::SubscriberInitExt,
-};
-
-/// 终端日志使用暗色，与 Agent 的正常回答区分；重定向时不添加 ANSI。
-struct DimStderr;
-
-impl Write for DimStderr {
-    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        let mut stderr = io::stderr();
-        let styled = stderr.is_terminal();
-
-        if styled {
-            stderr.write_all(b"\x1b[2m")?;
-        }
-        let written = stderr.write(buffer)?;
-        if styled {
-            stderr.write_all(b"\x1b[0m")?;
-        }
-
-        Ok(written)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        io::stderr().flush()
-    }
-}
-
-fn print_user_prompt() {
-    if io::stdout().is_terminal() {
-        print!("\x1b[1;36m你>\x1b[0m ");
-    } else {
-        print!("你> ");
-    }
-}
-
-fn print_agent_prefix() {
-    if io::stdout().is_terminal() {
-        print!("\x1b[1;32m助手>\x1b[0m ");
-    } else {
-        print!("助手> ");
-    }
-}
+use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 const SESSION_DIR: &str = "sessions";
 const DEFAULT_SESSION: &str = "default";
@@ -159,7 +118,7 @@ async fn main() -> anyhow::Result<()> {
     tracing_subscriber::registry()
         .with(
             tracing_subscriber::fmt::layer()
-                .with_writer(BoxMakeWriter::new(|| DimStderr))
+                .with_writer(log_writer())
                 .with_target(false)
                 .with_ansi(false),
         )
@@ -234,9 +193,10 @@ async fn main() -> anyhow::Result<()> {
 
     let stdin = io::stdin();
     let mut input = String::new();
+    let mut terminal = Terminal::stdout();
 
     loop {
-        print_user_prompt();
+        terminal.user_prompt()?;
         io::stdout().flush()?;
 
         input.clear();
@@ -318,22 +278,15 @@ async fn main() -> anyhow::Result<()> {
         let checkpoint = session.messages().len();
         session.messages_mut().push(Message::text("user", text));
 
-        let mut streamed = false;
-        let mut on_text = |delta: &str| {
-            if !streamed {
-                print_agent_prefix();
-                streamed = true;
-            }
-
-            print!("{delta}");
-            if let Err(error) = io::stdout().flush() {
+        let mut on_event = |event| {
+            if let Err(error) = terminal.handle_event(event) {
                 eprintln!("无法显示流式回答：{error}");
             }
         };
 
         // 运行期间 Ctrl-C 只取消本轮任务，不直接退出整个 CLI。
         let result = tokio::select! {
-            result = orchestrator.handle_with_events(text, &mut on_text) => result,
+            result = orchestrator.handle_with_stream_events(text, &mut on_event) => result,
             signal = tokio::signal::ctrl_c() => {
                 match signal {
                     Ok(()) => Err(anyhow::anyhow!("用户通过 Ctrl-C 取消了本轮任务")),
@@ -341,6 +294,9 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
         };
+
+        // 在提交、错误处理或下一条日志之前关闭消息边界。
+        terminal.finish_agent_message()?;
 
         match result {
             Ok(result) => {
@@ -356,19 +312,11 @@ async fn main() -> anyhow::Result<()> {
                     );
                 }
 
-                if streamed {
-                    println!();
-                } else {
-                    // 非流式 Provider 或没有增量文本时仍保留完整回答输出。
-                    print_agent_prefix();
-                    println!("{}\n", result.answer);
+                if !terminal.has_streamed_text() {
+                    terminal.agent_message(&result.answer)?;
                 }
             }
             Err(error) => {
-                if streamed {
-                    println!();
-                }
-
                 session.messages_mut().truncate(checkpoint);
 
                 error!(
