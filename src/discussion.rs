@@ -494,6 +494,39 @@ impl WorkStore {
         })
     }
 
+    /// 讨论仍在活跃推进时延长确认窗口，避免用户被迫在讨论中接受方案。
+    pub fn renew_proposal(
+        &self,
+        proposal_id: &str,
+        expires_at: Option<DateTime<Utc>>,
+    ) -> anyhow::Result<()> {
+        let proposal = self.proposal(proposal_id)?;
+        if proposal.status != ProposalStatus::Pending {
+            bail!("只有待确认提案可以延长确认时间");
+        }
+
+        self.connection.execute(
+            "UPDATE proposals SET expires_at = ?2 WHERE id = ?1",
+            params![proposal_id, expires_at.map(|date| date.to_rfc3339())],
+        )?;
+        self.connection.execute(
+            "UPDATE discussions SET updated_at = ?2 WHERE id = ?1",
+            params![proposal.discussion_id, Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_discussions(&self) -> anyhow::Result<Vec<DiscussionRecord>> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT id FROM discussions ORDER BY updated_at DESC")?;
+        let ids = statement
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        ids.into_iter().map(|id| self.discussion(&id)).collect()
+    }
+
     pub fn pending_proposals(&self) -> anyhow::Result<Vec<ProposalRecord>> {
         let mut statement = self.connection.prepare(
             "SELECT id FROM proposals WHERE status = 'pending' ORDER BY created_at DESC",

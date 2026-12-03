@@ -239,6 +239,13 @@ async fn main() -> anyhow::Result<()> {
                     print_history(&session);
                 }
 
+                "/notes" => match print_notes(&orchestrator, &session) {
+                    Ok(()) => {}
+                    Err(error) => {
+                        eprintln!("读取笔记失败：{error:#}\n");
+                    }
+                },
+
                 "/sessions" => match list_sessions(&session) {
                     Ok(()) => {}
                     Err(error) => {
@@ -447,10 +454,60 @@ fn print_history(session: &Session) {
     println!();
 }
 
+fn print_notes(orchestrator: &Orchestrator<HttpProvider>, session: &Session) -> anyhow::Result<()> {
+    let store = orchestrator.store();
+    let discussions = store.list_discussions()?;
+
+    println!("主对话记录：{}", session.path().display());
+    println!(
+        "讨论与笔记数据库：.agent/{}/work.db",
+        session
+            .path()
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+    );
+
+    if discussions.is_empty() {
+        println!("当前 Session 还没有讨论笔记。\n");
+        return Ok(());
+    }
+
+    for discussion in discussions {
+        println!(
+            "\n讨论：{} [{}]（{}）",
+            discussion.topic,
+            discussion.status.as_str(),
+            discussion.id
+        );
+
+        if let Some(summary) = &discussion.summary {
+            println!("  概要：{summary}");
+        }
+
+        let notes = store.notes_for_discussion(&discussion.id)?;
+        for note in notes {
+            println!(
+                "  v{} [{}] {}",
+                note.version,
+                note.sources.join(","),
+                note.content
+            );
+            if !note.open_questions.is_empty() {
+                println!("    未决问题：{}", note.open_questions.join("；"));
+            }
+        }
+    }
+
+    println!();
+    Ok(())
+}
+
 fn print_help() {
     println!(
         "/new          创建新会话\n\
          /history      查看当前会话\n\
+         /notes        查看讨论与笔记\n\
          /sessions     列出会话，* 表示当前会话\n\
          /use <id>     切换会话\n\
          /help         显示帮助\n\

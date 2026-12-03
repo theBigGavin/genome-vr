@@ -33,6 +33,7 @@ struct RouteDecision {
 #[serde(tag = "decision", rename_all = "snake_case")]
 enum ConfirmationDecision {
     Confirm,
+    Discuss,
     Reject,
     Postpone,
     NewTopic,
@@ -163,6 +164,7 @@ impl<P: ModelProvider> Orchestrator<P> {
             &discussion.id,
             input,
             vec![
+                "user_input".to_owned(),
                 target_lane_id
                     .clone()
                     .unwrap_or_else(|| "router".to_owned()),
@@ -222,6 +224,12 @@ impl<P: ModelProvider> Orchestrator<P> {
                 let result = self.dispatch_proposal(proposal, on_event).await?;
                 Ok(Some(result))
             }
+            ConfirmationDecision::Discuss => {
+                let answer = self
+                    .continue_pending_discussion(proposal, input, history, on_event)
+                    .await?;
+                Ok(Some(answer))
+            }
             ConfirmationDecision::Reject => {
                 self.store.reject_proposal(&proposal.id)?;
                 let answer = "已取消这项提案，没有创建执行任务。".to_owned();
@@ -255,6 +263,68 @@ impl<P: ModelProvider> Orchestrator<P> {
         }
     }
 
+    async fn continue_pending_discussion(
+        &mut self,
+        proposal: &ProposalRecord,
+        input: &str,
+        history: &[Message],
+        on_event: &mut dyn FnMut(StreamEvent),
+    ) -> anyhow::Result<OrchestratorResult> {
+        let discussion = self.store.discussion(&proposal.discussion_id)?;
+        self.store.add_note(
+            &discussion.id,
+            input,
+            vec!["user_input".to_owned(), "discussion".to_owned()],
+            Vec::new(),
+        )?;
+
+        let notes = self.store.notes_for_discussion(&discussion.id)?;
+        let notes_text = notes
+            .iter()
+            .map(|note| format!("v{}: {}", note.version, note.content))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let mut messages = vec![Message::text(
+            "system",
+            "你正在协助用户讨论一个尚未确认的执行提案。\
+             你的任务是回答疑问、解释方案、比较取舍并根据讨论完善建议。\
+             当前不能执行任何工具、修改文件或运行命令，也不能把讨论视为确认执行。\
+             如果用户仍在讨论，不要催促其确认；回答后自然说明可以继续讨论，也可以明确确认执行。",
+        )];
+        messages.extend_from_slice(history);
+        messages.push(Message::text(
+            "user",
+            format!(
+                "当前提案主题：{}\n用户最新输入：{}\n已有讨论笔记：\n{}",
+                discussion.topic, input, notes_text
+            ),
+        ));
+
+        let reply = self
+            .provider
+            .complete_streaming(&messages, &[], on_event)
+            .await?;
+        let answer = reply.content.context("提案讨论没有返回文本")?;
+
+        // 同时保存用户补充和助手回答，后续确认可沿用到最新讨论。
+        self.store.add_note(
+            &discussion.id,
+            &answer,
+            vec!["assistant".to_owned(), "discussion".to_owned()],
+            Vec::new(),
+        )?;
+        self.store.renew_proposal(
+            &proposal.id,
+            Some(chrono::Utc::now() + chrono::Duration::minutes(10)),
+        )?;
+
+        Ok(OrchestratorResult {
+            answer,
+            lane_id: None,
+        })
+    }
+
     async fn classify_confirmation(
         &mut self,
         proposal: &ProposalRecord,
@@ -265,6 +335,7 @@ impl<P: ModelProvider> Orchestrator<P> {
             "system",
             "你在分析用户对待确认提案的真实意图，只输出 JSON：\
              {\"decision\":\"confirm\"} 表示明确同意执行；\
+             {\"decision\":\"discuss\"} 表示继续讨论、提问、修改方案或要求解释；\
              {\"decision\":\"reject\"} 表示拒绝；\
              {\"decision\":\"postpone\"} 表示暂缓；\
              {\"decision\":\"new_topic\"} 表示跳到其他话题；\
@@ -300,7 +371,9 @@ impl<P: ModelProvider> Orchestrator<P> {
         let discussion = self.store.discussion(&proposal.discussion_id)?;
         let notes = self.store.notes_for_discussion(&discussion.id)?;
         let input = notes
-            .last()
+            .iter()
+            .rev()
+            .find(|note| note.sources.iter().any(|source| source == "user_input"))
             .map(|note| note.content.as_str())
             .context("提案缺少原始用户输入")?;
 
@@ -982,6 +1055,45 @@ mod tests {
         assert!(first_request.iter().any(|message| {
             message.content.as_deref() == Some("已经确认补丁和测试结果")
         }));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn discussion_before_confirmation_preserves_notes_and_allows_later_execution()
+    -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = WorkStore::open(&directory.path().join("work.db"))?;
+        let provider = FallibleProvider {
+            replies: VecDeque::from([
+                Ok(text_message(r#"{"action":"new","objective":"修复 add"}"#)),
+                Ok(text_message(r#"{"decision":"discuss"}"#)),
+                Ok(text_message("先比较减法改加法和边界测试，再决定是否修改。")),
+                Ok(text_message(r#"{"decision":"confirm"}"#)),
+                Ok(text_message("按讨论后的方案完成修复")),
+            ]),
+        };
+        let mut orchestrator = Orchestrator::new(provider, store);
+
+        orchestrator.handle("修复 add").await?;
+        let discussion = orchestrator.handle("为什么先讨论再修改？").await?;
+        assert!(discussion.answer.contains("边界测试"));
+        assert!(orchestrator.store.list_lanes()?.is_empty());
+
+        let pending = orchestrator.store.pending_proposals()?;
+        assert_eq!(pending.len(), 1);
+        let notes = orchestrator
+            .store
+            .notes_for_discussion(&pending[0].discussion_id)?;
+        assert_eq!(notes.len(), 3);
+        assert_eq!(notes[0].sources, vec!["user_input", "router"]);
+        assert!(notes[1].sources.contains(&"user_input".to_owned()));
+        assert!(notes[2].sources.contains(&"assistant".to_owned()));
+        assert_eq!(orchestrator.store.list_discussions()?.len(), 1);
+
+        let confirmed = orchestrator.handle("确认").await?;
+        assert_eq!(confirmed.answer, "按讨论后的方案完成修复");
+        assert_eq!(orchestrator.store.list_lanes()?.len(), 1);
+        assert!(orchestrator.store.pending_proposals()?.is_empty());
         Ok(())
     }
 
