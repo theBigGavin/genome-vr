@@ -8,11 +8,11 @@ use genome_vr::{
     logging,
     model::{HttpProvider, Message},
     orchestrator::Orchestrator,
-    terminal::{Terminal, log_writer},
     tool::{
         CommandApprover, ListDirTool, PatchFileTool, ReadFileTool, RunCommandTool, SearchTextTool,
         ToolRegistry, WriteApprover, WriteFileTool,
     },
+    tui::{Tui, TuiHandle, TuiInput, log_writer},
     work::WorkStore,
 };
 
@@ -40,52 +40,60 @@ const SYSTEM_PROMPT: &str = "你是一个简洁、准确的编程助手。\
      如果工具执行失败，说明原因并选择合理的替代方案。";
 
 /// 终端写入审批：只有用户完整输入 yes 才批准。
-struct CliWriteApprover;
+struct CliWriteApprover {
+    ui: TuiHandle,
+}
 
 impl WriteApprover for CliWriteApprover {
     fn approve(&self, path: &Path, existing: Option<&str>, new_content: &str) -> bool {
-        println!("\n模型请求修改文件：{}", path.display());
-        print_change_diff(existing.unwrap_or(""), new_content);
-        print!("输入 yes 批准写入，其他输入拒绝：");
+        self.ui.with_approval_terminal("等待文件写入审批", || {
+            println!("\n模型请求修改文件：{}", path.display());
+            print_change_diff(existing.unwrap_or(""), new_content);
+            print!("输入 yes 批准写入，其他输入拒绝：");
 
-        if let Err(error) = io::stdout().flush() {
-            eprintln!("无法显示写入确认提示：{error}");
-            return false;
-        }
-
-        let mut answer = String::new();
-        match io::stdin().read_line(&mut answer) {
-            Ok(_) => answer.trim() == "yes",
-            Err(error) => {
-                eprintln!("读取写入确认失败：{error}");
-                false
+            if let Err(error) = io::stdout().flush() {
+                eprintln!("无法显示写入确认提示：{error}");
+                return false;
             }
-        }
+
+            let mut answer = String::new();
+            match io::stdin().read_line(&mut answer) {
+                Ok(_) => answer.trim() == "yes",
+                Err(error) => {
+                    eprintln!("读取写入确认失败：{error}");
+                    false
+                }
+            }
+        })
     }
 }
 
 /// 命令审批与文件审批分离，授权写入不代表授权执行命令。
-struct CliCommandApprover;
+struct CliCommandApprover {
+    ui: TuiHandle,
+}
 
 impl CommandApprover for CliCommandApprover {
     fn approve(&self, program: &str, args: &[String], working_dir: &Path) -> bool {
-        println!("\n模型请求执行命令：{program} {args:?}");
-        println!("工作目录：{}", working_dir.display());
-        print!("输入 yes 批准执行，其他输入拒绝：");
+        self.ui.with_approval_terminal("等待命令执行审批", || {
+            println!("\n模型请求执行命令：{program} {args:?}");
+            println!("工作目录：{}", working_dir.display());
+            print!("输入 yes 批准执行，其他输入拒绝：");
 
-        if let Err(error) = io::stdout().flush() {
-            eprintln!("无法显示命令确认提示：{error}");
-            return false;
-        }
-
-        let mut answer = String::new();
-        match io::stdin().read_line(&mut answer) {
-            Ok(_) => answer.trim() == "yes",
-            Err(error) => {
-                eprintln!("读取命令确认失败：{error}");
-                false
+            if let Err(error) = io::stdout().flush() {
+                eprintln!("无法显示命令确认提示：{error}");
+                return false;
             }
-        }
+
+            let mut answer = String::new();
+            match io::stdin().read_line(&mut answer) {
+                Ok(_) => answer.trim() == "yes",
+                Err(error) => {
+                    eprintln!("读取命令确认失败：{error}");
+                    false
+                }
+            }
+        })
     }
 }
 
@@ -116,13 +124,14 @@ async fn main() -> anyhow::Result<()> {
     let log_directory = Path::new(".agent/logs");
     fs::create_dir_all(log_directory).context("无法创建日志目录")?;
 
+    let ui = TuiHandle::detect();
     let file_appender = tracing_appender::rolling::daily(log_directory, "agent.log");
     let (file_writer, log_guard) = tracing_appender::non_blocking(file_appender);
 
     tracing_subscriber::registry()
         .with(
             tracing_subscriber::fmt::layer()
-                .with_writer(log_writer())
+                .with_writer(log_writer(ui.clone()))
                 .with_target(false)
                 .with_ansi(false)
                 .with_filter(logging::terminal_filter()),
@@ -150,23 +159,24 @@ async fn main() -> anyhow::Result<()> {
         .timeout(Duration::from_secs(60))
         .build()?;
 
+    let model_name = config.model.clone();
     let provider = HttpProvider::new(client, config);
-    //注册工具
+    // 注册工具。
     let project_root = std::env::current_dir().context("无法获取项目根目录")?;
     let mut tools = ToolRegistry::new();
     tools.register(ReadFileTool)?;
     tools.register(ListDirTool)?;
     tools.register(WriteFileTool::new(
         project_root.clone(),
-        Arc::new(CliWriteApprover),
+        Arc::new(CliWriteApprover { ui: ui.clone() }),
     ))?;
     tools.register(PatchFileTool::new(
         project_root.clone(),
-        Arc::new(CliWriteApprover),
+        Arc::new(CliWriteApprover { ui: ui.clone() }),
     ))?;
     tools.register(RunCommandTool::new(
         project_root,
-        Arc::new(CliCommandApprover),
+        Arc::new(CliCommandApprover { ui: ui.clone() }),
     ))?;
 
     // 搜索是可选能力：未安装 rg 时禁用该工具，不影响其他功能。
@@ -198,13 +208,21 @@ async fn main() -> anyhow::Result<()> {
         "Orchestrator 初始化完成"
     );
 
-    let mut input = Input::open(Path::new(".agent/input_history.txt"))?;
-    let mut terminal = Terminal::stdout();
+    let input = Input::open(Path::new(".agent/input_history.txt"))?;
+    let mut terminal = Tui::new(input, ui)?;
+    terminal.set_model(&model_name);
+    terminal.set_session(&session_id(&session));
+    terminal.set_tools(tool_count, limits.max_tool_calls);
 
     loop {
         let prompt = terminal.user_prompt_text();
-        let Some(line) = input.read_line(&prompt)? else {
-            break;
+        let line = match terminal.read_line(&prompt, &mut background_events)? {
+            TuiInput::Line(line) => line,
+            TuiInput::Background(event) => {
+                handle_background_result(event, &mut session, &mut terminal)?;
+                continue;
+            }
+            TuiInput::Exit => break,
         };
 
         let text = line.trim();
@@ -216,29 +234,30 @@ async fn main() -> anyhow::Result<()> {
         // 斜杠命令由宿主直接处理，不发送给模型。
         if text.starts_with('/') {
             match text {
-                "/exit" | "/quit" => {
-                    break;
-                }
-
-                "/help" => {
-                    print_help();
-                }
-
-                "/new" => match create_session().and_then(|new_session| {
-                    activate_session(&mut orchestrator, &mut session, new_session)
-                }) {
-                    Ok(()) => {
-                        println!(
-                            "已创建新会话：{}\n",
-                            session.path().file_stem().unwrap().to_string_lossy()
-                        );
+                "/exit" | "/quit" => break,
+                "/help" => terminal.system_message(help_text())?,
+                "/new" => {
+                    match create_session().and_then(|new_session| {
+                        activate_session(
+                            &mut orchestrator,
+                            &mut session,
+                            new_session,
+                            &mut terminal,
+                        )
+                    }) {
+                        Ok(()) => {
+                            terminal.system_message(&format!(
+                                "已创建新会话：{}",
+                                session_id(&session)
+                            ))?;
+                        }
+                        Err(error) => {
+                            terminal.error_message(&format!("创建会话失败：{error:#}"))?;
+                        }
                     }
-                    Err(error) => {
-                        eprintln!("创建会话失败：{error:#}\n");
-                    }
-                },
-
+                }
                 "/wait" => {
+                    terminal.set_status("等待后台任务");
                     match tokio::time::timeout(Duration::from_secs(120), background_events.recv())
                         .await
                     {
@@ -246,51 +265,47 @@ async fn main() -> anyhow::Result<()> {
                             handle_background_result(event, &mut session, &mut terminal)?;
                         }
                         Ok(None) => {
-                            println!("没有正在执行的后台任务。\n");
+                            terminal.system_message("没有正在执行的后台任务。")?;
                         }
                         Err(_) => {
-                            println!("等待后台任务超时，请稍后继续。\n");
+                            terminal.system_message("等待后台任务超时，请稍后继续。")?;
                         }
                     }
+                    terminal.set_status("空闲");
                 }
-
-                "/history" => {
-                    print_history(&session);
-                }
-
-                "/notes" => match print_notes(&orchestrator, &session) {
-                    Ok(()) => {}
+                "/history" => terminal.system_message(&history_text(&session))?,
+                "/notes" => match notes_text(&orchestrator, &session) {
+                    Ok(text) => terminal.system_message(&text)?,
                     Err(error) => {
-                        eprintln!("读取笔记失败：{error:#}\n");
+                        terminal.error_message(&format!("读取笔记失败：{error:#}"))?;
                     }
                 },
-
-                "/sessions" => match list_sessions(&session) {
-                    Ok(()) => {}
+                "/sessions" => match sessions_text(&session) {
+                    Ok(text) => terminal.system_message(&text)?,
                     Err(error) => {
-                        eprintln!("读取会话列表失败：{error:#}\n");
+                        terminal.error_message(&format!("读取会话列表失败：{error:#}"))?;
                     }
                 },
-
                 _ => {
                     if let Some(id) = text.strip_prefix("/use ") {
                         let id = id.trim();
 
                         match open_existing_session(id).and_then(|loaded| {
-                            activate_session(&mut orchestrator, &mut session, loaded)
+                            activate_session(&mut orchestrator, &mut session, loaded, &mut terminal)
                         }) {
                             Ok(()) => {
-                                println!(
-                                    "已切换到会话：{id}，共 {} 条消息\n",
+                                terminal.system_message(&format!(
+                                    "已切换到会话：{id}，共 {} 条消息",
                                     session.messages().len()
-                                );
+                                ))?;
                             }
                             Err(error) => {
-                                eprintln!("切换会话失败：{error:#}\n");
+                                terminal.error_message(&format!("切换会话失败：{error:#}"))?;
                             }
                         }
                     } else {
-                        println!("未知命令：{text}，输入 /help 查看帮助\n");
+                        terminal
+                            .system_message(&format!("未知命令：{text}，输入 /help 查看帮助"))?;
                     }
                 }
             }
@@ -302,32 +317,63 @@ async fn main() -> anyhow::Result<()> {
         // 避免残缺的 assistant/tool 消息污染后续对话。
         let checkpoint = session.messages().len();
         let history = build_context(&session.messages()[..checkpoint], 8_000);
+        terminal.set_context_chars(
+            history
+                .iter()
+                .map(|message| {
+                    message
+                        .content
+                        .as_deref()
+                        .unwrap_or_default()
+                        .chars()
+                        .count()
+                        + message.role.len()
+                })
+                .sum(),
+        );
 
         session.messages_mut().push(Message::text("user", text));
-
         terminal.begin_turn();
 
-        let mut on_event = |event| {
-            if let Err(error) = terminal.handle_event(event) {
-                eprintln!("无法显示流式回答：{error}");
-            }
-        };
+        // 流式事件通过队列进入界面，后台完成事件不会取消正在执行的主任务。
+        // 后台结果暂存到主任务提交或回滚之后，避免两份消息历史交叉写入。
+        let mut pending_background = Vec::new();
+        let result = {
+            let (stream_sender, mut stream_receiver) = tokio::sync::mpsc::unbounded_channel();
+            let mut on_event = move |event| {
+                let _ = stream_sender.send(event);
+            };
+            let task = orchestrator.handle_with_context(text, &history, &mut on_event);
+            tokio::pin!(task);
 
-        // 运行期间 Ctrl-C 只取消本轮任务，不直接退出整个 CLI。
-        let result = tokio::select! {
-            result = orchestrator.handle_with_context(text, &history, &mut on_event) => result,
-            event = background_events.recv() => {
-                if let Some(event) = event {
-                    handle_background_result(event, &mut session, &mut terminal)?;
+            let result = loop {
+                tokio::select! {
+                    result = &mut task => break result,
+                    event = stream_receiver.recv() => {
+                        if let Some(event) = event
+                            && let Err(error) = terminal.handle_event(event)
+                        {
+                            let _ = terminal.error_message(&format!("无法显示流式回答：{error}"));
+                        }
+                    },
+                    event = background_events.recv() => {
+                        if let Some(event) = event {
+                            pending_background.push(event);
+                        }
+                    },
+                    signal = tokio::signal::ctrl_c() => {
+                        break match signal {
+                            Ok(()) => Err(anyhow::anyhow!("用户通过 Ctrl-C 取消了本轮任务")),
+                            Err(error) => Err(anyhow::anyhow!("无法监听 Ctrl-C：{error}")),
+                        };
+                    }
                 }
-                continue;
-            },
-            signal = tokio::signal::ctrl_c() => {
-                match signal {
-                    Ok(()) => Err(anyhow::anyhow!("用户通过 Ctrl-C 取消了本轮任务")),
-                    Err(error) => Err(anyhow::anyhow!("无法监听 Ctrl-C：{error}")),
-                }
+            };
+
+            while let Ok(event) = stream_receiver.try_recv() {
+                terminal.handle_event(event)?;
             }
+            result
         };
 
         // 在提交、错误处理或下一条日志之前关闭消息边界。
@@ -353,6 +399,8 @@ async fn main() -> anyhow::Result<()> {
             }
             Err(error) => {
                 session.messages_mut().truncate(checkpoint);
+                terminal.set_status("执行失败");
+                terminal.error_message(&format!("本轮智能体执行失败：{error:#}"))?;
 
                 error!(
                     error = %format!("{error:#}"),
@@ -360,10 +408,23 @@ async fn main() -> anyhow::Result<()> {
                 );
             }
         }
+
+        for event in pending_background {
+            handle_background_result(event, &mut session, &mut terminal)?;
+        }
     }
 
     info!("程序退出");
     Ok(())
+}
+
+fn session_id(session: &Session) -> String {
+    session
+        .path()
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// 将会话 ID 映射到 sessions 目录。
@@ -404,13 +465,9 @@ fn open_existing_session(id: &str) -> anyhow::Result<Session> {
 }
 
 fn work_db_path(session: &Session) -> anyhow::Result<PathBuf> {
-    let id = session
-        .path()
-        .file_stem()
-        .context("会话路径缺少 ID")?
-        .to_string_lossy();
-
-    Ok(Path::new(".agent").join(id.as_ref()).join("work.db"))
+    Ok(Path::new(".agent")
+        .join(session_id(session))
+        .join("work.db"))
 }
 
 fn work_store_for(session: &Session) -> anyhow::Result<WorkStore> {
@@ -421,24 +478,23 @@ fn activate_session(
     orchestrator: &mut Orchestrator<HttpProvider>,
     session: &mut Session,
     loaded: Session,
+    terminal: &mut Tui,
 ) -> anyhow::Result<()> {
     // 先成功打开对应工作库，再同时切换，避免 Session 与 Lane 存储错配。
     let store = work_store_for(&loaded)?;
     let session_path = loaded.path().to_path_buf();
+    let id = session_id(&loaded);
     orchestrator.replace_store(store);
     *session = loaded;
+    terminal.set_session(&id);
+    terminal.set_context_chars(0);
 
     info!(session_path = %session_path.display(), "Session 与 Lane 工作库已同步切换");
     Ok(())
 }
 
-fn list_sessions(current: &Session) -> anyhow::Result<()> {
-    let current_id = current
-        .path()
-        .file_stem()
-        .unwrap_or_default()
-        .to_string_lossy();
-
+fn sessions_text(current: &Session) -> anyhow::Result<String> {
+    let current_id = session_id(current);
     let mut sessions = Vec::new();
 
     for entry in fs::read_dir(SESSION_DIR)? {
@@ -456,28 +512,26 @@ fn list_sessions(current: &Session) -> anyhow::Result<()> {
 
     sessions.sort();
 
-    println!("会话列表：");
-
+    let mut output = "会话列表：\n".to_owned();
     for id in sessions {
         let marker = if id == current_id { "*" } else { " " };
-
-        println!("  {marker} {id}");
+        output.push_str(&format!("  {marker} {id}\n"));
     }
-
-    println!("  使用 /use <id> 切换会话\n");
-    Ok(())
+    output.push_str("  使用 /use <id> 切换会话");
+    Ok(output)
 }
 
 fn handle_background_result(
     event: BackgroundResult,
     session: &mut Session,
-    terminal: &mut Terminal<io::Stdout>,
+    terminal: &mut Tui,
 ) -> anyhow::Result<()> {
     if event.session_path != work_db_path(session)? {
         info!(
             session_path = %event.session_path.display(),
             "后台任务已完成，结果已保存在对应 Session 工作库"
         );
+        terminal.system_message("一个其他会话的后台任务已完成，结果已保存到对应工作库。")?;
         return Ok(());
     }
 
@@ -493,59 +547,57 @@ fn handle_background_result(
             terminal.agent_message(&result.answer)?;
         }
         Err(error) => {
-            eprintln!("后台任务失败：{error}\n");
+            terminal.set_status("后台任务失败");
+            terminal.error_message(&format!("后台任务失败：{error}"))?;
         }
     }
 
     Ok(())
 }
 
-fn print_history(session: &Session) {
-    println!("当前会话：{}", session.path().display());
+fn history_text(session: &Session) -> String {
+    let mut output = format!("当前会话：{}\n", session.path().display());
 
     for (index, message) in session.messages().iter().enumerate() {
         let content = message.content.as_deref().unwrap_or("<无文本>");
 
         // 将多行内容压成一行，避免一条消息破坏整个列表布局。
         let normalized = content.split_whitespace().collect::<Vec<_>>().join(" ");
-
         let preview = normalized.chars().take(100).collect::<String>();
-
-        println!("{index:>3} {:<9} {}", message.role, preview);
+        output.push_str(&format!("{index:>3} {:<9} {}\n", message.role, preview));
     }
 
-    println!();
+    output.trim_end().to_owned()
 }
 
-fn print_notes(orchestrator: &Orchestrator<HttpProvider>, session: &Session) -> anyhow::Result<()> {
+fn notes_text(
+    orchestrator: &Orchestrator<HttpProvider>,
+    session: &Session,
+) -> anyhow::Result<String> {
     let store = orchestrator.store();
     let discussions = store.list_discussions()?;
 
-    println!("主对话记录：{}", session.path().display());
-    println!(
-        "讨论与笔记数据库：.agent/{}/work.db",
-        session
-            .path()
-            .file_stem()
-            .unwrap_or_default()
-            .to_string_lossy()
+    let mut output = format!(
+        "主对话记录：{}\n讨论与笔记数据库：.agent/{}/work.db",
+        session.path().display(),
+        session_id(session)
     );
 
     if discussions.is_empty() {
-        println!("当前 Session 还没有讨论笔记。\n");
-        return Ok(());
+        output.push_str("\n当前 Session 还没有讨论笔记。");
+        return Ok(output);
     }
 
     for discussion in discussions {
-        println!(
-            "\n讨论：{} [{}]（{}）",
+        output.push_str(&format!(
+            "\n\n讨论：{} [{}]（{}）",
             discussion.topic,
             discussion.status.as_str(),
             discussion.id
-        );
+        ));
 
         if let Some(summary) = &discussion.summary {
-            println!("  概要：{summary}");
+            output.push_str(&format!("\n  概要：{summary}"));
         }
 
         for proposal in store.proposals_for_discussion(&discussion.id)? {
@@ -553,57 +605,60 @@ fn print_notes(orchestrator: &Orchestrator<HttpProvider>, session: &Session) -> 
                 genome_vr::discussion::ProposalAction::NewLane => "新建 Lane",
                 genome_vr::discussion::ProposalAction::ContinueLane => "继续已有 Lane",
             };
-            println!(
-                "  提案：{}；动作：{}；类型：{}；状态：{}",
+            output.push_str(&format!(
+                "\n  提案：{}；动作：{}；类型：{}；状态：{}",
                 proposal.id,
                 action,
                 proposal.task_class,
                 proposal.status.as_str()
-            );
-            println!("    创建时间：{}", proposal.created_at.to_rfc3339());
+            ));
+            output.push_str(&format!(
+                "\n    创建时间：{}",
+                proposal.created_at.to_rfc3339()
+            ));
             if let Some(expires_at) = proposal.expires_at {
-                println!("    失效时间：{}", expires_at.to_rfc3339());
+                output.push_str(&format!("\n    失效时间：{}", expires_at.to_rfc3339()));
             }
             if let Some(lane_id) = &proposal.target_lane_id {
-                println!("    目标 Lane：{lane_id}");
+                output.push_str(&format!("\n    目标 Lane：{lane_id}"));
             }
-            println!("    内容哈希：{}", proposal.content_hash);
+            output.push_str(&format!("\n    内容哈希：{}", proposal.content_hash));
         }
 
         let notes = store.notes_for_discussion(&discussion.id)?;
         for note in notes {
-            println!(
-                "  v{} [{}] {}（{}）",
+            output.push_str(&format!(
+                "\n  v{} [{}] {}（{}）",
                 note.version,
                 note.kind.as_str(),
                 note.title,
                 note.created_at.to_rfc3339()
-            );
-            println!("    内容：{}", note.content);
+            ));
+            output.push_str(&format!("\n    内容：{}", note.content));
             for fact in note.facts {
-                println!("    事实：{fact}");
+                output.push_str(&format!("\n    事实：{fact}"));
             }
-            println!("    来源：{}", note.sources.join(","));
-            println!("    内容哈希：{}", note.content_hash);
+            output.push_str(&format!("\n    来源：{}", note.sources.join(",")));
+            output.push_str(&format!("\n    内容哈希：{}", note.content_hash));
             if !note.open_questions.is_empty() {
-                println!("    未决问题：{}", note.open_questions.join("；"));
+                output.push_str(&format!(
+                    "\n    未决问题：{}",
+                    note.open_questions.join("；")
+                ));
             }
         }
     }
 
-    println!();
-    Ok(())
+    Ok(output)
 }
 
-fn print_help() {
-    println!(
-        "/new          创建新会话\n\
-         /wait         等待后台任务完成\n\
-         /history      查看当前会话\n\
-         /notes        查看讨论与笔记\n\
-         /sessions     列出会话，* 表示当前会话\n\
-         /use <id>     切换会话\n\
-         /help         显示帮助\n\
-         /exit         退出\n"
-    );
+fn help_text() -> &'static str {
+    "/new          创建新会话\n\
+     /wait         等待后台任务完成\n\
+     /history      查看当前会话\n\
+     /notes        查看讨论与笔记\n\
+     /sessions     列出会话，* 表示当前会话\n\
+     /use <id>     切换会话\n\
+     /help         显示帮助\n\
+     /exit         退出"
 }

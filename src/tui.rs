@@ -1,0 +1,808 @@
+use std::{
+    collections::VecDeque,
+    io::{self, IsTerminal, Write},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+use anyhow::Context;
+use crossterm::{
+    cursor::{MoveTo, MoveToColumn},
+    event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
+    execute,
+    style::{Color, Print, ResetColor, SetForegroundColor},
+    terminal::{
+        Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode,
+        enable_raw_mode,
+    },
+};
+use tracing_subscriber::fmt::writer::BoxMakeWriter;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+use crate::{background::BackgroundResult, input::Input, model::StreamEvent, terminal::Terminal};
+
+const MAX_SCROLLBACK: usize = 500;
+const MAX_LOG_LINES: usize = 200;
+
+#[derive(Clone, Copy)]
+enum LineKind {
+    User,
+    Assistant,
+    System,
+    Error,
+    Log,
+}
+
+impl LineKind {
+    fn color(self) -> Color {
+        match self {
+            Self::User => Color::Cyan,
+            Self::Assistant => Color::Green,
+            Self::System => Color::Yellow,
+            Self::Error => Color::Red,
+            Self::Log => Color::DarkGrey,
+        }
+    }
+}
+
+struct DisplayLine {
+    text: String,
+    kind: LineKind,
+}
+
+struct SharedState {
+    status: String,
+    logs: VecDeque<String>,
+}
+
+/// 在界面、审批器和日志线程之间共享的终端状态。
+#[derive(Clone)]
+pub struct TuiHandle {
+    active: bool,
+    state: Arc<Mutex<SharedState>>,
+    approval_lock: Arc<Mutex<()>>,
+}
+
+impl TuiHandle {
+    pub fn detect() -> Self {
+        Self::new(io::stdout().is_terminal())
+    }
+
+    pub fn new(active: bool) -> Self {
+        Self {
+            active,
+            state: Arc::new(Mutex::new(SharedState {
+                status: "空闲".to_owned(),
+                logs: VecDeque::new(),
+            })),
+            approval_lock: Arc::new(Mutex::new(())),
+        }
+    }
+
+    pub fn set_status(&self, status: &str) {
+        if let Ok(mut state) = self.state.lock() {
+            state.status = status.to_owned();
+        }
+    }
+
+    fn status(&self) -> String {
+        self.state
+            .lock()
+            .map(|state| state.status.clone())
+            .unwrap_or_else(|_| "状态不可用".to_owned())
+    }
+
+    fn push_log(&self, text: &str) {
+        if let Ok(mut state) = self.state.lock() {
+            for line in text.lines() {
+                state.logs.push_back(line.to_owned());
+            }
+            while state.logs.len() > MAX_LOG_LINES {
+                state.logs.pop_front();
+            }
+        }
+    }
+
+    /// 审批需要普通行输入：暂停全屏模式，完成后再恢复。
+    pub fn with_approval_terminal<F>(&self, status: &str, operation: F) -> bool
+    where
+        F: FnOnce() -> bool,
+    {
+        let _approval = match self.approval_lock.lock() {
+            Ok(guard) => guard,
+            Err(_) => return false,
+        };
+        self.set_status(status);
+
+        let suspended = if self.active {
+            match suspend_fullscreen() {
+                Ok(()) => true,
+                Err(error) => {
+                    eprintln!("无法暂停全屏终端：{error}");
+                    self.set_status("执行中");
+                    return false;
+                }
+            }
+        } else {
+            false
+        };
+
+        let approved = operation();
+
+        if suspended && let Err(error) = resume_fullscreen() {
+            eprintln!("无法恢复全屏终端：{error}");
+        }
+        self.set_status("执行中");
+        approved
+    }
+}
+
+fn suspend_fullscreen() -> io::Result<()> {
+    disable_raw_mode()?;
+    execute!(io::stdout(), LeaveAlternateScreen)
+}
+
+fn resume_fullscreen() -> io::Result<()> {
+    execute!(io::stdout(), EnterAlternateScreen)?;
+    enable_raw_mode()
+}
+
+struct UiLogWriter {
+    handle: TuiHandle,
+    buffer: Vec<u8>,
+}
+
+impl UiLogWriter {
+    fn push_complete_lines(&mut self) {
+        while let Some(newline) = self.buffer.iter().position(|byte| *byte == b'\n') {
+            let bytes = self.buffer.drain(..=newline).collect::<Vec<_>>();
+            let text = String::from_utf8_lossy(&bytes);
+            self.handle.push_log(text.trim_end_matches(['\r', '\n']));
+        }
+    }
+
+    fn flush_buffer(&mut self) {
+        self.push_complete_lines();
+        if self.buffer.is_empty() {
+            return;
+        }
+        let text = String::from_utf8_lossy(&self.buffer).into_owned();
+        self.buffer.clear();
+        self.handle.push_log(text.trim_end());
+    }
+}
+
+impl Write for UiLogWriter {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        if self.handle.active {
+            self.buffer.extend_from_slice(buffer);
+            self.push_complete_lines();
+            Ok(buffer.len())
+        } else {
+            let mut stderr = io::stderr();
+            let styled = stderr.is_terminal();
+            if styled {
+                stderr.write_all(b"\x1b[2m")?;
+            }
+            stderr.write_all(buffer)?;
+            if styled {
+                stderr.write_all(b"\x1b[0m")?;
+            }
+            Ok(buffer.len())
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if self.handle.active {
+            self.push_complete_lines();
+            Ok(())
+        } else {
+            io::stderr().flush()
+        }
+    }
+}
+
+impl Drop for UiLogWriter {
+    fn drop(&mut self) {
+        self.flush_buffer();
+    }
+}
+
+/// 全屏模式将日志放进对话滚动区，非全屏模式保留原来的暗色 stderr。
+pub fn log_writer(handle: TuiHandle) -> BoxMakeWriter {
+    BoxMakeWriter::new(move || UiLogWriter {
+        handle: handle.clone(),
+        buffer: Vec::new(),
+    })
+}
+
+#[derive(Default)]
+struct EditState {
+    chars: Vec<char>,
+    cursor: usize,
+    history: Vec<String>,
+    history_index: Option<usize>,
+    draft: Vec<char>,
+}
+
+impl EditState {
+    fn text(&self) -> String {
+        self.chars.iter().collect()
+    }
+
+    fn clear(&mut self) {
+        self.chars.clear();
+        self.cursor = 0;
+        self.history_index = None;
+        self.draft.clear();
+    }
+
+    fn set_text(&mut self, text: &str) {
+        self.chars = text.chars().collect();
+        self.cursor = self.chars.len();
+    }
+
+    fn insert(&mut self, character: char) {
+        self.chars.insert(self.cursor, character);
+        self.cursor += 1;
+    }
+
+    fn backspace(&mut self) {
+        if self.cursor > 0 {
+            self.cursor -= 1;
+            self.chars.remove(self.cursor);
+        }
+    }
+
+    fn delete(&mut self) {
+        if self.cursor < self.chars.len() {
+            self.chars.remove(self.cursor);
+        }
+    }
+
+    fn previous(&mut self) {
+        if self.history.is_empty() {
+            return;
+        }
+        if self.history_index.is_none() {
+            self.draft = self.chars.clone();
+        }
+        let index = self
+            .history_index
+            .unwrap_or(self.history.len())
+            .saturating_sub(1);
+        self.history_index = Some(index);
+        let text = self.history[index].clone();
+        self.set_text(&text);
+    }
+
+    fn next(&mut self) {
+        let Some(index) = self.history_index else {
+            return;
+        };
+        if index + 1 < self.history.len() {
+            self.history_index = Some(index + 1);
+            let text = self.history[index + 1].clone();
+            self.set_text(&text);
+        } else {
+            self.chars = self.draft.clone();
+            self.cursor = self.chars.len();
+            self.history_index = None;
+            self.draft.clear();
+        }
+    }
+}
+
+/// 主循环从输入层收到的一行输入或后台完成通知。
+pub enum TuiInput {
+    Line(String),
+    Background(BackgroundResult),
+    Exit,
+}
+
+/// 真实 TTY 的全屏呈现层，非 TTY 自动复用原有 Terminal。
+pub struct Tui {
+    plain: Terminal<io::Stdout>,
+    handle: TuiHandle,
+    model: String,
+    session: String,
+    tool_count: usize,
+    max_tool_calls: usize,
+    context_chars: usize,
+    started: Instant,
+    lines: VecDeque<DisplayLine>,
+    current_text: String,
+    agent_open: bool,
+    streamed_text: bool,
+    input: Input,
+    edit: EditState,
+}
+
+impl Tui {
+    pub fn new(input: Input, handle: TuiHandle) -> anyhow::Result<Self> {
+        if handle.active {
+            execute!(io::stdout(), EnterAlternateScreen).context("无法进入全屏终端")?;
+            if let Err(error) = enable_raw_mode() {
+                let _ = execute!(io::stdout(), LeaveAlternateScreen);
+                return Err(error).context("无法启用终端原始模式");
+            }
+        }
+
+        let history = input.entries();
+        Ok(Self {
+            plain: Terminal::stdout(),
+            handle,
+            model: "default".to_owned(),
+            session: "default".to_owned(),
+            tool_count: 0,
+            max_tool_calls: 32,
+            context_chars: 0,
+            started: Instant::now(),
+            lines: VecDeque::new(),
+            current_text: String::new(),
+            agent_open: false,
+            streamed_text: false,
+            input,
+            edit: EditState {
+                history,
+                ..EditState::default()
+            },
+        })
+    }
+
+    pub fn set_model(&mut self, model: &str) {
+        self.model = model.to_owned();
+    }
+
+    pub fn set_session(&mut self, session: &str) {
+        self.session = session.to_owned();
+    }
+
+    pub fn set_tools(&mut self, count: usize, max_tool_calls: usize) {
+        self.tool_count = count;
+        self.max_tool_calls = max_tool_calls;
+    }
+
+    pub fn set_context_chars(&mut self, chars: usize) {
+        self.context_chars = chars;
+    }
+
+    pub fn set_status(&mut self, status: &str) {
+        self.handle.set_status(status);
+    }
+
+    pub fn user_prompt_text(&self) -> String {
+        if self.handle.active {
+            "你> ".to_owned()
+        } else {
+            self.plain.user_prompt_text()
+        }
+    }
+
+    pub fn begin_turn(&mut self) {
+        self.plain.begin_turn();
+        self.streamed_text = false;
+        self.current_text.clear();
+        self.set_status("路由中");
+    }
+
+    pub fn has_streamed_text(&self) -> bool {
+        if self.handle.active {
+            self.streamed_text
+        } else {
+            self.plain.has_streamed_text()
+        }
+    }
+
+    pub fn agent_delta(&mut self, text: &str) -> io::Result<()> {
+        if !self.handle.active {
+            return self.plain.agent_delta(text);
+        }
+
+        if !self.agent_open {
+            self.current_text = "助手> ".to_owned();
+            self.agent_open = true;
+        }
+        self.current_text.push_str(text);
+        self.streamed_text = true;
+        self.set_status("流式回答中");
+        self.draw()
+    }
+
+    pub fn agent_message(&mut self, text: &str) -> io::Result<()> {
+        self.agent_delta(text)?;
+        self.finish_agent_message()
+    }
+
+    pub fn finish_agent_message(&mut self) -> io::Result<()> {
+        if !self.handle.active {
+            return self.plain.finish_agent_message();
+        }
+
+        if self.agent_open {
+            let text = std::mem::take(&mut self.current_text);
+            self.push_output(&text, LineKind::Assistant);
+            self.agent_open = false;
+        }
+        self.set_status("空闲");
+        self.draw()
+    }
+
+    pub fn system_message(&mut self, text: &str) -> io::Result<()> {
+        if !self.handle.active {
+            println!("{text}");
+            return Ok(());
+        }
+        self.push_output(text, LineKind::System);
+        self.draw()
+    }
+
+    pub fn error_message(&mut self, text: &str) -> io::Result<()> {
+        if !self.handle.active {
+            eprintln!("{text}");
+            return Ok(());
+        }
+        self.push_output(text, LineKind::Error);
+        self.draw()
+    }
+
+    pub fn handle_event(&mut self, event: StreamEvent) -> io::Result<()> {
+        match event {
+            StreamEvent::Text(text) => self.agent_delta(&text),
+            StreamEvent::Finished => self.finish_agent_message(),
+        }
+    }
+
+    /// 在输入编辑期间也处理后台完成事件，避免后台结果等待用户回车。
+    pub fn read_line(
+        &mut self,
+        prompt: &str,
+        background_events: &mut tokio::sync::mpsc::UnboundedReceiver<BackgroundResult>,
+    ) -> anyhow::Result<TuiInput> {
+        if !self.handle.active {
+            return Ok(match self.input.read_line(prompt)? {
+                Some(line) => TuiInput::Line(line),
+                None => TuiInput::Exit,
+            });
+        }
+
+        loop {
+            self.draw()?;
+
+            if let Ok(event) = background_events.try_recv() {
+                return Ok(TuiInput::Background(event));
+            }
+
+            if event::poll(Duration::from_millis(50))? {
+                let Event::Key(key) = event::read()? else {
+                    continue;
+                };
+                if key.kind != KeyEventKind::Press {
+                    continue;
+                }
+
+                match key.code {
+                    KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        return Ok(TuiInput::Exit);
+                    }
+                    KeyCode::Char('d')
+                        if key.modifiers.contains(KeyModifiers::CONTROL)
+                            && self.edit.chars.is_empty() =>
+                    {
+                        return Ok(TuiInput::Exit);
+                    }
+                    KeyCode::Enter => {
+                        let text = self.edit.text();
+                        if !text.trim().is_empty() {
+                            self.input.record(&text)?;
+                            if self.edit.history.last() != Some(&text) {
+                                self.edit.history.push(text.clone());
+                            }
+                        }
+                        self.push_output(&format!("你> {text}"), LineKind::User);
+                        self.edit.clear();
+                        return Ok(TuiInput::Line(text));
+                    }
+                    KeyCode::Backspace => self.edit.backspace(),
+                    KeyCode::Delete => self.edit.delete(),
+                    KeyCode::Left => self.edit.cursor = self.edit.cursor.saturating_sub(1),
+                    KeyCode::Right => {
+                        if self.edit.cursor < self.edit.chars.len() {
+                            self.edit.cursor += 1;
+                        }
+                    }
+                    KeyCode::Home => self.edit.cursor = 0,
+                    KeyCode::End => self.edit.cursor = self.edit.chars.len(),
+                    KeyCode::Up => self.edit.previous(),
+                    KeyCode::Down => self.edit.next(),
+                    KeyCode::Esc => return Ok(TuiInput::Exit),
+                    KeyCode::Char(character)
+                        if !key
+                            .modifiers
+                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                            && !character.is_control() =>
+                    {
+                        self.edit.insert(character);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn push_output(&mut self, text: &str, kind: LineKind) {
+        for line in text.lines() {
+            self.lines.push_back(DisplayLine {
+                text: line.to_owned(),
+                kind,
+            });
+        }
+        if text.is_empty() || text.ends_with('\n') {
+            self.lines.push_back(DisplayLine {
+                text: String::new(),
+                kind,
+            });
+        }
+        while self.lines.len() > MAX_SCROLLBACK {
+            self.lines.pop_front();
+        }
+    }
+
+    fn rendered_rows(&self, width: usize) -> Vec<(String, LineKind)> {
+        let mut rows = Vec::new();
+        for line in &self.lines {
+            rows.extend(
+                wrap_text(&line.text, width)
+                    .into_iter()
+                    .map(|text| (text, line.kind)),
+            );
+        }
+        if self.agent_open {
+            rows.extend(
+                wrap_text(&self.current_text, width)
+                    .into_iter()
+                    .map(|text| (text, LineKind::Assistant)),
+            );
+        }
+        rows
+    }
+
+    fn draw(&mut self) -> io::Result<()> {
+        if !self.handle.active {
+            return Ok(());
+        }
+
+        let pending_logs = if let Ok(mut state) = self.handle.state.lock() {
+            state.logs.drain(..).collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        for log in pending_logs {
+            self.push_output(&log, LineKind::Log);
+        }
+
+        let (terminal_width, terminal_height) = crossterm::terminal::size().unwrap_or((80, 24));
+        let width = terminal_width.max(20);
+        let height = terminal_height.max(8);
+        let text_width = width as usize;
+        let body_height = height.saturating_sub(4) as usize;
+        let rows = self.rendered_rows(text_width);
+        let start = rows.len().saturating_sub(body_height);
+
+        execute!(io::stdout(), Clear(ClearType::All), MoveTo(0, 0))?;
+        execute!(
+            io::stdout(),
+            SetForegroundColor(Color::Cyan),
+            Print(fit(
+                &format!("genome-vr · {} · {} 个工具", self.model, self.tool_count),
+                width,
+            )),
+            ResetColor
+        )?;
+
+        for (index, (line, kind)) in rows.iter().skip(start).enumerate() {
+            execute!(
+                io::stdout(),
+                MoveTo(0, (index + 1) as u16),
+                SetForegroundColor(kind.color()),
+                Print(fit(line, width)),
+                ResetColor
+            )?;
+        }
+
+        let status = format!(
+            "{} · {} · {}s · 上下文 {} 字符 · 调用上限 {}",
+            self.session,
+            self.handle.status(),
+            self.started.elapsed().as_secs(),
+            self.context_chars,
+            self.max_tool_calls
+        );
+        execute!(
+            io::stdout(),
+            MoveTo(0, height - 3),
+            SetForegroundColor(Color::DarkGrey),
+            Print(fit(&status, width)),
+            MoveTo(0, height - 2),
+            Print(fit("↑↓ 历史 · Ctrl-C 退出 · /help 查看命令", width)),
+            ResetColor
+        )?;
+
+        let prefix = "你> ";
+        let prefix_width = UnicodeWidthStr::width(prefix);
+        let available = text_width.saturating_sub(prefix_width);
+        let (visible, cursor_offset) = input_view(&self.edit.chars, self.edit.cursor, available);
+        execute!(
+            io::stdout(),
+            MoveTo(0, height - 1),
+            SetForegroundColor(Color::Cyan),
+            Print(prefix),
+            ResetColor,
+            Print(visible)
+        )?;
+
+        let cursor_column = (prefix_width + cursor_offset).min(text_width.saturating_sub(1));
+        execute!(io::stdout(), MoveToColumn(cursor_column as u16))?;
+        io::stdout().flush()
+    }
+}
+
+impl Drop for Tui {
+    fn drop(&mut self) {
+        if self.handle.active {
+            let _ = disable_raw_mode();
+            let _ = execute!(io::stdout(), LeaveAlternateScreen);
+        }
+    }
+}
+
+fn fit(text: &str, width: u16) -> String {
+    let width = width as usize;
+    if UnicodeWidthStr::width(text) <= width {
+        return text.to_owned();
+    }
+    if width <= 1 {
+        return "…".chars().take(width).collect();
+    }
+
+    let mut result = String::new();
+    let mut used = 0;
+    for character in text.chars() {
+        let character_width = UnicodeWidthChar::width(character).unwrap_or(0);
+        if used + character_width > width - 1 {
+            break;
+        }
+        result.push(character);
+        used += character_width;
+    }
+    result.push('…');
+    result
+}
+
+fn wrap_text(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut rows = Vec::new();
+    for logical_line in text.split('\n') {
+        let mut row = String::new();
+        let mut used = 0;
+        for character in logical_line.chars() {
+            let character_width = UnicodeWidthChar::width(character).unwrap_or(0);
+            if used > 0 && used + character_width > width {
+                rows.push(std::mem::take(&mut row));
+                used = 0;
+            }
+            row.push(character);
+            used += character_width;
+        }
+        rows.push(row);
+    }
+    rows
+}
+
+/// 返回输入窗口及光标的显示列，确保中文不会被按字符数误算。
+fn input_view(chars: &[char], cursor: usize, width: usize) -> (String, usize) {
+    if width == 0 {
+        return (String::new(), 0);
+    }
+    let cursor = cursor.min(chars.len());
+    let cursor_budget = width.saturating_sub(1).max(1);
+    let mut start = cursor;
+    let mut offset = 0;
+    while start > 0 {
+        let character_width = UnicodeWidthChar::width(chars[start - 1]).unwrap_or(0);
+        if offset + character_width > cursor_budget {
+            break;
+        }
+        offset += character_width;
+        start -= 1;
+    }
+
+    let mut visible = String::new();
+    let mut used = 0;
+    for &character in &chars[start..] {
+        let character_width = UnicodeWidthChar::width(character).unwrap_or(0);
+        if used + character_width > width {
+            break;
+        }
+        visible.push(character);
+        used += character_width;
+    }
+    (visible, offset)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edit_operations_preserve_unicode_boundaries() {
+        let mut edit = EditState::default();
+        edit.set_text("修复 add（溢出）");
+        edit.backspace();
+        assert_eq!(edit.text(), "修复 add（溢出");
+        edit.insert('）');
+        assert_eq!(edit.text(), "修复 add（溢出）");
+        edit.backspace();
+        edit.delete();
+        assert_eq!(edit.text(), "修复 add（溢出");
+    }
+
+    #[test]
+    fn history_navigation_restores_the_current_draft() {
+        let mut edit = EditState {
+            history: vec!["第一个任务".to_owned(), "第二个任务".to_owned()],
+            ..EditState::default()
+        };
+        edit.set_text("尚未发送的草稿");
+        edit.previous();
+        assert_eq!(edit.text(), "第二个任务");
+        edit.previous();
+        assert_eq!(edit.text(), "第一个任务");
+        edit.next();
+        assert_eq!(edit.text(), "第二个任务");
+        edit.next();
+        assert_eq!(edit.text(), "尚未发送的草稿");
+    }
+
+    #[test]
+    fn fit_and_wrap_respect_terminal_display_width() {
+        assert!(UnicodeWidthStr::width(fit("genome-vr 项目", 8).as_str()) <= 8);
+        let rows = wrap_text("中文abc", 4);
+        assert_eq!(rows, vec!["中文", "abc"]);
+        assert!(
+            rows.iter()
+                .all(|row| UnicodeWidthStr::width(row.as_str()) <= 4)
+        );
+    }
+
+    #[test]
+    fn input_view_keeps_unicode_cursor_in_the_visible_window() {
+        let chars: Vec<char> = "中文输入测试".chars().collect();
+        let (visible, cursor) = input_view(&chars, chars.len(), 6);
+        assert!(UnicodeWidthStr::width(visible.as_str()) <= 6);
+        assert!(cursor <= 5);
+        assert!(visible.ends_with('试'));
+    }
+
+    #[test]
+    fn approval_updates_shared_status_without_a_tty() {
+        let handle = TuiHandle::new(false);
+        let observed = handle.with_approval_terminal("等待审批", || {
+            assert_eq!(handle.status(), "等待审批");
+            true
+        });
+        assert!(observed);
+        assert_eq!(handle.status(), "执行中");
+    }
+
+    #[test]
+    fn shared_logs_are_bounded_and_split_into_lines() {
+        let handle = TuiHandle::new(false);
+        handle.push_log("第一行\n第二行\n");
+        let state = handle.state.lock().expect("状态锁不可用");
+        assert_eq!(
+            state.logs.iter().map(String::as_str).collect::<Vec<_>>(),
+            vec!["第一行", "第二行"]
+        );
+    }
+}

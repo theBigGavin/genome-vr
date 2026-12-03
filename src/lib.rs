@@ -13,4 +13,5 @@ pub mod model;
 pub mod orchestrator;
 pub mod terminal;
 pub mod tool;
+pub mod tui;
 pub mod work;

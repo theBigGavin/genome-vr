@@ -65,8 +65,7 @@ impl Input {
         Ok(())
     }
 
-    #[cfg(test)]
-    fn entries(&self) -> Vec<String> {
+    pub fn entries(&self) -> Vec<String> {
         self.editor
             .history()
             .iter()
