@@ -24,6 +24,7 @@ use chrono::Utc;
 use session::Session;
 use similar::{ChangeTag, TextDiff};
 use tracing::{error, info, warn};
+use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 const SESSION_DIR: &str = "sessions";
 const DEFAULT_SESSION: &str = "default";
@@ -107,11 +108,31 @@ fn print_change_diff(existing: &str, new_content: &str) {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::DEBUG)
-        .with_target(false)
-        .with_writer(io::stderr)
-        .init();
+    let log_directory = Path::new(".agent/logs");
+    fs::create_dir_all(log_directory).context("无法创建日志目录")?;
+
+    let file_appender = tracing_appender::rolling::daily(log_directory, "agent.log");
+    let (file_writer, log_guard) = tracing_appender::non_blocking(file_appender);
+
+    tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(io::stderr)
+                .with_target(false),
+        )
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(file_writer)
+                .with_target(false)
+                .with_ansi(false),
+        )
+        .with(tracing_subscriber::filter::LevelFilter::DEBUG)
+        .try_init()?;
+
+    // 必须在 main 结束时才释放，否则后台日志线程可能丢失最后一批事件。
+    let _log_guard = log_guard;
+
+    info!(path = %log_directory.display(), "文件日志初始化完成");
 
     let config = Config::load("config.toml")?;
 
