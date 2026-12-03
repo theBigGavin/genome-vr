@@ -353,12 +353,14 @@ impl<P: ModelProvider> Orchestrator<P> {
         let mut messages = vec![Message::text(
             "system",
             "你是主 Agent 的内部路由器。根据用户输入、最近主会话和 Lane 索引，只输出 JSON：\
-             {\"action\":\"direct\"} 用于无需任务上下文的简单交流；\
+             {\"action\":\"direct\"} 用于普通交流、知识问答、历史回顾、状态询问和总结，\
+             不要求实际执行动作的场合；\
              {\"action\":\"continue\",\"lane_id\":\"...\"} 用于继续已有目标；\
              {\"action\":\"new\",\"objective\":\"简短目标\"} 用于新的独立目标。\
              不得编造不存在的 lane_id，不要输出 Markdown。\
-             只要请求涉及本地文件、代码项目、运行命令、当前环境或其他工具能力，\
-             就必须选择 new 或 continue，严禁 direct。",
+             涉及本地文件、代码项目、运行命令或当前环境且要求实际行动时，必须选择 new 或 continue。\
+             如果用户只是询问过去做了什么、讨论内容或当前状态，即使涉及代码和工具，\
+             也必须 direct，不得把回顾历史当成新任务。",
         )];
         messages.extend_from_slice(history);
         messages.push(Message::text(
@@ -385,9 +387,21 @@ impl<P: ModelProvider> Orchestrator<P> {
         history: &[Message],
         on_event: &mut dyn FnMut(StreamEvent),
     ) -> anyhow::Result<String> {
+        let lanes = self.store.ensure_fresh_lane_summaries()?;
+        let lane_json = serde_json::to_string(&serde_json::json!({
+            "lanes": lanes.iter().map(|lane| serde_json::json!({
+                "id": lane.id,
+                "objective": lane.objective,
+                "summary": lane.summary,
+            })).collect::<Vec<_>>()
+        }))?;
+
         let mut messages = vec![Message::text("system", "你是一个简洁、准确的长期助手。")];
         messages.extend_from_slice(history);
-        messages.push(Message::text("user", input));
+        messages.push(Message::text(
+            "user",
+            format!("用户输入：\n{input}\n\n相关 Lane 摘要：\n{lane_json}"),
+        ));
         let reply = self
             .provider
             .complete_streaming(&messages, &[], on_event)
@@ -643,7 +657,7 @@ fn record_turn_evidence(
 
 fn parse_route(content: &str) -> anyhow::Result<RouteDecision> {
     let trimmed = content.trim();
-    let json = trimmed
+    let without_fence = trimmed
         .strip_prefix("```json")
         .and_then(|text| text.strip_suffix("```"))
         .or_else(|| {
@@ -653,6 +667,7 @@ fn parse_route(content: &str) -> anyhow::Result<RouteDecision> {
         })
         .unwrap_or(trimmed)
         .trim();
+    let json = extract_json_object(without_fence).unwrap_or(without_fence);
 
     let decision: RouteDecision =
         serde_json::from_str(json).context("主 Agent 路由不是有效 JSON")?;
@@ -664,6 +679,46 @@ fn parse_route(content: &str) -> anyhow::Result<RouteDecision> {
     }
 
     Ok(decision)
+}
+
+/// 从带解释文字的响应中提取第一个完整 JSON 对象，支持字符串内的括号与转义。
+fn extract_json_object(text: &str) -> Option<&str> {
+    let mut start = None;
+    let mut depth = 0_u32;
+    let mut in_string = false;
+    let mut escaped = false;
+
+    for (index, character) in text.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if character == '\\' {
+                escaped = true;
+            } else if character == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+
+        match character {
+            '"' => in_string = true,
+            '{' => {
+                if depth == 0 {
+                    start = Some(index);
+                }
+                depth += 1;
+            }
+            '}' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return start.map(|start| &text[start..=index]);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    None
 }
 
 #[cfg(test)]
@@ -766,6 +821,15 @@ mod tests {
     ) -> anyhow::Result<OrchestratorResult> {
         let _proposal = orchestrator.handle(input).await?;
         orchestrator.handle("确认").await
+    }
+
+    #[test]
+    fn route_parser_accepts_text_around_json() -> anyhow::Result<()> {
+        let decision =
+            parse_route("根据当前讨论，建议如下：{\"action\":\"direct\"}。以上仅供参考。")?;
+
+        assert!(matches!(decision.action, RouteAction::Direct));
+        Ok(())
     }
 
     #[tokio::test]
@@ -918,6 +982,27 @@ mod tests {
         assert!(first_request.iter().any(|message| {
             message.content.as_deref() == Some("已经确认补丁和测试结果")
         }));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn history_question_does_not_create_a_task_proposal() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = WorkStore::open(&directory.path().join("work.db"))?;
+        let provider = FallibleProvider {
+            replies: VecDeque::from([
+                Ok(text_message(r#"{"action":"direct"}"#)),
+                Ok(text_message("你之前修复了 add 并添加了输入历史功能。")),
+            ]),
+        };
+        let mut orchestrator = Orchestrator::new(provider, store);
+
+        let result = orchestrator.handle("我之前让你做了什么事?").await?;
+
+        assert!(result.answer.contains("修复了 add"));
+        assert!(result.lane_id.is_none());
+        assert!(orchestrator.store.pending_proposals()?.is_empty());
+        assert!(orchestrator.store.list_lanes()?.is_empty());
         Ok(())
     }
 
