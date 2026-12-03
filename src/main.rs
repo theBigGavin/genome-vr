@@ -12,7 +12,7 @@ use genome_vr::{
         CommandApprover, ListDirTool, PatchFileTool, ReadFileTool, RunCommandTool, SearchTextTool,
         ToolRegistry, WriteApprover, WriteFileTool,
     },
-    tui::{Tui, TuiHandle, TuiInput, log_writer},
+    tui::{Tui, TuiControl, TuiHandle, TuiInput, log_writer},
     work::WorkStore,
 };
 
@@ -359,6 +359,11 @@ async fn main() -> anyhow::Result<()> {
                     event = background_events.recv() => {
                         if let Some(event) = event {
                             pending_background.push(event);
+                        }
+                    },
+                    _ = tokio::time::sleep(Duration::from_millis(50)) => {
+                        if terminal.poll_view_events()? == TuiControl::Cancel {
+                            break Err(anyhow::anyhow!("用户通过 Ctrl-C 取消了本轮任务"));
                         }
                     },
                     signal = tokio::signal::ctrl_c() => {

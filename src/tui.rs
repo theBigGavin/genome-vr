@@ -8,7 +8,10 @@ use std::{
 use anyhow::Context;
 use crossterm::{
     cursor::{MoveTo, MoveToColumn},
-    event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
+    event::{
+        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
+        MouseEventKind,
+    },
     execute,
     style::{Color, Print, ResetColor, SetForegroundColor},
     terminal::{
@@ -53,6 +56,7 @@ struct DisplayLine {
 struct SharedState {
     status: String,
     logs: VecDeque<String>,
+    suspended: bool,
 }
 
 /// 在界面、审批器和日志线程之间共享的终端状态。
@@ -74,6 +78,7 @@ impl TuiHandle {
             state: Arc::new(Mutex::new(SharedState {
                 status: "空闲".to_owned(),
                 logs: VecDeque::new(),
+                suspended: false,
             })),
             approval_lock: Arc::new(Mutex::new(())),
         }
@@ -90,6 +95,19 @@ impl TuiHandle {
             .lock()
             .map(|state| state.status.clone())
             .unwrap_or_else(|_| "状态不可用".to_owned())
+    }
+
+    fn set_suspended(&self, suspended: bool) {
+        if let Ok(mut state) = self.state.lock() {
+            state.suspended = suspended;
+        }
+    }
+
+    fn is_suspended(&self) -> bool {
+        self.state
+            .lock()
+            .map(|state| state.suspended)
+            .unwrap_or(false)
     }
 
     fn push_log(&self, text: &str) {
@@ -113,12 +131,14 @@ impl TuiHandle {
             Err(_) => return false,
         };
         self.set_status(status);
+        self.set_suspended(true);
 
         let suspended = if self.active {
             match suspend_fullscreen() {
                 Ok(()) => true,
                 Err(error) => {
                     eprintln!("无法暂停全屏终端：{error}");
+                    self.set_suspended(false);
                     self.set_status("执行中");
                     return false;
                 }
@@ -132,6 +152,7 @@ impl TuiHandle {
         if suspended && let Err(error) = resume_fullscreen() {
             eprintln!("无法恢复全屏终端：{error}");
         }
+        self.set_suspended(false);
         self.set_status("执行中");
         approved
     }
@@ -139,11 +160,11 @@ impl TuiHandle {
 
 fn suspend_fullscreen() -> io::Result<()> {
     disable_raw_mode()?;
-    execute!(io::stdout(), LeaveAlternateScreen)
+    execute!(io::stdout(), DisableMouseCapture, LeaveAlternateScreen)
 }
 
 fn resume_fullscreen() -> io::Result<()> {
-    execute!(io::stdout(), EnterAlternateScreen)?;
+    execute!(io::stdout(), EnterAlternateScreen, EnableMouseCapture)?;
     enable_raw_mode()
 }
 
@@ -302,15 +323,25 @@ struct ScrollState {
 }
 
 impl ScrollState {
-    fn page_up(&mut self, total_rows: usize, body_height: usize) {
-        let amount = body_height.saturating_sub(1).max(1);
+    fn scroll_up(&mut self, amount: usize, total_rows: usize, body_height: usize) {
         let max_offset = total_rows.saturating_sub(body_height);
         self.offset = self.offset.saturating_add(amount).min(max_offset);
     }
 
-    fn page_down(&mut self, body_height: usize) {
-        let amount = body_height.saturating_sub(1).max(1);
+    fn scroll_down(&mut self, amount: usize) {
         self.offset = self.offset.saturating_sub(amount);
+    }
+
+    fn page_up(&mut self, total_rows: usize, body_height: usize) {
+        self.scroll_up(
+            body_height.saturating_sub(1).max(1),
+            total_rows,
+            body_height,
+        );
+    }
+
+    fn page_down(&mut self, body_height: usize) {
+        self.scroll_down(body_height.saturating_sub(1).max(1));
     }
 
     /// 返回视口起点和最大滚动量，并在查看历史时固定原有内容。
@@ -340,6 +371,12 @@ pub enum TuiInput {
     Exit,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TuiControl {
+    None,
+    Cancel,
+}
+
 /// 真实 TTY 的全屏呈现层，非 TTY 自动复用原有 Terminal。
 pub struct Tui {
     plain: Terminal<io::Stdout>,
@@ -357,14 +394,16 @@ pub struct Tui {
     input: Input,
     edit: EditState,
     scroll: ScrollState,
+    pending_events: VecDeque<Event>,
 }
 
 impl Tui {
     pub fn new(input: Input, handle: TuiHandle) -> anyhow::Result<Self> {
         if handle.active {
-            execute!(io::stdout(), EnterAlternateScreen).context("无法进入全屏终端")?;
+            execute!(io::stdout(), EnterAlternateScreen, EnableMouseCapture)
+                .context("无法进入全屏终端")?;
             if let Err(error) = enable_raw_mode() {
-                let _ = execute!(io::stdout(), LeaveAlternateScreen);
+                let _ = execute!(io::stdout(), DisableMouseCapture, LeaveAlternateScreen);
                 return Err(error).context("无法启用终端原始模式");
             }
         }
@@ -389,6 +428,7 @@ impl Tui {
                 ..EditState::default()
             },
             scroll: ScrollState::default(),
+            pending_events: VecDeque::new(),
         })
     }
 
@@ -495,6 +535,69 @@ impl Tui {
         }
     }
 
+    /// 主任务运行期间轮询视图事件，普通输入保留到下一次 read_line。
+    pub fn poll_view_events(&mut self) -> io::Result<TuiControl> {
+        if !self.handle.active || self.handle.is_suspended() {
+            return Ok(TuiControl::None);
+        }
+
+        let mut redraw = false;
+        while event::poll(Duration::ZERO)? {
+            let (control, event_redraw) = self.process_running_event(event::read()?);
+            redraw |= event_redraw;
+            if control == TuiControl::Cancel {
+                return Ok(control);
+            }
+        }
+
+        if redraw {
+            self.draw()?;
+        }
+        Ok(TuiControl::None)
+    }
+
+    fn process_running_event(&mut self, event: Event) -> (TuiControl, bool) {
+        match event {
+            Event::Key(key)
+                if key.kind == KeyEventKind::Press
+                    && key.code == KeyCode::Char('c')
+                    && key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                (TuiControl::Cancel, false)
+            }
+            Event::Key(key) if key.kind == KeyEventKind::Press => match key.code {
+                KeyCode::PageUp => {
+                    self.page_up();
+                    (TuiControl::None, true)
+                }
+                KeyCode::PageDown => {
+                    self.page_down();
+                    (TuiControl::None, true)
+                }
+                _ => {
+                    self.pending_events.push_back(Event::Key(key));
+                    (TuiControl::None, false)
+                }
+            },
+            Event::Mouse(mouse) => match mouse.kind {
+                MouseEventKind::ScrollUp => {
+                    self.scroll_up_lines(3);
+                    (TuiControl::None, true)
+                }
+                MouseEventKind::ScrollDown => {
+                    self.scroll_down_lines(3);
+                    (TuiControl::None, true)
+                }
+                _ => (TuiControl::None, false),
+            },
+            Event::Resize(_, _) => (TuiControl::None, true),
+            other => {
+                self.pending_events.push_back(other);
+                (TuiControl::None, false)
+            }
+        }
+    }
+
     /// 在输入编辑期间也处理后台完成事件，避免后台结果等待用户回车。
     pub fn read_line(
         &mut self,
@@ -515,61 +618,78 @@ impl Tui {
                 return Ok(TuiInput::Background(event));
             }
 
-            if event::poll(Duration::from_millis(50))? {
-                let Event::Key(key) = event::read()? else {
-                    continue;
-                };
-                if key.kind != KeyEventKind::Press {
+            let next_event = if let Some(event) = self.pending_events.pop_front() {
+                Some(event)
+            } else if event::poll(Duration::from_millis(50))? {
+                Some(event::read()?)
+            } else {
+                None
+            };
+            let Some(event) = next_event else {
+                continue;
+            };
+            let key = match event {
+                Event::Key(key) => key,
+                Event::Mouse(mouse) => {
+                    match mouse.kind {
+                        MouseEventKind::ScrollUp => self.scroll_up_lines(3),
+                        MouseEventKind::ScrollDown => self.scroll_down_lines(3),
+                        _ => {}
+                    }
                     continue;
                 }
+                _ => continue,
+            };
+            if key.kind != KeyEventKind::Press {
+                continue;
+            }
 
-                match key.code {
-                    KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        return Ok(TuiInput::Exit);
-                    }
-                    KeyCode::Char('d')
-                        if key.modifiers.contains(KeyModifiers::CONTROL)
-                            && self.edit.chars.is_empty() =>
-                    {
-                        return Ok(TuiInput::Exit);
-                    }
-                    KeyCode::Enter => {
-                        let text = self.edit.text();
-                        if !text.trim().is_empty() {
-                            self.input.record(&text)?;
-                            if self.edit.history.last() != Some(&text) {
-                                self.edit.history.push(text.clone());
-                            }
-                        }
-                        self.push_output(&format!("你> {text}"), LineKind::User);
-                        self.edit.clear();
-                        return Ok(TuiInput::Line(text));
-                    }
-                    KeyCode::Backspace => self.edit.backspace(),
-                    KeyCode::Delete => self.edit.delete(),
-                    KeyCode::Left => self.edit.cursor = self.edit.cursor.saturating_sub(1),
-                    KeyCode::Right => {
-                        if self.edit.cursor < self.edit.chars.len() {
-                            self.edit.cursor += 1;
-                        }
-                    }
-                    KeyCode::Home => self.edit.cursor = 0,
-                    KeyCode::End => self.edit.cursor = self.edit.chars.len(),
-                    KeyCode::Up => self.edit.previous(),
-                    KeyCode::Down => self.edit.next(),
-                    KeyCode::PageUp => self.page_up(),
-                    KeyCode::PageDown => self.page_down(),
-                    KeyCode::Esc => return Ok(TuiInput::Exit),
-                    KeyCode::Char(character)
-                        if !key
-                            .modifiers
-                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-                            && !character.is_control() =>
-                    {
-                        self.edit.insert(character);
-                    }
-                    _ => {}
+            match key.code {
+                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    return Ok(TuiInput::Exit);
                 }
+                KeyCode::Char('d')
+                    if key.modifiers.contains(KeyModifiers::CONTROL)
+                        && self.edit.chars.is_empty() =>
+                {
+                    return Ok(TuiInput::Exit);
+                }
+                KeyCode::Enter => {
+                    let text = self.edit.text();
+                    if !text.trim().is_empty() {
+                        self.input.record(&text)?;
+                        if self.edit.history.last() != Some(&text) {
+                            self.edit.history.push(text.clone());
+                        }
+                    }
+                    self.push_output(&format!("你> {text}"), LineKind::User);
+                    self.edit.clear();
+                    return Ok(TuiInput::Line(text));
+                }
+                KeyCode::Backspace => self.edit.backspace(),
+                KeyCode::Delete => self.edit.delete(),
+                KeyCode::Left => self.edit.cursor = self.edit.cursor.saturating_sub(1),
+                KeyCode::Right => {
+                    if self.edit.cursor < self.edit.chars.len() {
+                        self.edit.cursor += 1;
+                    }
+                }
+                KeyCode::Home => self.edit.cursor = 0,
+                KeyCode::End => self.edit.cursor = self.edit.chars.len(),
+                KeyCode::Up => self.edit.previous(),
+                KeyCode::Down => self.edit.next(),
+                KeyCode::PageUp => self.page_up(),
+                KeyCode::PageDown => self.page_down(),
+                KeyCode::Esc => return Ok(TuiInput::Exit),
+                KeyCode::Char(character)
+                    if !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                        && !character.is_control() =>
+                {
+                    self.edit.insert(character);
+                }
+                _ => {}
             }
         }
     }
@@ -585,6 +705,17 @@ impl Tui {
         let (_, height) = crossterm::terminal::size().unwrap_or((80, 24));
         let body_height = height.max(8).saturating_sub(4) as usize;
         self.scroll.page_down(body_height);
+    }
+
+    fn scroll_up_lines(&mut self, amount: usize) {
+        let (width, height) = crossterm::terminal::size().unwrap_or((80, 24));
+        let body_height = height.max(8).saturating_sub(4) as usize;
+        let total_rows = self.rendered_rows(width.max(20) as usize).len();
+        self.scroll.scroll_up(amount, total_rows, body_height);
+    }
+
+    fn scroll_down_lines(&mut self, amount: usize) {
+        self.scroll.scroll_down(amount);
     }
 
     fn push_output(&mut self, text: &str, kind: LineKind) {
@@ -625,7 +756,7 @@ impl Tui {
     }
 
     fn draw(&mut self) -> io::Result<()> {
-        if !self.handle.active {
+        if !self.handle.active || self.handle.is_suspended() {
             return Ok(());
         }
 
@@ -679,11 +810,11 @@ impl Tui {
         );
         let navigation = if self.scroll.offset > 0 {
             format!(
-                "PgDn 向下 · 已向上滚动 {}/{} 行",
+                "滚轮/PgDn 向下 · 已向上滚动 {}/{} 行",
                 self.scroll.offset, max_offset
             )
         } else {
-            "↑↓ 历史 · PgUp/PgDn 滚动 · Ctrl-C 退出".to_owned()
+            "↑↓ 历史 · 滚轮/PgUp/PgDn 滚动 · Ctrl-C 退出".to_owned()
         };
         execute!(
             io::stdout(),
@@ -718,7 +849,7 @@ impl Drop for Tui {
     fn drop(&mut self) {
         if self.handle.active {
             let _ = disable_raw_mode();
-            let _ = execute!(io::stdout(), LeaveAlternateScreen);
+            let _ = execute!(io::stdout(), DisableMouseCapture, LeaveAlternateScreen);
         }
     }
 }
@@ -870,6 +1001,22 @@ mod tests {
     }
 
     #[test]
+    fn wheel_scrolling_moves_by_lines_and_respects_bounds() {
+        let mut scroll = ScrollState::default();
+        scroll.visible_start(100, 80, 20);
+
+        scroll.scroll_up(3, 100, 20);
+        assert_eq!(scroll.visible_start(100, 80, 20).0, 77);
+        scroll.scroll_up(200, 100, 20);
+        assert_eq!(scroll.visible_start(100, 80, 20).0, 0);
+
+        scroll.scroll_down(3);
+        assert_eq!(scroll.visible_start(100, 80, 20).0, 3);
+        scroll.scroll_down(200);
+        assert_eq!(scroll.visible_start(100, 80, 20).0, 80);
+    }
+
+    #[test]
     fn appended_rows_do_not_move_a_scrolled_viewport() {
         let mut scroll = ScrollState::default();
         scroll.visible_start(100, 80, 20);
@@ -895,14 +1042,56 @@ mod tests {
     }
 
     #[test]
+    fn running_events_scroll_without_losing_ordinary_input() -> anyhow::Result<()> {
+        use crossterm::event::{KeyEvent, MouseEvent};
+
+        let directory = tempfile::tempdir()?;
+        let input = Input::open(&directory.path().join("history.txt"))?;
+        let mut tui = Tui::new(input, TuiHandle::new(false))?;
+        for index in 0..100 {
+            tui.push_output(&format!("第 {index} 行"), LineKind::System);
+        }
+        let total_rows = tui.rendered_rows(80).len();
+        tui.scroll.visible_start(total_rows, 80, 20);
+
+        let (control, redraw) = tui.process_running_event(Event::Key(KeyEvent::new(
+            KeyCode::Char('x'),
+            KeyModifiers::NONE,
+        )));
+        assert_eq!(control, TuiControl::None);
+        assert!(!redraw);
+        assert_eq!(tui.pending_events.len(), 1);
+
+        let (control, redraw) = tui.process_running_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: 1,
+            row: 1,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert_eq!(control, TuiControl::None);
+        assert!(redraw);
+        assert!(tui.scroll.offset > 0);
+        assert_eq!(tui.pending_events.len(), 1);
+
+        let (control, _) = tui.process_running_event(Event::Key(KeyEvent::new(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL,
+        )));
+        assert_eq!(control, TuiControl::Cancel);
+        Ok(())
+    }
+
+    #[test]
     fn approval_updates_shared_status_without_a_tty() {
         let handle = TuiHandle::new(false);
         let observed = handle.with_approval_terminal("等待审批", || {
             assert_eq!(handle.status(), "等待审批");
+            assert!(handle.is_suspended());
             true
         });
         assert!(observed);
         assert_eq!(handle.status(), "执行中");
+        assert!(!handle.is_suspended());
     }
 
     #[test]
