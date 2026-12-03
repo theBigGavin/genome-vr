@@ -13,7 +13,7 @@ use genome_vr::{
 
 use std::{
     fs,
-    io::{self, Write},
+    io::{self, IsTerminal, Write},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -24,7 +24,49 @@ use chrono::Utc;
 use session::Session;
 use similar::{ChangeTag, TextDiff};
 use tracing::{error, info, warn};
-use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
+use tracing_subscriber::{
+    fmt::writer::BoxMakeWriter, layer::SubscriberExt, util::SubscriberInitExt,
+};
+
+/// 终端日志使用暗色，与 Agent 的正常回答区分；重定向时不添加 ANSI。
+struct DimStderr;
+
+impl Write for DimStderr {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        let mut stderr = io::stderr();
+        let styled = stderr.is_terminal();
+
+        if styled {
+            stderr.write_all(b"\x1b[2m")?;
+        }
+        let written = stderr.write(buffer)?;
+        if styled {
+            stderr.write_all(b"\x1b[0m")?;
+        }
+
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        io::stderr().flush()
+    }
+}
+
+fn print_user_prompt() {
+    if io::stdout().is_terminal() {
+        print!("\x1b[1;36m你>\x1b[0m ");
+    } else {
+        print!("你> ");
+    }
+}
+
+fn print_agent_prefix() {
+    if io::stdout().is_terminal() {
+        print!("\x1b[1;32m助手>\x1b[0m ");
+    } else {
+        print!("助手> ");
+    }
+}
 
 const SESSION_DIR: &str = "sessions";
 const DEFAULT_SESSION: &str = "default";
@@ -117,8 +159,9 @@ async fn main() -> anyhow::Result<()> {
     tracing_subscriber::registry()
         .with(
             tracing_subscriber::fmt::layer()
-                .with_writer(io::stderr)
-                .with_target(false),
+                .with_writer(BoxMakeWriter::new(|| DimStderr))
+                .with_target(false)
+                .with_ansi(false),
         )
         .with(
             tracing_subscriber::fmt::layer()
@@ -193,7 +236,7 @@ async fn main() -> anyhow::Result<()> {
     let mut input = String::new();
 
     loop {
-        print!("你> ");
+        print_user_prompt();
         io::stdout().flush()?;
 
         input.clear();
@@ -278,7 +321,7 @@ async fn main() -> anyhow::Result<()> {
         let mut streamed = false;
         let mut on_text = |delta: &str| {
             if !streamed {
-                print!("助手> ");
+                print_agent_prefix();
                 streamed = true;
             }
 
@@ -314,10 +357,11 @@ async fn main() -> anyhow::Result<()> {
                 }
 
                 if streamed {
-                    println!("\n");
+                    println!();
                 } else {
                     // 非流式 Provider 或没有增量文本时仍保留完整回答输出。
-                    println!("助手> {}\n", result.answer);
+                    print_agent_prefix();
+                    println!("{}\n", result.answer);
                 }
             }
             Err(error) => {

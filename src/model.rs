@@ -267,6 +267,12 @@ impl HttpProvider {
 
             match result {
                 Ok(reply) => {
+                    // 在 Provider 的后续日志之前结束本次流式文本行，
+                    // 避免日志直接粘到用户正在阅读的回答后面。
+                    if stream && reply.content.is_some() {
+                        on_text("\n");
+                    }
+
                     debug!(
                         attempt,
                         stream,
@@ -734,7 +740,8 @@ mod tests {
             .await?;
         server.await?;
 
-        assert_eq!(streamed, "hello world");
+        assert_eq!(streamed.trim_end(), "hello world");
+        assert!(streamed.ends_with('\n'));
         assert_eq!(reply.content.as_deref(), Some("hello world"));
         let calls = reply.tool_calls.expect("应该包含工具调用");
         assert_eq!(calls.len(), 1);
