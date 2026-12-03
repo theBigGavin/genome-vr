@@ -494,6 +494,31 @@ impl WorkStore {
         })
     }
 
+    pub fn pending_proposals(&self) -> anyhow::Result<Vec<ProposalRecord>> {
+        let mut statement = self.connection.prepare(
+            "SELECT id FROM proposals WHERE status = 'pending' ORDER BY created_at DESC",
+        )?;
+
+        let proposals = statement
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        proposals.into_iter().map(|id| self.proposal(&id)).collect()
+    }
+
+    pub fn reject_proposal(&self, proposal_id: &str) -> anyhow::Result<()> {
+        let proposal = self.proposal(proposal_id)?;
+        self.connection.execute(
+            "UPDATE proposals SET status = 'rejected' WHERE id = ?1",
+            [proposal_id],
+        )?;
+        self.connection.execute(
+            "UPDATE discussions SET status = 'paused', updated_at = ?2 WHERE id = ?1",
+            params![proposal.discussion_id, Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
     fn expire_proposal(&self, proposal_id: &str) -> anyhow::Result<()> {
         self.connection.execute(
             "UPDATE proposals SET status = 'expired' WHERE id = ?1",

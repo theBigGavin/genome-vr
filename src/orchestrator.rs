@@ -7,6 +7,7 @@ use tracing::{debug, warn};
 
 use crate::{
     agent::run_agent_with_events,
+    discussion::{ProposalAction, ProposalRecord},
     model::{Message, ModelProvider},
     tool::ToolRegistry,
     work::{WorkItem, WorkStatus, WorkStore},
@@ -26,6 +27,16 @@ struct RouteDecision {
     action: RouteAction,
     lane_id: Option<String>,
     objective: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "decision", rename_all = "snake_case")]
+enum ConfirmationDecision {
+    Confirm,
+    Reject,
+    Postpone,
+    NewTopic,
+    Unclear,
 }
 
 pub struct OrchestratorResult {
@@ -71,6 +82,12 @@ impl<P: ModelProvider> Orchestrator<P> {
         input: &str,
         on_text: &mut dyn FnMut(&str),
     ) -> anyhow::Result<OrchestratorResult> {
+        if let Some(proposal) = self.store.pending_proposals()?.into_iter().next()
+            && let Some(result) = self.handle_pending(&proposal, input, on_text).await?
+        {
+            return Ok(result);
+        }
+
         let decision = self.route(input).await?;
 
         match decision.action {
@@ -81,27 +98,216 @@ impl<P: ModelProvider> Orchestrator<P> {
                     lane_id: None,
                 })
             }
+            RouteAction::Continue | RouteAction::New => {
+                self.create_task_proposal(decision, input, on_text).await
+            }
+        }
+    }
+
+    async fn create_task_proposal(
+        &mut self,
+        decision: RouteDecision,
+        input: &str,
+        on_text: &mut dyn FnMut(&str),
+    ) -> anyhow::Result<OrchestratorResult> {
+        let (action, target_lane_id, objective) = match decision.action {
             RouteAction::Continue => {
                 let lane_id = decision.lane_id.context("continue 路由缺少 lane_id")?;
-                let answer = self.execute_lane(&lane_id, input, on_text).await?;
-                Ok(OrchestratorResult {
-                    answer,
-                    lane_id: Some(lane_id),
-                })
+                let lanes = self.store.list_lanes()?;
+                let lane = lanes
+                    .iter()
+                    .find(|lane| lane.id == lane_id)
+                    .with_context(|| format!("路由选择的 Lane 不存在：{lane_id}"))?;
+                (
+                    ProposalAction::ContinueLane,
+                    Some(lane_id),
+                    lane.objective.clone(),
+                )
             }
             RouteAction::New => {
                 let objective = decision
                     .objective
                     .filter(|value| !value.trim().is_empty())
                     .context("new 路由缺少 objective")?;
-                let lane = self.store.create_lane(&objective)?;
-                let answer = self.execute_lane(&lane.id, input, on_text).await?;
-                Ok(OrchestratorResult {
+                (ProposalAction::NewLane, None, objective)
+            }
+            RouteAction::Direct => unreachable!("direct 不应创建执行提案"),
+        };
+
+        let discussion = self.store.create_discussion(&objective)?;
+        self.store.add_note(
+            &discussion.id,
+            input,
+            vec![
+                target_lane_id
+                    .clone()
+                    .unwrap_or_else(|| "router".to_owned()),
+            ],
+            vec!["等待用户确认是否推进".to_owned()],
+        )?;
+        let proposal = self.store.create_proposal(
+            &discussion.id,
+            action,
+            target_lane_id,
+            "unspecified",
+            Some(chrono::Utc::now() + chrono::Duration::minutes(10)),
+        )?;
+
+        let answer = format!(
+            "这件事我理解为「{objective}」。如果按这个方向推进，请回复“确认”；如果不想继续，直接说明即可。"
+        );
+        debug!(
+            proposal_id = %proposal.id,
+            discussion_id = %discussion.id,
+            "已创建待确认执行提案"
+        );
+        on_text(&answer);
+
+        Ok(OrchestratorResult {
+            answer,
+            lane_id: None,
+        })
+    }
+
+    async fn handle_pending(
+        &mut self,
+        proposal: &ProposalRecord,
+        input: &str,
+        on_text: &mut dyn FnMut(&str),
+    ) -> anyhow::Result<Option<OrchestratorResult>> {
+        if proposal
+            .expires_at
+            .is_some_and(|expires| expires <= chrono::Utc::now())
+        {
+            self.store.pause_discussion(&proposal.discussion_id)?;
+            let answer =
+                "之前的提案已过期，没有执行任何操作。你可以重新说明希望推进的方向。".to_owned();
+            on_text(&answer);
+            return Ok(Some(OrchestratorResult {
+                answer,
+                lane_id: None,
+            }));
+        }
+
+        let decision = self.classify_confirmation(proposal, input).await?;
+        match decision {
+            ConfirmationDecision::Confirm => {
+                self.store
+                    .confirm_proposal(&proposal.id, &proposal.content_hash)?;
+                let result = self.dispatch_proposal(proposal, on_text).await?;
+                Ok(Some(result))
+            }
+            ConfirmationDecision::Reject => {
+                self.store.reject_proposal(&proposal.id)?;
+                let answer = "已取消这项提案，没有创建执行任务。".to_owned();
+                on_text(&answer);
+                Ok(Some(OrchestratorResult {
                     answer,
-                    lane_id: Some(lane.id),
-                })
+                    lane_id: None,
+                }))
+            }
+            ConfirmationDecision::Postpone => {
+                self.store.pause_discussion(&proposal.discussion_id)?;
+                let answer = "已保留讨论记录，暂不执行；之后可以继续讨论这个方向。".to_owned();
+                on_text(&answer);
+                Ok(Some(OrchestratorResult {
+                    answer,
+                    lane_id: None,
+                }))
+            }
+            ConfirmationDecision::NewTopic => {
+                self.store.pause_discussion(&proposal.discussion_id)?;
+                Ok(None)
+            }
+            ConfirmationDecision::Unclear => {
+                let answer = "我还不确定你的意思。如果希望执行刚才的提案，请明确回复“确认”；否则可以拒绝或换个话题。".to_owned();
+                on_text(&answer);
+                Ok(Some(OrchestratorResult {
+                    answer,
+                    lane_id: None,
+                }))
             }
         }
+    }
+
+    async fn classify_confirmation(
+        &mut self,
+        proposal: &ProposalRecord,
+        input: &str,
+    ) -> anyhow::Result<ConfirmationDecision> {
+        let messages = vec![
+            Message::text(
+                "system",
+                "你在分析用户对待确认提案的真实意图，只输出 JSON：\
+                 {\"decision\":\"confirm\"} 表示明确同意执行；\
+                 {\"decision\":\"reject\"} 表示拒绝；\
+                 {\"decision\":\"postpone\"} 表示暂缓；\
+                 {\"decision\":\"new_topic\"} 表示跳到其他话题；\
+                 {\"decision\":\"unclear\"} 表示仍不确定。\
+                 超时、沉默或含糊措辞都不能视为 confirm。",
+            ),
+            Message::text(
+                "user",
+                format!(
+                    "提案动作：{}；任务类型：{}；用户输入：{}",
+                    match proposal.action {
+                        ProposalAction::NewLane => "新建 Lane",
+                        ProposalAction::ContinueLane => "继续已有 Lane",
+                    },
+                    proposal.task_class,
+                    input
+                ),
+            ),
+        ];
+
+        let reply = self.provider.complete(&messages, &[]).await?;
+        let content = reply.content.context("确认意图分析没有返回文本")?;
+        let decision = serde_json::from_str(&content).context("确认意图不是有效 JSON")?;
+        debug!(proposal_id = %proposal.id, decision = ?decision, "用户确认意图分析完成");
+        Ok(decision)
+    }
+
+    async fn dispatch_proposal(
+        &mut self,
+        proposal: &ProposalRecord,
+        on_text: &mut dyn FnMut(&str),
+    ) -> anyhow::Result<OrchestratorResult> {
+        let discussion = self.store.discussion(&proposal.discussion_id)?;
+        let notes = self.store.notes_for_discussion(&discussion.id)?;
+        let input = notes
+            .last()
+            .map(|note| note.content.as_str())
+            .context("提案缺少原始用户输入")?;
+
+        let (lane_id, answer) = match proposal.action {
+            ProposalAction::NewLane => {
+                let lane = self.store.create_lane(&discussion.topic)?;
+                let answer = self.execute_lane(&lane.id, input, on_text).await?;
+                (lane.id, answer)
+            }
+            ProposalAction::ContinueLane => {
+                let lane_id = proposal
+                    .target_lane_id
+                    .clone()
+                    .context("继续提案缺少目标 Lane")?;
+                let answer = self.execute_lane(&lane_id, input, on_text).await?;
+                (lane_id, answer)
+            }
+        };
+
+        let summary = format!(
+            "提案 {} 已确认并执行。结果摘要：{}",
+            proposal.id,
+            answer.chars().take(300).collect::<String>()
+        );
+        if let Err(error) = self.store.compact_discussion(&discussion.id, &summary) {
+            warn!(error = %format!("{error:#}"), "讨论归档失败");
+        }
+
+        Ok(OrchestratorResult {
+            answer,
+            lane_id: Some(lane_id),
+        })
     }
 
     async fn route(&mut self, input: &str) -> anyhow::Result<RouteDecision> {
@@ -467,9 +673,18 @@ mod tests {
     impl ModelProvider for ScriptedProvider {
         async fn complete(
             &mut self,
-            _messages: &[Message],
+            messages: &[Message],
             _tools: &[ToolDefinition],
         ) -> anyhow::Result<AssistantMessage> {
+            if messages[0]
+                .content
+                .as_deref()
+                .unwrap_or_default()
+                .contains("真实意图")
+            {
+                return Ok(text_message(r#"{"decision":"confirm"}"#));
+            }
+
             let mut reply = self.replies.pop_front().context("缺少测试响应")?;
 
             if let Some(content) = reply.content.as_mut()
@@ -517,6 +732,14 @@ mod tests {
         }
     }
 
+    async fn propose_and_confirm<P: ModelProvider>(
+        orchestrator: &mut Orchestrator<P>,
+        input: &str,
+    ) -> anyhow::Result<OrchestratorResult> {
+        let _proposal = orchestrator.handle(input).await?;
+        orchestrator.handle("确认").await
+    }
+
     #[tokio::test]
     async fn automatically_creates_and_resumes_lanes_in_one_session() -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
@@ -531,16 +754,15 @@ mod tests {
         ]);
         let mut orchestrator = Orchestrator::new(provider, store);
 
-        let first = orchestrator.handle("修复 add 并运行测试").await?;
+        let first = propose_and_confirm(&mut orchestrator, "修复 add 并运行测试").await?;
         let first_lane = first.lane_id.clone().unwrap();
 
-        let second = orchestrator.handle("现在增加流式输出").await?;
+        let second = propose_and_confirm(&mut orchestrator, "现在增加流式输出").await?;
         assert_ne!(first_lane, second.lane_id.clone().unwrap());
 
         orchestrator.provider.continue_lane = Some(first_lane.clone());
-        let third = orchestrator
-            .handle("回到刚才 add，再补一个溢出测试")
-            .await?;
+        let third =
+            propose_and_confirm(&mut orchestrator, "回到刚才 add，再补一个溢出测试").await?;
 
         assert_eq!(third.lane_id.as_deref(), Some(first_lane.as_str()));
         assert_eq!(orchestrator.store.lane_messages(&first_lane)?.len(), 4);
@@ -591,7 +813,7 @@ mod tests {
         registry.register(ReadFileTool)?;
         let mut orchestrator = Orchestrator::with_tools(provider, store, Arc::new(registry));
 
-        let result = orchestrator.handle("读取 Cargo.toml 并总结").await?;
+        let result = propose_and_confirm(&mut orchestrator, "读取 Cargo.toml 并总结").await?;
         assert_eq!(result.answer, "主 Agent 已依据 Evidence 复核读取结果");
 
         let messages = orchestrator
@@ -647,12 +869,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rejected_proposal_never_creates_a_lane() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = WorkStore::open(&directory.path().join("work.db"))?;
+        let provider = FallibleProvider {
+            replies: VecDeque::from([
+                Ok(text_message(r#"{"action":"new","objective":"不要执行"}"#)),
+                Ok(text_message(r#"{"decision":"reject"}"#)),
+            ]),
+        };
+        let mut orchestrator = Orchestrator::new(provider, store);
+
+        let proposal = orchestrator.handle("创建一个新任务").await?;
+        assert!(proposal.lane_id.is_none());
+        assert!(orchestrator.store.list_lanes()?.is_empty());
+
+        let rejected = orchestrator.handle("不做了").await?;
+        assert!(rejected.answer.contains("已取消"));
+        assert!(orchestrator.store.list_lanes()?.is_empty());
+        assert!(orchestrator.store.pending_proposals()?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn changing_topic_does_not_confirm_the_previous_proposal() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = WorkStore::open(&directory.path().join("work.db"))?;
+        let provider = FallibleProvider {
+            replies: VecDeque::from([
+                Ok(text_message(r#"{"action":"new","objective":"原提案"}"#)),
+                Ok(text_message(r#"{"decision":"new_topic"}"#)),
+                Ok(text_message(r#"{"action":"direct"}"#)),
+                Ok(text_message("新话题回答")),
+            ]),
+        };
+        let mut orchestrator = Orchestrator::new(provider, store);
+
+        orchestrator.handle("先提出一个任务").await?;
+        let result = orchestrator.handle("换个话题聊点别的").await?;
+
+        assert_eq!(result.answer, "新话题回答");
+        assert!(result.lane_id.is_none());
+        assert!(orchestrator.store.list_lanes()?.is_empty());
+        assert!(orchestrator.store.pending_proposals()?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn verifier_failure_degrades_once_without_hiding_it() -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
         let store = WorkStore::open(&directory.path().join("work.db"))?;
         let provider = FallibleProvider {
             replies: VecDeque::from([
                 Ok(text_message(r#"{"action":"new","objective":"读取配置"}"#)),
+                Ok(text_message(r#"{"decision":"confirm"}"#)),
                 Ok(tool_call_reply()),
                 Ok(text_message("Worker 原始回答")),
                 Err(anyhow::anyhow!("验收服务不可用")),
@@ -663,8 +933,11 @@ mod tests {
         let mut orchestrator = Orchestrator::with_tools(provider, store, Arc::new(registry));
         let mut output = String::new();
 
+        let _proposal = orchestrator
+            .handle_with_events("读取 Cargo.toml", &mut |_| {})
+            .await?;
         let result = orchestrator
-            .handle_with_events("读取 Cargo.toml", &mut |text| output.push_str(text))
+            .handle_with_events("确认", &mut |text| output.push_str(text))
             .await?;
 
         assert!(result.answer.contains("Worker 原始回答"));
@@ -693,12 +966,14 @@ mod tests {
         let provider = FallibleProvider {
             replies: VecDeque::from([
                 Ok(text_message(r#"{"action":"new","objective":"失败任务"}"#)),
+                Ok(text_message(r#"{"decision":"confirm"}"#)),
                 Err(anyhow::anyhow!("Worker 执行失败")),
             ]),
         };
         let mut orchestrator = Orchestrator::new(provider, store);
 
-        let error = match orchestrator.handle("执行会失败的任务").await {
+        let _proposal = orchestrator.handle("执行会失败的任务").await?;
+        let error = match orchestrator.handle("确认").await {
             Ok(_) => panic!("失败 Lane 不应返回成功"),
             Err(error) => error,
         };
