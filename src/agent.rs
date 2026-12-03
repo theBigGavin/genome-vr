@@ -30,9 +30,10 @@ impl Default for AgentLimits {
         Self {
             max_steps: 8,
             max_context_chars: 24_000,
-            model_timeout: Duration::from_secs(90),
+            // 单次模型步骤最多包含 3 次 HTTP 尝试；超时必须覆盖重试，而不是只覆盖第一次。
+            model_timeout: Duration::from_secs(210),
             tool_timeout: Duration::from_secs(10),
-            total_timeout: Duration::from_secs(300),
+            total_timeout: Duration::from_secs(600),
         }
     }
 }
@@ -198,7 +199,10 @@ async fn run_agent_inner<P: ModelProvider>(
         .await
         {
             Ok(result) => result,
-            Err(_) => Err(anyhow!("模型请求超过时间限制 {:?}", limits.model_timeout)),
+            Err(_) => Err(anyhow!(
+                "模型请求超过时间限制 {:?}（该时间包含 Provider 内部重试）",
+                limits.model_timeout
+            )),
         };
 
         debug!(
@@ -304,6 +308,15 @@ mod tests {
         model::{AssistantMessage, FunctionCall, ToolCall, ToolDefinition},
         tool::{ReadFileTool, Tool},
     };
+
+    #[test]
+    fn default_model_timeout_covers_provider_retries() {
+        let limits = AgentLimits::default();
+
+        // HTTP 客户端默认每次尝试最多 60 秒，Provider 默认最多 3 次。
+        assert!(limits.model_timeout >= Duration::from_secs(180));
+        assert!(limits.total_timeout >= limits.model_timeout);
+    }
 
     /// 按预设顺序返回模型响应，并记录每次收到的消息历史。
     struct MockProvider {
