@@ -1,5 +1,6 @@
 pub mod builtin;
 mod list_dir;
+mod load_skill;
 pub mod mcp;
 mod patch_file;
 mod path;
@@ -11,6 +12,7 @@ mod write_file;
 
 pub use builtin::BuiltinToolProvider;
 pub use list_dir::ListDirTool;
+pub use load_skill::LoadSkillTool;
 pub use mcp::{McpApprover, McpToolProvider};
 pub use patch_file::PatchFileTool;
 pub use read_file::ReadFileTool;
@@ -19,9 +21,9 @@ pub use search_text::SearchTextTool;
 pub use write_file::{WriteApprover, WriteFileTool};
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt,
-    sync::{Arc, RwLock},
+    sync::{Arc, Mutex, RwLock},
 };
 
 use anyhow::bail;
@@ -30,10 +32,31 @@ use tracing::{debug, info};
 use crate::model::{ToolCall, ToolDefinition};
 use process::CancellationToken;
 
+#[derive(Clone, Default)]
+pub struct SkillUsageTracker {
+    used: Arc<Mutex<BTreeSet<String>>>,
+}
+
+impl SkillUsageTracker {
+    pub fn record(&self, name: &str) {
+        if let Ok(mut used) = self.used.lock() {
+            used.insert(name.to_owned());
+        }
+    }
+
+    pub fn used(&self) -> Vec<String> {
+        self.used
+            .lock()
+            .map(|used| used.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+}
+
 /// 一次智能体任务共享的工具执行上下文。
 #[derive(Clone, Default)]
 pub struct ToolContext {
     cancellation: CancellationToken,
+    skill_usage: SkillUsageTracker,
 }
 
 impl ToolContext {
@@ -43,6 +66,14 @@ impl ToolContext {
 
     pub(crate) fn cancel(&self) {
         self.cancellation.cancel();
+    }
+
+    pub fn record_skill_use(&self, name: &str) {
+        self.skill_usage.record(name);
+    }
+
+    pub fn skills_used(&self) -> Vec<String> {
+        self.skill_usage.used()
     }
 }
 

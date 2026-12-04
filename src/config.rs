@@ -1,4 +1,4 @@
-use std::fs;
+use std::{fs, path::PathBuf};
 
 use anyhow::{Context, bail};
 use serde::Deserialize;
@@ -27,6 +27,9 @@ pub struct Config {
 
     #[serde(default)]
     pub mcp: McpConfig,
+
+    #[serde(default)]
+    pub skills: SkillsConfig,
 }
 
 #[derive(Default, Deserialize)]
@@ -39,6 +42,8 @@ struct RawConfig {
     tools: ToolsConfig,
     #[serde(default)]
     mcp: McpConfig,
+    #[serde(default)]
+    skills: SkillsConfig,
     #[serde(default)]
     model: Option<ModelField>,
 }
@@ -147,6 +152,31 @@ impl Default for ToolsConfig {
     }
 }
 
+#[derive(Clone, Deserialize)]
+pub struct SkillsConfig {
+    #[serde(default = "default_skills_enabled")]
+    pub enabled: bool,
+    #[serde(default = "default_skill_paths")]
+    pub paths: Vec<PathBuf>,
+}
+
+impl Default for SkillsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: default_skills_enabled(),
+            paths: default_skill_paths(),
+        }
+    }
+}
+
+const fn default_skills_enabled() -> bool {
+    true
+}
+
+fn default_skill_paths() -> Vec<PathBuf> {
+    vec![PathBuf::from("skills")]
+}
+
 fn default_builtin_tools() -> Vec<String> {
     [
         "read_file",
@@ -155,6 +185,7 @@ fn default_builtin_tools() -> Vec<String> {
         "patch_file",
         "run_command",
         "search_text",
+        "load_skill",
     ]
     .map(str::to_owned)
     .to_vec()
@@ -218,6 +249,7 @@ impl Config {
             max_tool_calls: max_tool_calls.unwrap_or_else(default_max_tool_calls),
             tools: raw.tools,
             mcp: raw.mcp,
+            skills: raw.skills,
         };
 
         if config.max_tokens == 0 {
@@ -358,6 +390,8 @@ url = "http://localhost:8000/mcp"
         let config = Config::load("config.example.toml").unwrap();
         assert_eq!(config.mcp.servers.len(), 2);
         assert!(config.mcp.servers.iter().all(|server| !server.enabled));
-        assert_eq!(config.tools.builtin.len(), 6);
+        assert_eq!(config.tools.builtin.len(), 7);
+        assert!(config.skills.enabled);
+        assert_eq!(config.skills.paths, vec![PathBuf::from("skills")]);
     }
 }

@@ -9,11 +9,12 @@ use sha2::{Digest, Sha256};
 use tracing::{debug, warn};
 
 use crate::{
-    agent::{AgentLimits, run_agent_with_limits_and_stream_events, runtime_time_message},
+    agent::{AgentLimits, run_agent_with_context_and_stream_events, runtime_time_message},
     background::{BackgroundEvent, BackgroundManager, BackgroundRunner},
     discussion::{ProposalAction, ProposalRecord},
     model::{ExecutionStage, Message, ModelProvider, StreamEvent},
-    tool::ToolRegistry,
+    skill::SkillRegistry,
+    tool::{ToolContext, ToolRegistry},
     work::{WorkItem, WorkStatus, WorkStore},
 };
 
@@ -56,6 +57,7 @@ pub struct Orchestrator<P: ModelProvider> {
     store: WorkStore,
     tools: Arc<ToolRegistry>,
     limits: AgentLimits,
+    skills: Option<Arc<SkillRegistry>>,
     background: Option<Box<dyn BackgroundRunner>>,
 }
 
@@ -70,6 +72,7 @@ impl<P: ModelProvider> Orchestrator<P> {
             store,
             tools,
             limits: AgentLimits::default(),
+            skills: None,
             background: None,
         }
     }
@@ -83,6 +86,11 @@ impl<P: ModelProvider> Orchestrator<P> {
         let mut orchestrator = Self::with_tools(provider, store, tools);
         orchestrator.limits = limits;
         orchestrator
+    }
+
+    pub fn with_skill_registry(mut self, skills: Arc<SkillRegistry>) -> Self {
+        self.skills = Some(skills);
+        self
     }
 
     pub fn store(&self) -> &WorkStore {
@@ -104,6 +112,9 @@ impl<P: ModelProvider> Orchestrator<P> {
     {
         let mut manager =
             BackgroundManager::new(self.provider.clone(), &self.store, Arc::clone(&self.tools));
+        if let Some(skills) = &self.skills {
+            manager = manager.with_skills(Arc::clone(skills));
+        }
         let receiver = manager.take_receiver();
         self.background = Some(Box::new(manager));
 
@@ -573,6 +584,10 @@ impl<P: ModelProvider> Orchestrator<P> {
                     format!("证据：{}（{}）", record.description, record.content_hash)
                 }),
             );
+            let skills_used = self.store.work_item_skills(&work_item.id)?;
+            if !skills_used.is_empty() {
+                facts.push(format!("使用 Skill：{}", skills_used.join("、")));
+            }
 
             self.store.add_structured_note(
                 &discussion.id,
@@ -717,21 +732,27 @@ impl<P: ModelProvider> Orchestrator<P> {
             .map(|lane| lane.objective)
             .with_context(|| format!("执行 Lane 不存在：{lane_id}"))?;
         let mut messages = self.store.lane_messages(lane_id)?;
+        let catalog = self
+            .skills
+            .as_ref()
+            .map(|skills| skills.catalog_prompt())
+            .filter(|catalog| !catalog.is_empty())
+            .unwrap_or_else(|| "（当前没有可用 Skill）".to_owned());
+        let system_prompt = format!(
+            "你是 Genome 在任务 Lane 中的执行智能体。当前 Lane 原始目标：{objective}。\
+             围绕该目标工作，回答必须区分实际完成与推测。\
+             可用 Skill 目录（这里只有元数据，没有完整指令）：\n{catalog}\n\
+             任务与某个 Skill 匹配时，必须先通过 load_skill 加载完整指令并遵循；\
+             不匹配时不要加载，不得臆造不存在的 Skill 或指令。"
+        );
 
-        // 每次注入目标，修复前已丢失历史的失败 Lane 也能按原目标恢复。
+        // 每次注入目标和最新目录，修复前已丢失历史的失败 Lane 也能按原目标恢复。
         let system_injected =
             messages.first().map(|message| message.role.as_str()) != Some("system");
         if system_injected {
-            messages.insert(
-                0,
-                Message::text(
-                    "system",
-                    format!(
-                        "你是 Genome 在任务 Lane 中的执行智能体。当前 Lane 原始目标：{objective}。\
-                         围绕该目标工作，回答必须区分实际完成与推测。"
-                    ),
-                ),
-            );
+            messages.insert(0, Message::text("system", system_prompt));
+        } else {
+            messages[0].content = Some(system_prompt);
         }
 
         let checkpoint = messages.len();
@@ -741,12 +762,14 @@ impl<P: ModelProvider> Orchestrator<P> {
         messages.push(user);
 
         let work_item = start_work_item(&mut self.store, lane_id, input)?;
+        let tool_context = ToolContext::default();
         // Worker 回答先交给主 Agent 验收；只转发阶段和工具状态，不展示原始文本。
-        let result = run_agent_with_limits_and_stream_events(
+        let result = run_agent_with_context_and_stream_events(
             &mut self.provider,
             &mut messages,
             &self.tools,
             self.limits,
+            tool_context.clone(),
             &mut |event| {
                 if matches!(
                     &event,
@@ -761,6 +784,13 @@ impl<P: ModelProvider> Orchestrator<P> {
             },
         )
         .await;
+        let skills_used = tool_context.skills_used();
+        if let Err(record_error) = self
+            .store
+            .record_work_item_skills(&work_item.id, &skills_used)
+        {
+            warn!(work_item_id = %work_item.id, error = %format!("{record_error:#}"), "工作单 Skill 使用记录失败");
+        }
 
         let answer = match result {
             Ok(answer) => answer,
@@ -811,7 +841,7 @@ impl<P: ModelProvider> Orchestrator<P> {
             self.store.complete_work_item(
                 &work_item.id,
                 work_item.version,
-                serde_json::json!({"answer": answer}),
+                serde_json::json!({"answer": answer, "skills_used": skills_used}),
             )?;
             Ok(())
         })();
@@ -1112,7 +1142,7 @@ mod tests {
 
     use crate::{
         model::{AssistantMessage, FunctionCall, ToolCall, ToolDefinition},
-        tool::ReadFileTool,
+        tool::{LoadSkillTool, ReadFileTool},
         work::WorkStatus,
     };
 
@@ -1195,6 +1225,55 @@ mod tests {
                     .is_some_and(|content| content.contains("修复前丢失的原始目标"))
             }));
             Ok(text_message("旧失败 Lane 已按原目标恢复"))
+        }
+    }
+
+    struct SkillCheckingProvider {
+        calls: usize,
+    }
+
+    impl ModelProvider for SkillCheckingProvider {
+        async fn complete(
+            &mut self,
+            messages: &[Message],
+            _tools: &[ToolDefinition],
+        ) -> anyhow::Result<AssistantMessage> {
+            self.calls += 1;
+            match self.calls {
+                1 => Ok(text_message(
+                    r#"{"action":"new","objective":"按 Skill 审查代码"}"#,
+                )),
+                2 => {
+                    assert!(messages.iter().any(|message| {
+                        message.role == "system"
+                            && message.content.as_deref().is_some_and(|content| {
+                                content.contains("code-review：审查代码变更")
+                            })
+                    }));
+                    Ok(AssistantMessage {
+                        content: None,
+                        tool_calls: Some(vec![ToolCall {
+                            id: "call_load_skill".to_owned(),
+                            function: FunctionCall {
+                                name: "load_skill".to_owned(),
+                                arguments: r#"{"name":"code-review"}"#.to_owned(),
+                            },
+                        }]),
+                    })
+                }
+                3 => {
+                    assert!(messages.iter().any(|message| {
+                        message.role == "tool"
+                            && message
+                                .content
+                                .as_deref()
+                                .is_some_and(|content| content.contains("先运行测试，再审查差异"))
+                    }));
+                    Ok(text_message("已按 Skill 完成审查"))
+                }
+                4 => Ok(text_message("已按 Skill 完成审查")),
+                _ => panic!("Skill 测试不应产生额外模型请求"),
+            }
         }
     }
 
@@ -1803,6 +1882,43 @@ mod tests {
                     .as_deref()
                     .is_some_and(|content| content.contains("工具调用次数超过限制"))
         }));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn lane_loads_skill_instructions_and_records_them_on_the_work_item() -> anyhow::Result<()>
+    {
+        let directory = tempfile::tempdir()?;
+        let skill_directory = directory.path().join("skills/code-review");
+        std::fs::create_dir_all(&skill_directory)?;
+        std::fs::write(
+            skill_directory.join("SKILL.md"),
+            "---\nname: code-review\ndescription: 审查代码变更\n---\n先运行测试，再审查差异。",
+        )?;
+        let skills = Arc::new(SkillRegistry::new(
+            directory.path(),
+            &[std::path::PathBuf::from("skills")],
+        ));
+        skills.reload()?;
+        let store = WorkStore::open(&directory.path().join("work.db"))?;
+        let mut tools = ToolRegistry::new();
+        tools.register(LoadSkillTool::new(Arc::clone(&skills)))?;
+        let provider = SkillCheckingProvider { calls: 0 };
+        let mut orchestrator =
+            Orchestrator::with_tools(provider, store, Arc::new(tools)).with_skill_registry(skills);
+
+        orchestrator.handle("审查当前代码").await?;
+        let result = orchestrator
+            .resolve_pending_proposal(true, &mut |_| {})
+            .await?;
+        assert_eq!(result.answer, "已按 Skill 完成审查");
+        let lane_id = result.lane_id.context("应创建 Lane")?;
+        let work_items = orchestrator.store.lane_work_items(&lane_id)?;
+        assert_eq!(
+            orchestrator.store.work_item_skills(&work_items[0].id)?,
+            vec!["code-review"]
+        );
+        assert_eq!(orchestrator.provider.calls, 4);
         Ok(())
     }
 }

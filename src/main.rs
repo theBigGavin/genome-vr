@@ -9,6 +9,7 @@ use genome_vr::{
     logging,
     model::{ExecutionReport, HttpProvider, Message},
     orchestrator::Orchestrator,
+    skill::SkillRegistry,
     tool::{
         BuiltinToolProvider, CommandApprover, McpApprover, McpToolProvider, ToolRegistry,
         WriteApprover,
@@ -191,12 +192,22 @@ async fn main() -> anyhow::Result<()> {
         .build()?;
 
     let model_name = config.model.clone();
-    let tools_config = config.tools.clone();
+    let mut tools_config = config.tools.clone();
     let mcp_config = config.mcp.clone();
+    let skills_config = config.skills.clone();
+    if skills_config.enabled && !tools_config.builtin.iter().any(|name| name == "load_skill") {
+        // 兼容显式列出旧工具集合的配置；Skill 总开关由 [skills] 控制。
+        tools_config.builtin.push("load_skill".to_owned());
+    }
     let provider = HttpProvider::new(client, config);
 
     // 本地工具与未来的 MCP 工具共用动态发现和原子注册管线。
     let project_root = std::env::current_dir().context("无法获取项目根目录")?;
+    let skills = Arc::new(SkillRegistry::new(&project_root, &skills_config.paths));
+    if skills_config.enabled {
+        let count = skills.reload()?;
+        info!(count, "Skill 目录加载完成");
+    }
     let tools = ToolRegistry::new();
     let mut builtin = BuiltinToolProvider::new(
         project_root,
@@ -204,6 +215,9 @@ async fn main() -> anyhow::Result<()> {
         Arc::new(CliCommandApprover { ui: ui.clone() }),
         tools_config,
     );
+    if skills_config.enabled {
+        builtin = builtin.with_skills(Arc::clone(&skills));
+    }
     let loaded_count = tools.load_from(&mut builtin).await?;
     info!(loaded_count, "内置工具动态加载完成");
     // spawn_blocking 执行工具时需要共享注册表，并保证其生命周期足够长。
@@ -244,6 +258,9 @@ async fn main() -> anyhow::Result<()> {
     let tool_count = tools.len();
     let limits = provider.agent_limits();
     let mut orchestrator = Orchestrator::with_limits(provider, work_store, tools, limits);
+    if skills_config.enabled {
+        orchestrator = orchestrator.with_skill_registry(Arc::clone(&skills));
+    }
     let mut background_events = orchestrator.enable_background();
 
     info!(
@@ -364,7 +381,9 @@ async fn main() -> anyhow::Result<()> {
                     }
                 },
                 _ => {
-                    if handle_log_command(text, &log_control, &mut terminal)? {
+                    if handle_skill_command(text, &skills, &mut terminal)? {
+                        // Skill 查看与热重载立即生效，不进入模型。
+                    } else if handle_log_command(text, &log_control, &mut terminal)? {
                         // 日志开关和级别立即生效，不进入模型。
                     } else if terminal.queue_command(text)? {
                         // 队列、鼠标和面板命令立即生效，不进入模型或提交队列。
@@ -593,6 +612,46 @@ fn work_db_path(session: &Session) -> anyhow::Result<PathBuf> {
 
 fn work_store_for(session: &Session) -> anyhow::Result<WorkStore> {
     WorkStore::open(&work_db_path(session)?)
+}
+
+fn handle_skill_command(
+    command: &str,
+    registry: &SkillRegistry,
+    terminal: &mut Tui,
+) -> anyhow::Result<bool> {
+    match command {
+        "/skills" => {
+            let summaries = registry.summaries();
+            if summaries.is_empty() {
+                terminal.system_message(
+                    "当前没有可用 Skill。请检查 [skills] 配置；每个技能目录应包含 SKILL.md。",
+                )?;
+            } else {
+                let catalog = summaries
+                    .iter()
+                    .map(|skill| format!("- {}：{}", skill.name, skill.description))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                terminal.system_message(&format!(
+                    "可用 Skill：{} 个\n{}\n/skills reload 重新扫描目录",
+                    summaries.len(),
+                    catalog
+                ))?;
+            }
+            Ok(true)
+        }
+        "/skills reload" => match registry.reload() {
+            Ok(count) => {
+                terminal.system_message(&format!("Skill 热重载完成，当前共 {count} 个。"))?;
+                Ok(true)
+            }
+            Err(error) => {
+                terminal.error_message(&format!("Skill 热重载失败，已保留旧目录：{error:#}"))?;
+                Ok(true)
+            }
+        },
+        _ => Ok(false),
+    }
 }
 
 fn handle_log_command(
@@ -937,6 +996,8 @@ fn help_text() -> &'static str {
      /queue        查看待提交输入队列\n\
      /queue drop <序号> 删除指定输入\n\
      /queue clear  清空待提交输入\n\
+     /skills       查看可用 Skill\n\
+     /skills reload 重新扫描 Skill 目录\n\
      /notes        查看讨论与笔记\n\
      /sessions     列出会话，* 表示当前会话\n\
      /use <id>     切换会话\n\

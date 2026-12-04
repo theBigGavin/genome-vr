@@ -211,6 +211,12 @@ impl WorkStore {
                 source_hash TEXT NOT NULL,
                 created_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS work_item_skills (
+                work_item_id TEXT NOT NULL REFERENCES work_items(id) ON DELETE CASCADE,
+                skill_name TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (work_item_id, skill_name)
+            );
             CREATE TABLE IF NOT EXISTS execution_reports (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 report_json TEXT NOT NULL,
@@ -410,6 +416,37 @@ impl WorkStore {
         }
 
         self.work_item(id)
+    }
+
+    pub fn record_work_item_skills(
+        &mut self,
+        work_item_id: &str,
+        skills: &[String],
+    ) -> anyhow::Result<()> {
+        let transaction = self.transaction_with_immediate()?;
+        transaction.execute(
+            "DELETE FROM work_item_skills WHERE work_item_id = ?1",
+            [work_item_id],
+        )?;
+        for skill in skills {
+            transaction.execute(
+                "INSERT INTO work_item_skills (work_item_id, skill_name, created_at)
+                 VALUES (?1, ?2, ?3)",
+                params![work_item_id, skill, Utc::now().to_rfc3339()],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn work_item_skills(&self, work_item_id: &str) -> anyhow::Result<Vec<String>> {
+        let mut statement = self.connection.prepare(
+            "SELECT skill_name FROM work_item_skills WHERE work_item_id = ?1 ORDER BY skill_name",
+        )?;
+        let skills = statement
+            .query_map([work_item_id], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(skills)
     }
 
     /// 将租约过期的 Running 工作重新放回 Ready，保留 attempt 供审计。

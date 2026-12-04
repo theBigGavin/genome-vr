@@ -598,6 +598,7 @@ const COMMAND_ITEMS: &[(&str, &str)] = &[
     ("/queue", "管理待提交输入"),
     ("/mouse", "切换鼠标捕获与原生选择复制"),
     ("/log", "打开终端日志级别菜单"),
+    ("/skills", "查看 Skill 目录与热重载说明"),
     ("/notes", "查看讨论与笔记"),
     ("/sessions", "列出并切换 Session"),
     ("/new", "创建新 Session"),

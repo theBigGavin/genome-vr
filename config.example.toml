@@ -12,9 +12,14 @@ max_steps = 16
 # 每轮任务最多实际执行工具次数
 max_tool_calls = 32
 
-# 内置工具：read_file、list_dir、write_file、patch_file、run_command、search_text
+# 内置工具：read_file、list_dir、write_file、patch_file、run_command、search_text、load_skill
 [tools]
-builtin = ["read_file", "list_dir", "write_file", "patch_file", "run_command", "search_text"]
+builtin = ["read_file", "list_dir", "write_file", "patch_file", "run_command", "search_text", "load_skill"]
+
+# Skill 目录：每个子目录包含一个 SKILL.md，可通过 /skills reload 热重载。
+[skills]
+enabled = true
+paths = ["skills"]
 
 # 本地 stdio MCP Server 示例。将 enabled 改为 true 后启用。
 [[mcp.servers]]

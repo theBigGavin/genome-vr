@@ -13,6 +13,7 @@ use crate::{
     discussion::ProposalRecord,
     model::{ExecutionReport, ModelProvider, StreamEvent},
     orchestrator::{Orchestrator, OrchestratorResult},
+    skill::SkillRegistry,
     tool::ToolRegistry,
     work::WorkStore,
 };
@@ -47,6 +48,7 @@ pub struct BackgroundManager<P: ModelProvider + Clone + Send + 'static> {
     provider: P,
     work_db: PathBuf,
     tools: Arc<ToolRegistry>,
+    skills: Option<Arc<SkillRegistry>>,
     sender: UnboundedSender<BackgroundEvent>,
     receiver: Option<UnboundedReceiver<BackgroundEvent>>,
     active: Arc<AtomicUsize>,
@@ -67,10 +69,16 @@ impl<P: ModelProvider + Clone + Send + 'static> BackgroundManager<P> {
             provider,
             work_db: store.path().to_path_buf(),
             tools,
+            skills: None,
             sender,
             receiver: Some(receiver),
             active: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    pub fn with_skills(mut self, skills: Arc<SkillRegistry>) -> Self {
+        self.skills = Some(skills);
+        self
     }
 
     pub fn take_receiver(&mut self) -> Option<UnboundedReceiver<BackgroundEvent>> {
@@ -82,6 +90,7 @@ impl<P: ModelProvider + Clone + Send + 'static> BackgroundManager<P> {
         let provider = self.provider.clone();
         let work_db = self.work_db.clone();
         let tools = Arc::clone(&self.tools);
+        let skills = self.skills.clone();
         let sender = self.sender.clone();
         let session_path = work_db.clone();
         let proposal_id = proposal.id.clone();
@@ -114,6 +123,9 @@ impl<P: ModelProvider + Clone + Send + 'static> BackgroundManager<P> {
                         let store = WorkStore::open(&work_db)
                             .map_err(|error| format!("无法打开后台工作库：{error:#}"))?;
                         let mut orchestrator = Orchestrator::with_tools(provider, store, tools);
+                        if let Some(skills) = skills {
+                            orchestrator = orchestrator.with_skill_registry(skills);
+                        }
                         let progress_sender = sender.clone();
                         let progress_session = session_path.clone();
                         orchestrator

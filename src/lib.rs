@@ -11,6 +11,7 @@ pub mod input;
 pub mod logging;
 pub mod model;
 pub mod orchestrator;
+pub mod skill;
 pub mod terminal;
 pub mod tool;
 pub mod tui;

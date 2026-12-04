@@ -5,9 +5,10 @@ use tracing::warn;
 
 use crate::{
     config::ToolsConfig,
+    skill::SkillRegistry,
     tool::{
-        CommandApprover, ListDirTool, LoadedTool, PatchFileTool, ReadFileTool, RunCommandTool,
-        SearchTextTool, ToolProvider, WriteApprover, WriteFileTool,
+        CommandApprover, ListDirTool, LoadSkillTool, LoadedTool, PatchFileTool, ReadFileTool,
+        RunCommandTool, SearchTextTool, ToolProvider, WriteApprover, WriteFileTool,
     },
 };
 
@@ -17,6 +18,7 @@ pub struct BuiltinToolProvider {
     write_approver: Arc<dyn WriteApprover>,
     command_approver: Arc<dyn CommandApprover>,
     config: ToolsConfig,
+    skills: Option<Arc<SkillRegistry>>,
 }
 
 impl BuiltinToolProvider {
@@ -31,7 +33,13 @@ impl BuiltinToolProvider {
             write_approver,
             command_approver,
             config,
+            skills: None,
         }
+    }
+
+    pub fn with_skills(mut self, skills: Arc<SkillRegistry>) -> Self {
+        self.skills = Some(skills);
+        self
     }
 }
 
@@ -64,6 +72,13 @@ impl ToolProvider for BuiltinToolProvider {
                         warn!(error = %format!("{error:#}"), "rg 不可用，search_text 未加载");
                     }
                 },
+                "load_skill" => {
+                    if let Some(registry) = &self.skills {
+                        loaded.push(LoadedTool::new(LoadSkillTool::new(Arc::clone(registry))));
+                    } else {
+                        warn!("Skill 已禁用，load_skill 未加载");
+                    }
+                }
                 unknown => bail!("未知内置工具：{unknown}"),
             }
         }

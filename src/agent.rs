@@ -153,9 +153,28 @@ pub(crate) async fn run_agent_with_limits_and_stream_events<P: ModelProvider>(
     limits: AgentLimits,
     on_event: &mut dyn FnMut(StreamEvent),
 ) -> anyhow::Result<String> {
+    run_agent_with_context_and_stream_events(
+        provider,
+        messages,
+        tools,
+        limits,
+        ToolContext::default(),
+        on_event,
+    )
+    .await
+}
+
+pub(crate) async fn run_agent_with_context_and_stream_events<P: ModelProvider>(
+    provider: &mut P,
+    messages: &mut Vec<Message>,
+    tools: &Arc<ToolRegistry>,
+    limits: AgentLimits,
+    tool_context: ToolContext,
+    on_event: &mut dyn FnMut(StreamEvent),
+) -> anyhow::Result<String> {
     match tokio::time::timeout(
         limits.total_timeout,
-        run_agent_inner(provider, messages, tools, limits, on_event),
+        run_agent_inner(provider, messages, tools, limits, tool_context, on_event),
     )
     .await
     {
@@ -179,6 +198,7 @@ async fn run_agent_inner<P: ModelProvider>(
     messages: &mut Vec<Message>,
     tools: &Arc<ToolRegistry>,
     limits: AgentLimits,
+    tool_context: ToolContext,
     on_event: &mut dyn FnMut(StreamEvent),
 ) -> anyhow::Result<String> {
     if messages.is_empty() {
@@ -188,7 +208,6 @@ async fn run_agent_inner<P: ModelProvider>(
     let definitions = tools.definitions();
     let run_started = Instant::now();
     let mut tool_calls_used = 0_usize;
-    let tool_context = ToolContext::default();
     let _cancel_on_drop = CancelToolsOnDrop(tool_context.clone());
 
     for step in 1..=limits.max_steps {
