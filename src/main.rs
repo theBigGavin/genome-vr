@@ -39,32 +39,24 @@ const SYSTEM_PROMPT: &str = "你是一个简洁、准确的编程助手。\
      工具尚未返回结果时，不要声称已经读取或查看。\
      如果工具执行失败，说明原因并选择合理的替代方案。";
 
-/// 终端写入审批：只有用户完整输入 yes 才批准。
+/// 终端写入审批：TUI 内按 Y 批准，非 TTY 回退为完整输入 yes。
 struct CliWriteApprover {
     ui: TuiHandle,
 }
 
 impl WriteApprover for CliWriteApprover {
     fn approve(&self, path: &Path, existing: Option<&str>, new_content: &str) -> bool {
-        self.ui.with_approval_terminal("等待文件写入审批", || {
-            println!("\n模型请求修改文件：{}", path.display());
-            print_change_diff(existing.unwrap_or(""), new_content);
-            print!("输入 yes 批准写入，其他输入拒绝：");
-
-            if let Err(error) = io::stdout().flush() {
-                eprintln!("无法显示写入确认提示：{error}");
-                return false;
-            }
-
-            let mut answer = String::new();
-            match io::stdin().read_line(&mut answer) {
-                Ok(_) => answer.trim() == "yes",
-                Err(error) => {
-                    eprintln!("读取写入确认失败：{error}");
-                    false
-                }
-            }
-        })
+        let detail = format!(
+            "模型请求修改文件：{}\n\n{}",
+            path.display(),
+            change_diff(existing.unwrap_or(""), new_content)
+        );
+        self.ui.request_approval(
+            "等待文件写入审批",
+            "文件写入审批",
+            &detail,
+            || plain_approval(&detail),
+        )
     }
 }
 
@@ -75,25 +67,16 @@ struct CliCommandApprover {
 
 impl CommandApprover for CliCommandApprover {
     fn approve(&self, program: &str, args: &[String], working_dir: &Path) -> bool {
-        self.ui.with_approval_terminal("等待命令执行审批", || {
-            println!("\n模型请求执行命令：{program} {args:?}");
-            println!("工作目录：{}", working_dir.display());
-            print!("输入 yes 批准执行，其他输入拒绝：");
-
-            if let Err(error) = io::stdout().flush() {
-                eprintln!("无法显示命令确认提示：{error}");
-                return false;
-            }
-
-            let mut answer = String::new();
-            match io::stdin().read_line(&mut answer) {
-                Ok(_) => answer.trim() == "yes",
-                Err(error) => {
-                    eprintln!("读取命令确认失败：{error}");
-                    false
-                }
-            }
-        })
+        let detail = format!(
+            "模型请求执行命令：{program} {args:?}\n工作目录：{}",
+            working_dir.display()
+        );
+        self.ui.request_approval(
+            "等待命令执行审批",
+            "命令执行审批",
+            &detail,
+            || plain_approval(&detail),
+        )
     }
 }
 
@@ -103,48 +86,53 @@ struct CliMcpApprover {
 
 impl McpApprover for CliMcpApprover {
     fn approve(&self, server: &str, tool: &str, arguments: &str) -> bool {
-        self.ui.with_approval_terminal("等待 MCP 工具审批", || {
-            println!("\n模型请求调用 MCP 工具：{server} / {tool}");
-            println!("参数：{arguments}");
-            print!("输入 yes 批准执行，其他输入拒绝：");
-
-            if let Err(error) = io::stdout().flush() {
-                eprintln!("无法显示 MCP 确认提示：{error}");
-                return false;
-            }
-
-            let mut answer = String::new();
-            match io::stdin().read_line(&mut answer) {
-                Ok(_) => answer.trim() == "yes",
-                Err(error) => {
-                    eprintln!("读取 MCP 确认失败：{error}");
-                    false
-                }
-            }
-        })
+        let detail = format!("模型请求调用 MCP 工具：{server} / {tool}\n参数：{arguments}");
+        self.ui.request_approval(
+            "等待 MCP 工具审批",
+            "MCP 工具审批",
+            &detail,
+            || plain_approval(&detail),
+        )
     }
 }
 
-fn print_change_diff(existing: &str, new_content: &str) {
+fn plain_approval(detail: &str) -> bool {
+    println!("\n{detail}");
+    print!("输入 yes 批准执行，其他输入拒绝：");
+    if let Err(error) = io::stdout().flush() {
+        eprintln!("无法显示确认提示：{error}");
+        return false;
+    }
+
+    let mut answer = String::new();
+    match io::stdin().read_line(&mut answer) {
+        Ok(_) => answer.trim() == "yes",
+        Err(error) => {
+            eprintln!("读取确认失败：{error}");
+            false
+        }
+    }
+}
+
+fn change_diff(existing: &str, new_content: &str) -> String {
     const MAX_DIFF_LINES: usize = 300;
 
     let diff = TextDiff::from_lines(existing, new_content);
     let mut changes = diff.iter_all_changes();
-
+    let mut output = String::new();
     for change in changes.by_ref().take(MAX_DIFF_LINES) {
         let marker = match change.tag() {
             ChangeTag::Delete => "-",
             ChangeTag::Insert => "+",
             ChangeTag::Equal => " ",
         };
-        print!("{marker}{change}");
+        output.push_str(marker);
+        output.push_str(&change.to_string());
     }
-
     if changes.next().is_some() {
-        println!("\n……diff 已截断，请读取文件确认完整变更");
+        output.push_str("\n……diff 已截断，请读取文件确认完整变更\n");
     }
-
-    println!();
+    output
 }
 
 #[tokio::main]
@@ -822,6 +810,7 @@ fn help_text() -> &'static str {
      F4 / Ctrl+Q  打开输入队列\n\
      Delete       删除选中队列项\n\
      Ctrl+D       清空输入队列\n\
+     Y / N / Esc  批准或拒绝工具审批\n\
      /new          创建新会话\n\
      /wait         等待后台任务完成\n\
      /history      查看当前会话\n\

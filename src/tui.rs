@@ -2,7 +2,7 @@ use std::{
     collections::VecDeque,
     io::{self, IsTerminal, Write},
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -64,10 +64,18 @@ struct DisplayLine {
     kind: LineKind,
 }
 
+#[derive(Clone)]
+struct ApprovalPrompt {
+    title: String,
+    detail: String,
+    decision: Option<bool>,
+}
+
 struct SharedState {
     status: String,
     logs: VecDeque<String>,
     suspended: bool,
+    approval: Option<ApprovalPrompt>,
 }
 
 /// 在界面、审批器和日志线程之间共享的终端状态。
@@ -76,6 +84,7 @@ pub struct TuiHandle {
     active: bool,
     state: Arc<Mutex<SharedState>>,
     approval_lock: Arc<Mutex<()>>,
+    approval_signal: Arc<Condvar>,
     revision: Arc<AtomicUsize>,
 }
 
@@ -91,8 +100,10 @@ impl TuiHandle {
                 status: "空闲".to_owned(),
                 logs: VecDeque::new(),
                 suspended: false,
+                approval: None,
             })),
             approval_lock: Arc::new(Mutex::new(())),
+            approval_signal: Arc::new(Condvar::new()),
             revision: Arc::new(AtomicUsize::new(0)),
         }
     }
@@ -141,8 +152,86 @@ impl TuiHandle {
         }
     }
 
-    /// 审批需要普通行输入：暂停全屏模式，完成后再恢复。
-    pub fn with_approval_terminal<F>(&self, status: &str, operation: F) -> bool
+    /// TTY 内在全屏界面等待审批；非 TTY 才执行普通行式输入回退。
+    pub fn request_approval<F>(
+        &self,
+        status: &str,
+        title: &str,
+        detail: &str,
+        plain_fallback: F,
+    ) -> bool
+    where
+        F: FnOnce() -> bool,
+    {
+        if !self.active {
+            return self.with_approval_terminal(status, plain_fallback);
+        }
+
+        let _approval = match self.approval_lock.lock() {
+            Ok(guard) => guard,
+            Err(_) => return false,
+        };
+        {
+            let Ok(mut state) = self.state.lock() else {
+                return false;
+            };
+            state.status = status.to_owned();
+            state.approval = Some(ApprovalPrompt {
+                title: title.to_owned(),
+                detail: detail.to_owned(),
+                decision: None,
+            });
+            self.revision.fetch_add(1, Ordering::SeqCst);
+        }
+
+        let mut state = match self.state.lock() {
+            Ok(state) => state,
+            Err(_) => return false,
+        };
+        loop {
+            if let Some(approved) = state.approval.as_ref().and_then(|prompt| prompt.decision) {
+                state.approval = None;
+                state.status = "执行中".to_owned();
+                drop(state);
+                self.revision.fetch_add(1, Ordering::SeqCst);
+                return approved;
+            }
+
+            state = match self.approval_signal.wait(state) {
+                Ok(state) => state,
+                Err(_) => return false,
+            };
+        }
+    }
+
+    fn approval_snapshot(&self) -> Option<ApprovalPrompt> {
+        self.state.lock().ok()?.approval.clone()
+    }
+
+    fn approval_pending(&self) -> bool {
+        self.state
+            .lock()
+            .is_ok_and(|state| state.approval.is_some())
+    }
+
+    fn resolve_approval(&self, approved: bool) -> bool {
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
+        let Some(prompt) = state.approval.as_mut() else {
+            return false;
+        };
+        if prompt.decision.is_some() {
+            return false;
+        }
+        prompt.decision = Some(approved);
+        drop(state);
+        self.revision.fetch_add(1, Ordering::SeqCst);
+        self.approval_signal.notify_one();
+        true
+    }
+
+    fn with_approval_terminal<F>(&self, status: &str, operation: F) -> bool
     where
         F: FnOnce() -> bool,
     {
@@ -152,50 +241,11 @@ impl TuiHandle {
         };
         self.set_status(status);
         self.set_suspended(true);
-
-        let suspended = if self.active {
-            match suspend_fullscreen() {
-                Ok(()) => true,
-                Err(error) => {
-                    eprintln!("无法暂停全屏终端：{error}");
-                    self.set_suspended(false);
-                    self.set_status("执行中");
-                    return false;
-                }
-            }
-        } else {
-            false
-        };
-
         let approved = operation();
-
-        if suspended && let Err(error) = resume_fullscreen() {
-            eprintln!("无法恢复全屏终端：{error}");
-        }
         self.set_suspended(false);
         self.set_status("执行中");
         approved
     }
-}
-
-fn suspend_fullscreen() -> io::Result<()> {
-    disable_raw_mode()?;
-    execute!(
-        io::stdout(),
-        DisableBracketedPaste,
-        DisableMouseCapture,
-        LeaveAlternateScreen
-    )
-}
-
-fn resume_fullscreen() -> io::Result<()> {
-    execute!(
-        io::stdout(),
-        EnterAlternateScreen,
-        EnableMouseCapture,
-        EnableBracketedPaste
-    )?;
-    enable_raw_mode()
 }
 
 struct UiLogWriter {
@@ -1036,18 +1086,15 @@ impl Tui {
             return Ok(TuiControl::None);
         }
 
-        let mut redraw = false;
         while event::poll(Duration::ZERO)? {
-            let (control, event_redraw) = self.process_running_event(event::read()?)?;
-            redraw |= event_redraw;
+            let (control, _) = self.process_running_event(event::read()?)?;
             if control == TuiControl::Cancel {
                 return Ok(control);
             }
         }
 
-        if redraw {
-            self.draw()?;
-        }
+        // 后台审批和共享状态变化不依赖键盘事件；draw 内部会按快照跳过重绘。
+        self.draw()?;
         Ok(TuiControl::None)
     }
 
@@ -1114,6 +1161,25 @@ impl Tui {
     }
 
     fn process_running_event(&mut self, event: Event) -> io::Result<(TuiControl, bool)> {
+        if self.handle.approval_pending() {
+            return match event {
+                Event::Key(key)
+                    if key.kind == KeyEventKind::Press
+                        && key.code == KeyCode::Char('c')
+                        && key.modifiers.contains(KeyModifiers::CONTROL) =>
+                {
+                    self.handle.resolve_approval(false);
+                    Ok((TuiControl::Cancel, true))
+                }
+                Event::Key(key) if key.kind == KeyEventKind::Press => {
+                    self.process_approval_key(key);
+                    Ok((TuiControl::None, true))
+                }
+                Event::Resize(_, _) => Ok((TuiControl::None, true)),
+                _ => Ok((TuiControl::None, false)),
+            };
+        }
+
         match event {
             Event::Key(key)
                 if key.kind == KeyEventKind::Press
@@ -1147,6 +1213,24 @@ impl Tui {
             },
             Event::Resize(_, _) => Ok((TuiControl::None, true)),
             _ => Ok((TuiControl::None, false)),
+        }
+    }
+
+    fn process_approval_key(&mut self, key: crossterm::event::KeyEvent) {
+        let decision = match key.code {
+            KeyCode::Char('y' | 'Y')
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                Some(true)
+            }
+            KeyCode::Char('n' | 'N') | KeyCode::Esc => Some(false),
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => Some(false),
+            _ => None,
+        };
+        if let Some(approved) = decision {
+            self.handle.resolve_approval(approved);
         }
     }
 
@@ -1220,6 +1304,10 @@ impl Tui {
 
     fn process_edit_key(&mut self, key: crossterm::event::KeyEvent) -> EditAction {
         if key.kind != KeyEventKind::Press {
+            return EditAction::None;
+        }
+        if self.handle.approval_pending() {
+            self.process_approval_key(key);
             return EditAction::None;
         }
         match key.code {
@@ -1599,6 +1687,59 @@ impl Tui {
         Ok(())
     }
 
+    fn draw_approval(&self, width: u16, height: u16) -> io::Result<()> {
+        let Some(prompt) = self.handle.approval_snapshot() else {
+            return Ok(());
+        };
+        let panel_width = width.min(76);
+        let inner_width = panel_width.saturating_sub(2) as usize;
+        let detail_lines = prompt
+            .detail
+            .lines()
+            .flat_map(|line| wrap_text(line, inner_width))
+            .collect::<Vec<_>>();
+        let max_detail_rows = (height as usize).saturating_sub(9).clamp(1, 12);
+        let hidden_rows = detail_lines.len().saturating_sub(max_detail_rows);
+
+        let mut rows = vec![
+            format!("┌{}┐", "─".repeat(inner_width)),
+            format!("│{}│", fit_pad(&format!(" {}", prompt.title), inner_width)),
+            format!("├{}┤", "─".repeat(inner_width)),
+        ];
+        for line in detail_lines.iter().take(max_detail_rows) {
+            rows.push(format!("│{}│", fit_pad(line, inner_width)));
+        }
+        if hidden_rows > 0 {
+            rows.push(format!(
+                "│{}│",
+                fit_pad(
+                    &format!(" … 其余 {hidden_rows} 行未显示；拒绝不会执行操作"),
+                    inner_width
+                )
+            ));
+        }
+        rows.push(format!(
+            "│{}│",
+            fit_pad(" Y 批准 · N / Esc 拒绝", inner_width)
+        ));
+        rows.push(format!("└{}┘", "─".repeat(inner_width)));
+
+        let panel_height = rows.len() as u16;
+        let start_y = height.saturating_sub(4).saturating_sub(panel_height) / 2;
+        let start_x = width.saturating_sub(panel_width) / 2;
+        for (index, text) in rows.iter().enumerate() {
+            queue!(
+                io::stdout(),
+                MoveTo(start_x, start_y + index as u16),
+                Clear(ClearType::CurrentLine),
+                SetForegroundColor(Color::Yellow),
+                Print(text),
+                ResetColor
+            )?;
+        }
+        Ok(())
+    }
+
     fn draw(&mut self) -> io::Result<()> {
         if !self.handle.active || self.handle.is_suspended() {
             return Ok(());
@@ -1744,6 +1885,7 @@ impl Tui {
         }
 
         self.draw_panel(width, height)?;
+        self.draw_approval(width, height)?;
 
         let cursor_column = input.cursor_column.min(text_width.saturating_sub(1));
         queue!(
@@ -1756,6 +1898,7 @@ impl Tui {
 
 impl Drop for Tui {
     fn drop(&mut self) {
+        self.handle.resolve_approval(false);
         if self.handle.active {
             let _ = disable_raw_mode();
             let _ = execute!(
@@ -2550,6 +2693,88 @@ mod tests {
         assert!(observed);
         assert_eq!(handle.status(), "执行中");
         assert!(!handle.is_suspended());
+    }
+
+    #[test]
+    fn tui_approval_waits_without_suspending_fullscreen() {
+        let handle = TuiHandle::new(true);
+        let worker_handle = handle.clone();
+        let worker = std::thread::spawn(move || {
+            worker_handle.request_approval(
+                "等待命令执行审批",
+                "命令执行审批",
+                "git status\n工作目录：/project",
+                || panic!("TTY 审批不应进入行式输入回退"),
+            )
+        });
+
+        for _ in 0..100 {
+            if handle.approval_pending() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let prompt = handle.approval_snapshot().expect("应显示审批弹窗");
+        assert_eq!(prompt.title, "命令执行审批");
+        assert!(prompt.detail.contains("git status"));
+        assert!(!handle.is_suspended());
+        assert_eq!(handle.status(), "等待命令执行审批");
+
+        assert!(handle.resolve_approval(true));
+        assert!(worker.join().expect("审批线程不应崩溃"));
+        assert!(!handle.approval_pending());
+        assert_eq!(handle.status(), "执行中");
+    }
+
+    #[test]
+    fn approval_keys_do_not_leak_into_text_input() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let input = Input::open(&directory.path().join("history.txt"))?;
+        let mut tui = Tui::new(input, TuiHandle::new(false))?;
+        let prompt = || ApprovalPrompt {
+            title: "文件写入审批".to_owned(),
+            detail: "修改 src/main.rs".to_owned(),
+            decision: None,
+        };
+        tui.handle.state.lock().expect("状态锁不可用").approval = Some(prompt());
+
+        assert!(matches!(
+            tui.process_edit_key(crossterm::event::KeyEvent::new(
+                KeyCode::Char('x'),
+                KeyModifiers::NONE
+            )),
+            EditAction::None
+        ));
+        assert!(tui.edit.text().is_empty());
+        assert!(matches!(
+            tui.process_edit_key(crossterm::event::KeyEvent::new(
+                KeyCode::Char('y'),
+                KeyModifiers::NONE
+            )),
+            EditAction::None
+        ));
+        assert_eq!(
+            tui.handle
+                .approval_snapshot()
+                .and_then(|prompt| prompt.decision),
+            Some(true)
+        );
+
+        tui.handle.state.lock().expect("状态锁不可用").approval = Some(prompt());
+        assert!(matches!(
+            tui.process_edit_key(crossterm::event::KeyEvent::new(
+                KeyCode::Esc,
+                KeyModifiers::NONE
+            )),
+            EditAction::None
+        ));
+        assert_eq!(
+            tui.handle
+                .approval_snapshot()
+                .and_then(|prompt| prompt.decision),
+            Some(false)
+        );
+        Ok(())
     }
 
     #[test]
