@@ -134,6 +134,12 @@ pub struct EvidenceRecord {
     pub created_at: DateTime<Utc>,
 }
 
+pub struct StoredExecutionReport {
+    pub id: i64,
+    pub created_at: DateTime<Utc>,
+    pub report: ExecutionReport,
+}
+
 /// SQLite 工作存储：结构化状态是唯一事实来源，JSONL 只保留对话与审计导出。
 pub struct WorkStore {
     pub(crate) connection: Connection,
@@ -744,6 +750,51 @@ impl WorkStore {
             .transpose()
     }
 
+    pub fn execution_report_count(&self) -> anyhow::Result<u64> {
+        Ok(self
+            .connection
+            .query_row("SELECT COUNT(*) FROM execution_reports", [], |row| {
+                row.get(0)
+            })?)
+    }
+
+    pub fn execution_reports(
+        &self,
+        limit: usize,
+        offset: usize,
+    ) -> anyhow::Result<Vec<StoredExecutionReport>> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let offset = i64::try_from(offset).unwrap_or(i64::MAX);
+        let mut statement = self.connection.prepare(
+            "SELECT id, report_json, created_at FROM execution_reports
+             ORDER BY id DESC LIMIT ?1 OFFSET ?2",
+        )?;
+        let rows = statement
+            .query_map(params![limit, offset], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        rows.into_iter()
+            .map(|(id, report_json, created_at)| {
+                let report = serde_json::from_str(&report_json)
+                    .with_context(|| format!("执行报告 #{id} JSON 已损坏"))?;
+                let created_at = DateTime::parse_from_rfc3339(&created_at)
+                    .with_context(|| format!("执行报告 #{id} 时间格式已损坏"))?
+                    .with_timezone(&Utc);
+                Ok(StoredExecutionReport {
+                    id,
+                    created_at,
+                    report,
+                })
+            })
+            .collect()
+    }
+
     fn transaction_with_immediate(&mut self) -> anyhow::Result<Transaction<'_>> {
         Ok(self
             .connection
@@ -965,12 +1016,21 @@ mod tests {
                     row.get(0)
                 })?;
         assert_eq!(count, 50);
+        assert_eq!(store.execution_report_count()?, 50);
         assert_eq!(
             store
                 .latest_execution_report()?
                 .map(|report| report.elapsed_ms),
             Some(54)
         );
+        let first_page = store.execution_reports(5, 0)?;
+        assert_eq!(first_page.len(), 5);
+        assert_eq!(first_page[0].report.elapsed_ms, 54);
+        assert_eq!(first_page[4].report.elapsed_ms, 50);
+        let second_page = store.execution_reports(5, 5)?;
+        assert_eq!(second_page.len(), 5);
+        assert_eq!(second_page[0].report.elapsed_ms, 49);
+        assert!(first_page[0].id > second_page[0].id);
         Ok(())
     }
 

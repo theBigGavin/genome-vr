@@ -609,21 +609,47 @@ impl Tui {
             .as_ref()
             .map(|count| count.load(Ordering::SeqCst))
             .unwrap_or(0);
-        let mut output = format!(
-            "状态：{} · 本轮 {} · 后台 {}\n模型请求：{} 次 · token {}+{}={}\n",
+        let pending = self
+            .model_metrics
+            .in_flight
+            .then_some(self.model_metrics.requests);
+        format!(
+            "状态：{} · 本轮 {} · 后台 {}\n{}",
             self.handle.status(),
             tool_elapsed(elapsed_ms),
             background_count,
-            self.model_metrics.requests,
-            self.model_metrics.prompt_tokens,
-            self.model_metrics.completion_tokens,
-            self.model_metrics.total_tokens
+            self.format_execution_report_with_pending(&self.execution_report(), pending)
+        )
+    }
+
+    pub fn format_execution_report(&self, report: &ExecutionReport) -> String {
+        self.format_execution_report_with_pending(report, None)
+    }
+
+    fn format_execution_report_with_pending(
+        &self,
+        report: &ExecutionReport,
+        pending: Option<usize>,
+    ) -> String {
+        let mut prompt_tokens = 0;
+        let mut completion_tokens = 0;
+        let mut total_tokens = 0;
+        for record in &report.model_requests {
+            if let Some(usage) = &record.usage {
+                prompt_tokens += usage.prompt_tokens;
+                completion_tokens += usage.completion_tokens;
+                total_tokens += usage.total_tokens;
+            }
+        }
+        let request_count = report.model_requests.len() + usize::from(pending.is_some());
+        let mut output = format!(
+            "模型请求：{request_count} 次 · token {prompt_tokens}+{completion_tokens}={total_tokens}\n"
         );
 
-        if self.model_metrics.history.is_empty() && !self.model_metrics.in_flight {
+        if report.model_requests.is_empty() && pending.is_none() {
             output.push_str("  （暂无模型请求记录）\n");
         } else {
-            for record in &self.model_metrics.history {
+            for record in &report.model_requests {
                 output.push_str(&format!(
                     "  #{} {}",
                     record.index,
@@ -639,22 +665,24 @@ impl Tui {
                 }
                 output.push('\n');
             }
-            if self.model_metrics.in_flight {
-                output.push_str(&format!(
-                    "  #{} 请求中／尚未返回\n",
-                    self.model_metrics.requests
-                ));
+            if let Some(index) = pending {
+                output.push_str(&format!("  #{index} 请求中／尚未返回\n"));
             }
         }
 
+        let tool_calls_used = report
+            .tool_calls
+            .last()
+            .map(|record| record.used)
+            .unwrap_or(0);
         output.push_str(&format!(
-            "工具调用：{}/{}",
-            self.tool_calls_used, self.max_tool_calls
+            "工具调用：{tool_calls_used}/{}",
+            self.max_tool_calls
         ));
-        if self.tool_history.is_empty() {
+        if report.tool_calls.is_empty() {
             output.push_str("\n  （暂无工具调用记录）");
         } else {
-            for record in &self.tool_history {
+            for record in &report.tool_calls {
                 let outcome = match &record.outcome {
                     ToolOutcome::Succeeded => "成功",
                     ToolOutcome::Failed => "失败",

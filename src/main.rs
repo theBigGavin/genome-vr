@@ -284,6 +284,12 @@ async fn main() -> anyhow::Result<()> {
                     let report = terminal.status_report();
                     terminal.system_message(&report)?;
                 }
+                "/status history" => match status_history_text(&orchestrator, &terminal, 1) {
+                    Ok(text) => terminal.system_message(&text)?,
+                    Err(error) => {
+                        terminal.error_message(&format!("读取执行历史失败：{error:#}"))?;
+                    }
+                },
                 "/notes" => match notes_text(&orchestrator, &session) {
                     Ok(text) => terminal.system_message(&text)?,
                     Err(error) => {
@@ -297,7 +303,25 @@ async fn main() -> anyhow::Result<()> {
                     }
                 },
                 _ => {
-                    if let Some(id) = text.strip_prefix("/use ") {
+                    if let Some(raw_page) = text.strip_prefix("/status history ") {
+                        match raw_page.trim().parse::<usize>() {
+                            Ok(page) if page > 0 => {
+                                match status_history_text(&orchestrator, &terminal, page) {
+                                    Ok(text) => terminal.system_message(&text)?,
+                                    Err(error) => {
+                                        terminal.error_message(&format!(
+                                            "读取执行历史失败：{error:#}"
+                                        ))?;
+                                    }
+                                }
+                            }
+                            _ => {
+                                terminal.error_message(
+                                    "页码必须是大于 0 的整数，例如 /status history 2",
+                                )?;
+                            }
+                        }
+                    } else if let Some(id) = text.strip_prefix("/use ") {
                         let id = id.trim();
 
                         match open_existing_session(id).and_then(|loaded| {
@@ -601,6 +625,46 @@ fn handle_background_result(
     Ok(())
 }
 
+fn status_history_text(
+    orchestrator: &Orchestrator<HttpProvider>,
+    terminal: &Tui,
+    page: usize,
+) -> anyhow::Result<String> {
+    const PAGE_SIZE: usize = 5;
+
+    if page == 0 {
+        bail!("页码必须大于 0");
+    }
+    let total = orchestrator.store().execution_report_count()?;
+    if total == 0 {
+        return Ok("暂无历史执行报告。".to_owned());
+    }
+    let page_count = total.div_ceil(PAGE_SIZE as u64) as usize;
+    if page > page_count {
+        bail!("页码超出范围：共 {page_count} 页");
+    }
+
+    let reports = orchestrator
+        .store()
+        .execution_reports(PAGE_SIZE, (page - 1) * PAGE_SIZE)?;
+    let mut output = format!(
+        "执行历史：第 {page}/{page_count} 页 · 共 {total} 轮\n使用 /status history <页码> 翻页"
+    );
+    for stored in reports {
+        let created_at = stored
+            .created_at
+            .with_timezone(&chrono::Local)
+            .format("%Y-%m-%d %H:%M:%S %:z");
+        output.push_str(&format!(
+            "\n\n报告 #{} · {}\n{}",
+            stored.id,
+            created_at,
+            terminal.format_execution_report(&stored.report)
+        ));
+    }
+    Ok(output)
+}
+
 fn history_text(session: &Session) -> String {
     let mut output = format!("当前会话：{}\n", session.path().display());
 
@@ -703,6 +767,7 @@ fn help_text() -> &'static str {
      /wait         等待后台任务完成\n\
      /history      查看当前会话\n\
      /status       查看本轮模型与工具明细\n\
+     /status history [页码] 查看历史执行报告\n\
      /notes        查看讨论与笔记\n\
      /sessions     列出会话，* 表示当前会话\n\
      /use <id>     切换会话\n\
