@@ -29,6 +29,50 @@ pub struct Config {
     pub mcp: McpConfig,
 }
 
+#[derive(Default, Deserialize)]
+struct RawConfig {
+    #[serde(flatten)]
+    connection: ConnectionFields,
+    #[serde(flatten)]
+    limits: LimitFields,
+    #[serde(default)]
+    tools: ToolsConfig,
+    #[serde(default)]
+    mcp: McpConfig,
+    #[serde(default)]
+    model: Option<ModelField>,
+}
+
+#[derive(Default, Deserialize)]
+struct ConnectionFields {
+    base_url: Option<String>,
+    api_key: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+struct LimitFields {
+    max_tokens: Option<u32>,
+    max_steps: Option<usize>,
+    max_tool_calls: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ModelField {
+    Name(String),
+    Section(ModelSection),
+}
+
+#[derive(Default, Deserialize)]
+struct ModelSection {
+    base_url: Option<String>,
+    api_key: Option<String>,
+    model: Option<String>,
+    max_tokens: Option<u32>,
+    max_steps: Option<usize>,
+    max_tool_calls: Option<usize>,
+}
+
 #[derive(Clone, Default, Deserialize)]
 pub struct McpConfig {
     #[serde(default)]
@@ -136,8 +180,45 @@ impl Config {
     pub fn load(path: &str) -> anyhow::Result<Self> {
         let text = fs::read_to_string(path).with_context(|| format!("无法读取配置文件：{path}"))?;
 
-        let config: Self =
+        let raw: RawConfig =
             toml::from_str(&text).with_context(|| format!("无法解析配置文件：{path}"))?;
+        let (base_url, api_key, model_name, max_tokens, max_steps, max_tool_calls) =
+            match raw.model {
+                Some(ModelField::Name(model)) => (
+                    raw.connection.base_url,
+                    raw.connection.api_key,
+                    Some(model),
+                    raw.limits.max_tokens,
+                    raw.limits.max_steps,
+                    raw.limits.max_tool_calls,
+                ),
+                Some(ModelField::Section(section)) => (
+                    section.base_url.or(raw.connection.base_url),
+                    section.api_key.or(raw.connection.api_key),
+                    section.model,
+                    section.max_tokens.or(raw.limits.max_tokens),
+                    section.max_steps.or(raw.limits.max_steps),
+                    section.max_tool_calls.or(raw.limits.max_tool_calls),
+                ),
+                None => (
+                    raw.connection.base_url,
+                    raw.connection.api_key,
+                    None,
+                    raw.limits.max_tokens,
+                    raw.limits.max_steps,
+                    raw.limits.max_tool_calls,
+                ),
+            };
+        let config = Self {
+            base_url: base_url.context("缺少模型服务 base_url")?,
+            api_key: api_key.context("缺少模型服务 api_key")?,
+            model: model_name.context("缺少模型名称")?,
+            max_tokens: max_tokens.unwrap_or_else(default_max_tokens),
+            max_steps: max_steps.unwrap_or_else(default_max_steps),
+            max_tool_calls: max_tool_calls.unwrap_or_else(default_max_tool_calls),
+            tools: raw.tools,
+            mcp: raw.mcp,
+        };
 
         if config.max_tokens == 0 {
             bail!("max_tokens 必须大于 0");
@@ -193,6 +274,35 @@ max_tool_calls = 64
         assert_eq!(custom.max_tokens, 8192);
         assert_eq!(custom.max_steps, 24);
         assert_eq!(custom.max_tool_calls, 64);
+    }
+
+    #[test]
+    fn model_section_is_supported() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        fs::write(
+            &path,
+            r#"
+base_url = "http://legacy.example"
+api_key = "legacy-key"
+
+[model]
+base_url = "http://section.example"
+api_key = "section-key"
+model = "section-model"
+max_tokens = 8192
+max_steps = 24
+max_tool_calls = 64
+"#,
+        )
+        .unwrap();
+        let config = Config::load(path.to_str().unwrap()).unwrap();
+        assert_eq!(config.base_url, "http://section.example");
+        assert_eq!(config.api_key, "section-key");
+        assert_eq!(config.model, "section-model");
+        assert_eq!(config.max_tokens, 8192);
+        assert_eq!(config.max_steps, 24);
+        assert_eq!(config.max_tool_calls, 64);
     }
 
     #[test]

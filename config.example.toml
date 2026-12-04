@@ -1,3 +1,4 @@
+[model]
 base_url = "https://your-openai-compatible-endpoint/v1"
 api_key = "replace-with-your-api-key"
 model = "your-model-name"
