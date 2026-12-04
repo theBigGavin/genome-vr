@@ -23,6 +23,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tracing-appender = "0.2"
 rustyline = "14"
 crossterm = "0.28"
+ratatui = "0.29"
 unicode-width = "0.2"
 chrono = { version = "0.4", features = ["serde"] }
 tempfile = "3"

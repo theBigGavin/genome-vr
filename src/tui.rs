@@ -10,17 +10,20 @@ use std::{
 
 use anyhow::Context;
 use crossterm::{
-    cursor::MoveTo,
     event::{
         self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
         Event, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind,
     },
-    execute, queue,
-    style::{Color, Print, ResetColor, SetForegroundColor},
-    terminal::{
-        Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode,
-        enable_raw_mode,
-    },
+    execute,
+    terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
+};
+use ratatui::{
+    Frame,
+    backend::CrosstermBackend,
+    layout::{Alignment, Constraint, Layout, Rect},
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+    widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap},
 };
 use tracing_subscriber::fmt::writer::BoxMakeWriter;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -39,6 +42,12 @@ use crate::{
 const MAX_SCROLLBACK: usize = 500;
 const MAX_LOG_LINES: usize = 200;
 const GENOME_LOGO: &str = include_str!("../assets/genome-logo.txt");
+const GENOME_HERO_DNA: &str = include_str!("../assets/genome-hero.txt");
+const WORDMARK_LINES: [&str; 3] = [
+    "░█▀▀░█▀▀░█▀█░█▀█░█▄█░█▀▀",
+    "░█░█░█▀▀░█░█░█░█░█░█░█▀▀",
+    "░▀▀▀░▀▀▀░▀░▀░▀▀▀░▀░▀░▀▀▀",
+];
 
 #[derive(Clone, Copy)]
 enum LineKind {
@@ -47,7 +56,6 @@ enum LineKind {
     System,
     Error,
     Log,
-    Logo,
 }
 
 impl LineKind {
@@ -57,8 +65,7 @@ impl LineKind {
             Self::Assistant => Color::Green,
             Self::System => Color::Yellow,
             Self::Error => Color::Red,
-            Self::Log => Color::Grey,
-            Self::Logo => Color::Cyan,
+            Self::Log => Color::Gray,
         }
     }
 }
@@ -638,6 +645,7 @@ struct ModelMetrics {
 /// 真实 TTY 的全屏呈现层，非 TTY 自动复用原有 Terminal。
 pub struct Tui {
     plain: Terminal<io::Stdout>,
+    ratatui_terminal: ratatui::Terminal<CrosstermBackend<io::Stdout>>,
     handle: TuiHandle,
     model: String,
     session: String,
@@ -654,6 +662,7 @@ pub struct Tui {
     current_text: String,
     agent_open: bool,
     streamed_text: bool,
+    welcome_visible: bool,
     input: Input,
     edit: EditState,
     scroll: ScrollState,
@@ -685,8 +694,11 @@ impl Tui {
         }
 
         let history = input.entries();
+        let ratatui_terminal = ratatui::Terminal::new(CrosstermBackend::new(io::stdout()))
+            .context("无法创建 Ratatui 终端后端")?;
         Ok(Self {
             plain: Terminal::stdout(),
+            ratatui_terminal,
             handle,
             model: "default".to_owned(),
             session: "default".to_owned(),
@@ -703,6 +715,7 @@ impl Tui {
             current_text: String::new(),
             agent_open: false,
             streamed_text: false,
+            welcome_visible: false,
             input,
             edit: EditState {
                 history,
@@ -728,8 +741,8 @@ impl Tui {
     pub fn show_welcome(&mut self) {
         let welcome = "Genome · 输入 /help 查看命令，F1 打开菜单";
         if self.handle.active {
-            self.push_output(GENOME_LOGO, LineKind::Logo);
-            self.push_output(welcome, LineKind::System);
+            self.welcome_visible = true;
+            self.mark_content_changed();
         } else {
             println!("{GENOME_LOGO}{welcome}");
         }
@@ -1426,6 +1439,10 @@ impl Tui {
         if key.kind != KeyEventKind::Press {
             return EditAction::None;
         }
+        if self.welcome_visible {
+            self.welcome_visible = false;
+            self.mark_content_changed();
+        }
         if self.handle.approval_pending() {
             self.process_approval_key(key);
             return EditAction::None;
@@ -1731,21 +1748,20 @@ impl Tui {
         }
     }
 
-    fn draw_panel(&self, width: u16, height: u16) -> io::Result<()> {
+    fn render_panel(&self, frame: &mut Frame<'_>) {
         let Some(panel) = &self.panel else {
-            return Ok(());
+            return;
         };
-        let panel_width = width.min(64);
-        let inner_width = panel_width.saturating_sub(2) as usize;
-        let max_items = (height as usize).saturating_sub(10).clamp(1, 10);
+        let area = frame.area();
+        let max_items = (area.height as usize).saturating_sub(10).clamp(1, 10);
         let start = panel.selected.saturating_sub(max_items - 1);
-        let mut items = Vec::new();
-        let (title, footer) = match panel.kind {
+        let mut lines = Vec::new();
+        let title = match panel.kind {
             PanelKind::Commands => {
                 for (index, (command, description)) in
                     COMMAND_ITEMS.iter().enumerate().skip(start).take(max_items)
                 {
-                    items.push((
+                    lines.push(selected_line(
                         format!(
                             "{} {command} · {description}",
                             if index == panel.selected { "›" } else { " " }
@@ -1753,14 +1769,11 @@ impl Tui {
                         index == panel.selected,
                     ));
                 }
-                (
-                    "命令面板 · F1/Ctrl+P 关闭",
-                    "↑↓ 选择 · Enter 执行 · Esc 关闭",
-                )
+                "命令面板 · F1/Ctrl+P 关闭"
             }
             PanelKind::Queue => {
                 if self.pending_submissions.is_empty() {
-                    items.push(("  （输入队列为空）".to_owned(), false));
+                    lines.push(Line::from("  （输入队列为空）"));
                 } else {
                     for (index, text) in self
                         .pending_submissions
@@ -1769,21 +1782,18 @@ impl Tui {
                         .skip(start)
                         .take(max_items)
                     {
-                        items.push((
+                        lines.push(selected_line(
                             format!(
                                 "{} #{} {}",
                                 if index == panel.selected { "›" } else { " " },
                                 index + 1,
-                                queue_preview(text, inner_width.saturating_sub(10))
+                                queue_preview(text, 44)
                             ),
                             index == panel.selected,
                         ));
                     }
                 }
-                (
-                    "输入队列 · F4/Ctrl+Q 关闭",
-                    "Delete 删除 · Ctrl+D 清空 · Esc 关闭",
-                )
+                "输入队列 · F4/Ctrl+Q 关闭"
             }
             PanelKind::Logs => {
                 for (index, level) in LogLevel::ALL.iter().enumerate().skip(start).take(max_items) {
@@ -1795,7 +1805,7 @@ impl Tui {
                         LogLevel::Debug => "包含模型请求、返回与思考",
                         LogLevel::Trace => "最详细的协议跟踪",
                     };
-                    items.push((
+                    lines.push(selected_line(
                         format!(
                             "{} {}{} · {description}",
                             if index == panel.selected { "›" } else { " " },
@@ -1809,128 +1819,65 @@ impl Tui {
                         index == panel.selected,
                     ));
                 }
-                (
-                    "终端日志级别 · /log file <级别> 调整文件",
-                    "↑↓ 选择 · Enter 应用 · Esc 关闭",
-                )
+                "终端日志级别 · /log file <级别> 调整文件"
             }
         };
-
-        let mut rows = vec![
-            (format!("┌{}┐", "─".repeat(inner_width)), false),
-            (
-                format!("│{}│", fit_pad(&format!(" {title}"), inner_width)),
-                false,
-            ),
-            (format!("├{}┤", "─".repeat(inner_width)), false),
-        ];
-        for (text, selected) in items {
-            rows.push((format!("│{}│", fit_pad(&text, inner_width)), selected));
-        }
-        rows.push((
-            format!("│{}│", fit_pad(&format!(" {footer}"), inner_width)),
-            false,
-        ));
-        rows.push((format!("└{}┘", "─".repeat(inner_width)), false));
-
-        let panel_height = rows.len() as u16;
-        let available_height = height.saturating_sub(4);
-        let start_y = available_height.saturating_sub(panel_height) / 2;
-        let start_x = width.saturating_sub(panel_width) / 2;
-        for (index, (text, selected)) in rows.iter().enumerate() {
-            queue!(
-                io::stdout(),
-                MoveTo(start_x, start_y + index as u16),
-                Clear(ClearType::CurrentLine),
-                SetForegroundColor(if *selected {
-                    Color::Yellow
-                } else {
-                    Color::White
-                }),
-                Print(text),
-                ResetColor
-            )?;
-        }
-        Ok(())
+        lines.push(Line::from(Span::styled(
+            "↑↓ 选择 · Enter 应用 · Esc 关闭",
+            Style::default().fg(Color::Yellow),
+        )));
+        render_modal_lines(frame, title, lines);
     }
 
-    fn draw_approval(&self, width: u16, height: u16) -> io::Result<()> {
+    fn render_approval(&self, frame: &mut Frame<'_>) {
         let Some(prompt) = self.handle.approval_snapshot() else {
-            return Ok(());
+            return;
         };
-        self.draw_modal(
-            width,
-            height,
+        self.render_modal(
+            frame,
             &prompt.title,
             &prompt.detail,
             "Y 批准 · N / Esc 拒绝",
-        )
+        );
     }
 
-    fn draw_proposal(&self, width: u16, height: u16) -> io::Result<()> {
+    fn render_proposal(&self, frame: &mut Frame<'_>) {
         if self.handle.approval_pending() {
-            return Ok(());
+            return;
         }
         let Some(detail) = &self.pending_proposal else {
-            return Ok(());
+            return;
         };
-        self.draw_modal(
-            width,
-            height,
+        self.render_modal(
+            frame,
             "Agent 执行提案",
             detail,
             "Y 确认执行 · N 取消 · D / Esc 讨论",
-        )
+        );
     }
 
-    fn draw_modal(
-        &self,
-        width: u16,
-        height: u16,
-        title: &str,
-        detail: &str,
-        footer: &str,
-    ) -> io::Result<()> {
-        let panel_width = width.min(76);
-        let inner_width = panel_width.saturating_sub(2) as usize;
+    fn render_modal(&self, frame: &mut Frame<'_>, title: &str, detail: &str, footer: &str) {
+        let area = frame.area();
+        let inner_width = area.width.min(76).saturating_sub(2) as usize;
         let detail_lines = detail
             .lines()
             .flat_map(|line| wrap_text(line, inner_width))
             .collect::<Vec<_>>();
-        let max_detail_rows = (height as usize).saturating_sub(9).clamp(1, 12);
+        let max_detail_rows = (area.height as usize).saturating_sub(9).clamp(1, 12);
         let hidden_rows = detail_lines.len().saturating_sub(max_detail_rows);
-
-        let mut rows = vec![
-            format!("┌{}┐", "─".repeat(inner_width)),
-            format!("│{}│", fit_pad(&format!(" {title}"), inner_width)),
-            format!("├{}┤", "─".repeat(inner_width)),
-        ];
-        for line in detail_lines.iter().take(max_detail_rows) {
-            rows.push(format!("│{}│", fit_pad(line, inner_width)));
-        }
+        let mut lines = detail_lines
+            .iter()
+            .take(max_detail_rows)
+            .map(|line| Line::from(line.clone()))
+            .collect::<Vec<_>>();
         if hidden_rows > 0 {
-            rows.push(format!(
-                "│{}│",
-                fit_pad(&format!(" … 其余 {hidden_rows} 行未显示"), inner_width)
-            ));
+            lines.push(Line::from(format!("… 其余 {hidden_rows} 行未显示")));
         }
-        rows.push(format!("│{}│", fit_pad(&format!(" {footer}"), inner_width)));
-        rows.push(format!("└{}┘", "─".repeat(inner_width)));
-
-        let panel_height = rows.len() as u16;
-        let start_y = height.saturating_sub(4).saturating_sub(panel_height) / 2;
-        let start_x = width.saturating_sub(panel_width) / 2;
-        for (index, text) in rows.iter().enumerate() {
-            queue!(
-                io::stdout(),
-                MoveTo(start_x, start_y + index as u16),
-                Clear(ClearType::CurrentLine),
-                SetForegroundColor(Color::Yellow),
-                Print(text),
-                ResetColor
-            )?;
-        }
-        Ok(())
+        lines.push(Line::from(Span::styled(
+            footer.to_owned(),
+            Style::default().fg(Color::Yellow),
+        )));
+        render_modal_lines(frame, title, lines);
     }
 
     fn draw(&mut self) -> io::Result<()> {
@@ -1938,45 +1885,18 @@ impl Tui {
             return Ok(());
         }
 
-        let pending_logs = if let Ok(mut state) = self.handle.state.lock() {
-            state.logs.drain(..).collect::<Vec<_>>()
-        } else {
-            Vec::new()
-        };
-        for log in pending_logs {
-            self.push_output(&log, LineKind::Log);
+        if !self.welcome_visible {
+            let pending_logs = if let Ok(mut state) = self.handle.state.lock() {
+                state.logs.drain(..).collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
+            for log in pending_logs {
+                self.push_output(&log, LineKind::Log);
+            }
         }
 
-        let (terminal_width, terminal_height) = crossterm::terminal::size().unwrap_or((80, 24));
-        let width = terminal_width.max(20);
-        let height = terminal_height.max(8);
-        let text_width = width as usize;
-        let max_input_rows = ((height as usize) / 3).clamp(1, 5);
-        let input = multiline_input_view(
-            &self.edit.chars,
-            self.edit.cursor,
-            text_width,
-            max_input_rows,
-        );
-        let input_height = input.rows.len() as u16;
-        let input_start = height.saturating_sub(input_height + 2);
-        let separator_row = input_start.saturating_sub(1);
-        let body_height = height.saturating_sub(input_height + 4) as usize;
-        let rows = self.rendered_rows(text_width);
-        let (start, max_offset) = self
-            .scroll
-            .visible_start(rows.len(), text_width, body_height);
-
-        let elapsed = self
-            .turn_started
-            .map(|started| started.elapsed())
-            .unwrap_or(self.last_turn_elapsed);
-        let background_count = self
-            .background_activity
-            .as_ref()
-            .map(|count| count.load(Ordering::SeqCst))
-            .unwrap_or(0);
-
+        let (width, height) = crossterm::terminal::size().unwrap_or((80, 24));
         let snapshot = self.render_snapshot(width, height);
         if self.last_render.as_ref() == Some(&snapshot) {
             return Ok(());
@@ -1995,34 +1915,94 @@ impl Tui {
         self.last_render_time = Some(Instant::now());
 
         if full_clear {
-            queue!(io::stdout(), Clear(ClearType::All), MoveTo(0, 0))?;
+            self.ratatui_terminal.clear()?;
         }
-        queue!(
-            io::stdout(),
-            MoveTo(0, 0),
-            Clear(ClearType::CurrentLine),
-            SetForegroundColor(Color::Cyan),
-            Print(fit(
-                &format!(
-                    "Genome · {} · {} · {} 个工具",
-                    self.model, self.session, self.tool_count
-                ),
-                width,
-            )),
-            ResetColor
-        )?;
+        let text_width = width as usize;
+        let max_input_rows = ((height as usize) / 3).clamp(1, 5);
+        let input_height = multiline_input_view(
+            &self.edit.chars,
+            self.edit.cursor,
+            text_width,
+            max_input_rows,
+        )
+        .rows
+        .len() as u16;
+        let body_height = height.saturating_sub(input_height + 4) as usize;
+        let (start, max_offset) = if self.welcome_visible {
+            (0, 0)
+        } else {
+            self.scroll.visible_start(
+                self.rendered_rows(text_width).len(),
+                text_width,
+                body_height,
+            )
+        };
+        let mut terminal = std::mem::replace(
+            &mut self.ratatui_terminal,
+            ratatui::Terminal::new(CrosstermBackend::new(io::stdout()))?,
+        );
+        let result = terminal
+            .draw(|frame| self.render_frame(frame, start, max_offset))
+            .map(|_| ());
+        self.ratatui_terminal = terminal;
+        result?;
+        Ok(())
+    }
 
-        for (index, (line, kind)) in rows.iter().skip(start).take(body_height).enumerate() {
-            queue!(
-                io::stdout(),
-                MoveTo(0, (index + 1) as u16),
-                Clear(ClearType::CurrentLine),
-                SetForegroundColor(kind.color()),
-                Print(fit(line, width)),
-                ResetColor
-            )?;
+    fn render_frame(&self, frame: &mut Frame<'_>, start: usize, max_offset: usize) {
+        let area = frame.area();
+        let text_width = area.width as usize;
+        let max_input_rows = ((area.height as usize) / 3).clamp(1, 5);
+        let input = multiline_input_view(
+            &self.edit.chars,
+            self.edit.cursor,
+            text_width,
+            max_input_rows,
+        );
+        let input_height = input.rows.len() as u16;
+        let chunks = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Min(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(input_height),
+        ])
+        .split(area);
+        let rows = self.rendered_rows(text_width);
+
+        let header = Paragraph::new(format!(
+            "Genome · {} · {} · {} 个工具",
+            self.model, self.session, self.tool_count
+        ))
+        .style(Style::default().fg(Color::Cyan));
+        frame.render_widget(header, chunks[0]);
+
+        if self.welcome_visible {
+            self.render_welcome(frame, chunks[1]);
+        } else {
+            let lines = rows
+                .iter()
+                .skip(start)
+                .map(|(text, kind)| {
+                    Line::from(Span::styled(
+                        text.clone(),
+                        Style::default().fg(kind.color()),
+                    ))
+                })
+                .collect::<Vec<_>>();
+            frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), chunks[1]);
         }
 
+        let elapsed = self
+            .turn_started
+            .map(|started| started.elapsed())
+            .unwrap_or(self.last_turn_elapsed);
+        let background_count = self
+            .background_activity
+            .as_ref()
+            .map(|count| count.load(Ordering::SeqCst))
+            .unwrap_or(0);
         let model_elapsed = self
             .model_metrics
             .last_elapsed_ms
@@ -2052,45 +2032,178 @@ impl Tui {
         } else {
             "F1 命令 · F3 鼠标 · F5 日志 · Alt+Enter 换行".to_owned()
         };
-        queue!(
-            io::stdout(),
-            MoveTo(0, separator_row),
-            Clear(ClearType::CurrentLine),
-            SetForegroundColor(Color::DarkGrey),
-            Print("─".repeat(width as usize)),
-            MoveTo(0, height - 2),
-            Clear(ClearType::CurrentLine),
-            SetForegroundColor(Color::Grey),
-            Print(fit(&format!("─ {navigation}"), width)),
-            MoveTo(0, height - 1),
-            Clear(ClearType::CurrentLine),
-            SetForegroundColor(Color::White),
-            Print(fit(&status, width)),
-            ResetColor
-        )?;
+        frame.render_widget(
+            Paragraph::new("─".repeat(area.width as usize))
+                .style(Style::default().fg(Color::DarkGray)),
+            chunks[2],
+        );
+        frame.render_widget(
+            Paragraph::new(format!("─ {navigation}")).style(Style::default().fg(Color::Gray)),
+            chunks[3],
+        );
+        frame.render_widget(
+            Paragraph::new(status).style(Style::default().fg(Color::White)),
+            chunks[4],
+        );
+        frame.render_widget(
+            Paragraph::new(input.rows.join("\n")).style(Style::default().fg(Color::Cyan)),
+            chunks[5],
+        );
 
-        for (index, row) in input.rows.iter().enumerate() {
-            queue!(
-                io::stdout(),
-                MoveTo(0, input_start + index as u16),
-                Clear(ClearType::CurrentLine),
-                SetForegroundColor(Color::Cyan),
-                Print(row),
-                ResetColor
-            )?;
-        }
-
-        self.draw_panel(width, height)?;
-        self.draw_proposal(width, height)?;
-        self.draw_approval(width, height)?;
-
+        self.render_panel(frame);
+        self.render_proposal(frame);
+        self.render_approval(frame);
         let cursor_column = input.cursor_column.min(text_width.saturating_sub(1));
-        queue!(
-            io::stdout(),
-            MoveTo(cursor_column as u16, input_start + input.cursor_row as u16)
-        )?;
-        io::stdout().flush()
+        frame.set_cursor_position((
+            chunks[5].x + cursor_column as u16,
+            chunks[5].y + input.cursor_row as u16,
+        ));
     }
+
+    fn render_welcome(&self, frame: &mut Frame<'_>, area: Rect) {
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(Color::Rgb(18, 115, 165)))
+            .title(Line::from(vec![
+                Span::raw(" 🧬 "),
+                Span::styled(
+                    "GENOME CLI ",
+                    Style::default()
+                        .fg(Color::Rgb(0, 255, 245))
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]));
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        let chunks = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Length(9),
+            Constraint::Length(1),
+            Constraint::Length(3),
+            Constraint::Length(1),
+            Constraint::Length(1),
+        ])
+        .split(inner);
+
+        frame.render_widget(
+            Paragraph::new(gradient_lines(GENOME_HERO_DNA.lines())).alignment(Alignment::Center),
+            centered_rect(chunks[1], 26, chunks[1].height),
+        );
+        frame.render_widget(
+            Paragraph::new(gradient_lines(WORDMARK_LINES.iter().copied()))
+                .alignment(Alignment::Center),
+            centered_rect(chunks[3], 24, 3),
+        );
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(
+                    "Genomic Sequence & Structural Engine",
+                    Style::default().fg(Color::Rgb(125, 211, 252)),
+                ),
+                Span::styled("  •  ", Style::default().fg(Color::Rgb(45, 95, 125))),
+                Span::styled(
+                    concat!("v", env!("CARGO_PKG_VERSION")),
+                    Style::default()
+                        .fg(Color::Rgb(0, 255, 245))
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]))
+            .alignment(Alignment::Center),
+            chunks[4],
+        );
+        frame.render_widget(
+            Paragraph::new("F1 命令 · /help 帮助 · 按任意键开始")
+                .style(Style::default().fg(Color::Gray))
+                .alignment(Alignment::Center),
+            chunks[5],
+        );
+    }
+}
+
+fn selected_line(text: String, selected: bool) -> Line<'static> {
+    Line::from(Span::styled(
+        text,
+        Style::default().fg(if selected {
+            Color::Yellow
+        } else {
+            Color::White
+        }),
+    ))
+}
+
+fn render_modal_lines(frame: &mut Frame<'_>, title: &str, lines: Vec<Line<'static>>) {
+    let area = frame.area();
+    let width = area.width.min(76);
+    let height = (lines.len() as u16 + 2).min(area.height);
+    let modal = centered_rect(area, width, height);
+    frame.render_widget(Clear, modal);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(
+                Block::default()
+                    .title(title.to_owned())
+                    .borders(Borders::ALL)
+                    .border_type(BorderType::Rounded)
+                    .border_style(Style::default().fg(Color::Yellow)),
+            )
+            .wrap(Wrap { trim: false }),
+        modal,
+    );
+}
+
+fn centered_rect(area: Rect, width: u16, height: u16) -> Rect {
+    let horizontal = Layout::horizontal([
+        Constraint::Fill(1),
+        Constraint::Length(width.min(area.width)),
+        Constraint::Fill(1),
+    ])
+    .split(area);
+    Layout::vertical([
+        Constraint::Fill(1),
+        Constraint::Length(height.min(area.height)),
+        Constraint::Fill(1),
+    ])
+    .split(horizontal[1])[1]
+}
+
+fn gradient_lines<'a>(lines: impl IntoIterator<Item = &'a str>) -> Vec<Line<'static>> {
+    let start = (0_u8, 255_u8, 245_u8);
+    let end = (18_u8, 115_u8, 165_u8);
+    lines
+        .into_iter()
+        .map(|line| {
+            let characters = line.chars().collect::<Vec<_>>();
+            let total = characters.len().max(1);
+            let spans = characters
+                .into_iter()
+                .enumerate()
+                .map(|(index, character)| {
+                    if character == ' ' {
+                        return Span::raw(" ");
+                    }
+                    let t = index as f32 / (total - 1).max(1) as f32;
+                    let channel =
+                        |from: u8, to: u8| (from as f32 + (to as f32 - from as f32) * t) as u8;
+                    let mut red = channel(start.0, end.0);
+                    let mut green = channel(start.1, end.1);
+                    let mut blue = channel(start.2, end.2);
+                    if character == '░' {
+                        red = (red as f32 * 0.35) as u8;
+                        green = (green as f32 * 0.35) as u8;
+                        blue = (blue as f32 * 0.35) as u8;
+                    }
+                    Span::styled(
+                        character.to_string(),
+                        Style::default()
+                            .fg(Color::Rgb(red, green, blue))
+                            .add_modifier(Modifier::BOLD),
+                    )
+                })
+                .collect::<Vec<_>>();
+            Line::from(spans)
+        })
+        .collect()
 }
 
 impl Drop for Tui {
@@ -2152,12 +2265,7 @@ fn tool_elapsed(elapsed_ms: u64) -> String {
     }
 }
 
-fn fit_pad(text: &str, width: usize) -> String {
-    let fitted = fit(text, width as u16);
-    let padding = width.saturating_sub(UnicodeWidthStr::width(fitted.as_str()));
-    format!("{fitted}{}", " ".repeat(padding))
-}
-
+#[cfg(test)]
 fn fit(text: &str, width: u16) -> String {
     let width = width as usize;
     if UnicodeWidthStr::width(text) <= width {
@@ -3055,6 +3163,39 @@ mod tests {
         assert!(matches!(action, EditAction::Submit(command) if command == "/log terminal info"));
         assert!(GENOME_LOGO.contains("____"));
         assert!(GENOME_LOGO.is_ascii());
+        Ok(())
+    }
+
+    #[test]
+    fn ratatui_welcome_layout_works_at_multiple_sizes() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let input = Input::open(&directory.path().join("history.txt"))?;
+        let mut tui = Tui::new(input, TuiHandle::new(false))?;
+        tui.welcome_visible = true;
+        for (width, height) in [(80, 24), (40, 18)] {
+            let backend = ratatui::backend::TestBackend::new(width, height);
+            let mut terminal = ratatui::Terminal::new(backend)?;
+            terminal.draw(|frame| tui.render_frame(frame, 0, 0))?;
+            let content = terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>();
+            assert!(content.contains("GENOME CLI"));
+            assert!(content.contains("Genomic Sequence"));
+            assert!(content.contains("╭"));
+            assert!(content.contains("╯"));
+        }
+        assert_eq!(centered_rect(Rect::new(0, 0, 80, 18), 24, 3).x, 28);
+
+        tui.welcome_visible = true;
+        let _ = tui.process_edit_key(crossterm::event::KeyEvent::new(
+            KeyCode::Char('x'),
+            KeyModifiers::NONE,
+        ));
+        assert!(!tui.welcome_visible);
         Ok(())
     }
 
