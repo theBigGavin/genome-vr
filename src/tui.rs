@@ -642,8 +642,15 @@ impl Tui {
             }
         }
         let request_count = report.model_requests.len() + usize::from(pending.is_some());
+        let source = match (&report.lane_id, &report.execution_id) {
+            (Some(lane_id), Some(execution_id)) => {
+                format!("Lane {lane_id} · 执行 {execution_id}\n")
+            }
+            (Some(lane_id), None) => format!("Lane {lane_id}\n"),
+            _ => "主 Agent\n".to_owned(),
+        };
         let mut output = format!(
-            "模型请求：{request_count} 次 · token {prompt_tokens}+{completion_tokens}={total_tokens}\n"
+            "{source}模型请求：{request_count} 次 · token {prompt_tokens}+{completion_tokens}={total_tokens}\n"
         );
 
         if report.model_requests.is_empty() && pending.is_none() {
@@ -709,6 +716,8 @@ impl Tui {
             elapsed_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
             model_requests: self.model_metrics.history.clone(),
             tool_calls: self.tool_history.clone(),
+            lane_id: None,
+            execution_id: None,
         }
     }
 
@@ -1745,6 +1754,8 @@ mod tests {
                 elapsed_ms: 25,
                 outcome: ToolOutcome::Succeeded,
             }],
+            lane_id: None,
+            execution_id: None,
         });
 
         assert_eq!(tui.model_metrics.requests, 1);

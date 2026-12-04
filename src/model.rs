@@ -166,6 +166,52 @@ pub struct ExecutionReport {
     pub elapsed_ms: u64,
     pub model_requests: Vec<ModelRequestRecord>,
     pub tool_calls: Vec<ToolCallRecord>,
+    #[serde(default)]
+    pub lane_id: Option<String>,
+    #[serde(default)]
+    pub execution_id: Option<String>,
+}
+
+impl ExecutionReport {
+    pub fn from_events(
+        elapsed_ms: u64,
+        lane_id: Option<String>,
+        execution_id: Option<String>,
+        events: impl IntoIterator<Item = StreamEvent>,
+    ) -> Self {
+        let mut model_requests = Vec::new();
+        let mut tool_calls = Vec::new();
+        for event in events {
+            match event {
+                StreamEvent::ModelFinished { elapsed_ms, usage } => {
+                    model_requests.push(ModelRequestRecord {
+                        index: model_requests.len() + 1,
+                        elapsed_ms,
+                        usage,
+                    });
+                }
+                StreamEvent::ToolFinished {
+                    name,
+                    used,
+                    elapsed_ms,
+                    outcome,
+                } => tool_calls.push(ToolCallRecord {
+                    name,
+                    used,
+                    elapsed_ms,
+                    outcome,
+                }),
+                _ => {}
+            }
+        }
+        Self {
+            elapsed_ms,
+            model_requests,
+            tool_calls,
+            lane_id,
+            execution_id,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

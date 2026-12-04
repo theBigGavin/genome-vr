@@ -538,6 +538,8 @@ fn activate_session(
         elapsed_ms: 0,
         model_requests: Vec::new(),
         tool_calls: Vec::new(),
+        lane_id: None,
+        execution_id: None,
     }));
 
     info!(session_path = %session_path.display(), "Session 与 Lane 工作库已同步切换");

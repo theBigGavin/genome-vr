@@ -4,13 +4,14 @@ use std::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
+    time::Instant,
 };
 
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 use crate::{
     discussion::ProposalRecord,
-    model::{ModelProvider, StreamEvent},
+    model::{ExecutionReport, ModelProvider, StreamEvent},
     orchestrator::{Orchestrator, OrchestratorResult},
     tool::ToolRegistry,
     work::WorkStore,
@@ -106,6 +107,9 @@ impl<P: ModelProvider + Clone + Send + 'static> BackgroundManager<P> {
                 };
 
                 runtime.block_on(async move {
+                    let started = Instant::now();
+                    let execution_id = proposal.id.clone();
+                    let mut execution_events = Vec::new();
                     let result = async {
                         let store = WorkStore::open(&work_db)
                             .map_err(|error| format!("无法打开后台工作库：{error:#}"))?;
@@ -122,6 +126,7 @@ impl<P: ModelProvider + Clone + Send + 'static> BackgroundManager<P> {
                                         | StreamEvent::ToolStarted { .. }
                                         | StreamEvent::ToolFinished { .. }
                                 ) {
+                                    execution_events.push(event.clone());
                                     let _ = progress_sender.send(BackgroundEvent::Progress {
                                         session_path: progress_session.clone(),
                                         event,
@@ -132,6 +137,26 @@ impl<P: ModelProvider + Clone + Send + 'static> BackgroundManager<P> {
                             .map_err(|error| format!("后台 Lane 执行失败：{error:#}"))
                     }
                     .await;
+
+                    let lane_id = result
+                        .as_ref()
+                        .ok()
+                        .and_then(|result| result.lane_id.clone());
+                    let report = ExecutionReport::from_events(
+                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                        lane_id,
+                        Some(execution_id.clone()),
+                        execution_events,
+                    );
+                    if let Err(error) = WorkStore::open(&work_db)
+                        .and_then(|store| store.save_execution_report(&report))
+                    {
+                        tracing::warn!(
+                            execution_id,
+                            error = %format!("{error:#}"),
+                            "后台执行明细保存失败"
+                        );
+                    }
 
                     let _ = sender.send(BackgroundEvent::Finished(BackgroundResult {
                         session_path,
@@ -292,6 +317,15 @@ mod tests {
             }
         })
         .await?;
+
+        let store = WorkStore::open(&directory.path().join("work.db"))?;
+        let report = store
+            .latest_execution_report()?
+            .expect("后台完成后应保存执行报告");
+        assert_eq!(report.lane_id, result.lane_id);
+        assert!(report.execution_id.is_some());
+        assert_eq!(report.tool_calls.len(), 1);
+        assert_eq!(report.tool_calls[0].name, "read_file");
         Ok(())
     }
 }

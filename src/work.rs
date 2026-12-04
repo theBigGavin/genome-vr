@@ -983,6 +983,8 @@ mod tests {
                 elapsed_ms: 25,
                 outcome: ToolOutcome::Succeeded,
             }],
+            lane_id: None,
+            execution_id: None,
         })?;
         drop(store);
 
@@ -1007,6 +1009,8 @@ mod tests {
                 elapsed_ms,
                 model_requests: Vec::new(),
                 tool_calls: Vec::new(),
+                lane_id: None,
+                execution_id: None,
             })?;
         }
         let count: i64 =
