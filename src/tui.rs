@@ -15,7 +15,7 @@ use crossterm::{
         self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
         Event, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind,
     },
-    execute,
+    execute, queue,
     style::{Color, Print, ResetColor, SetForegroundColor},
     terminal::{
         Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode,
@@ -76,6 +76,7 @@ pub struct TuiHandle {
     active: bool,
     state: Arc<Mutex<SharedState>>,
     approval_lock: Arc<Mutex<()>>,
+    revision: Arc<AtomicUsize>,
 }
 
 impl TuiHandle {
@@ -92,13 +93,19 @@ impl TuiHandle {
                 suspended: false,
             })),
             approval_lock: Arc::new(Mutex::new(())),
+            revision: Arc::new(AtomicUsize::new(0)),
         }
     }
 
     pub fn set_status(&self, status: &str) {
         if let Ok(mut state) = self.state.lock() {
             state.status = status.to_owned();
+            self.revision.fetch_add(1, Ordering::SeqCst);
         }
+    }
+
+    fn revision(&self) -> usize {
+        self.revision.load(Ordering::SeqCst)
     }
 
     fn status(&self) -> String {
@@ -111,6 +118,7 @@ impl TuiHandle {
     fn set_suspended(&self, suspended: bool) {
         if let Ok(mut state) = self.state.lock() {
             state.suspended = suspended;
+            self.revision.fetch_add(1, Ordering::SeqCst);
         }
     }
 
@@ -129,6 +137,7 @@ impl TuiHandle {
             while state.logs.len() > MAX_LOG_LINES {
                 state.logs.pop_front();
             }
+            self.revision.fetch_add(1, Ordering::SeqCst);
         }
     }
 
@@ -266,11 +275,16 @@ struct EditState {
     history_index: Option<usize>,
     draft: Vec<char>,
     preferred_column: Option<usize>,
+    revision: u64,
 }
 
 impl EditState {
     fn text(&self) -> String {
         self.chars.iter().collect()
+    }
+
+    fn changed(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
     }
 
     fn clear(&mut self) {
@@ -279,18 +293,21 @@ impl EditState {
         self.history_index = None;
         self.draft.clear();
         self.preferred_column = None;
+        self.changed();
     }
 
     fn set_text(&mut self, text: &str) {
         self.chars = text.chars().collect();
         self.cursor = self.chars.len();
         self.preferred_column = None;
+        self.changed();
     }
 
     fn insert(&mut self, character: char) {
         self.chars.insert(self.cursor, character);
         self.cursor += 1;
         self.preferred_column = None;
+        self.changed();
     }
 
     fn insert_str(&mut self, text: &str) {
@@ -299,6 +316,7 @@ impl EditState {
             self.cursor += 1;
         }
         self.preferred_column = None;
+        self.changed();
     }
 
     fn backspace(&mut self) {
@@ -306,6 +324,7 @@ impl EditState {
             self.cursor -= 1;
             self.chars.remove(self.cursor);
             self.preferred_column = None;
+            self.changed();
         }
     }
 
@@ -313,12 +332,14 @@ impl EditState {
         if self.cursor < self.chars.len() {
             self.chars.remove(self.cursor);
             self.preferred_column = None;
+            self.changed();
         }
     }
 
     fn move_left(&mut self) {
         self.cursor = self.cursor.saturating_sub(1);
         self.preferred_column = None;
+        self.changed();
     }
 
     fn move_right(&mut self) {
@@ -326,6 +347,7 @@ impl EditState {
             self.cursor += 1;
         }
         self.preferred_column = None;
+        self.changed();
     }
 
     fn line_start(&self) -> usize {
@@ -347,11 +369,13 @@ impl EditState {
     fn move_home(&mut self) {
         self.cursor = self.line_start();
         self.preferred_column = None;
+        self.changed();
     }
 
     fn move_end(&mut self) {
         self.cursor = self.line_end();
         self.preferred_column = None;
+        self.changed();
     }
 
     fn move_up(&mut self) -> bool {
@@ -369,6 +393,7 @@ impl EditState {
         let desired = *self.preferred_column.get_or_insert(current_column);
         self.cursor =
             previous_start + index_for_width(&self.chars[previous_start..previous_end], desired);
+        self.changed();
         true
     }
 
@@ -387,6 +412,7 @@ impl EditState {
         let current_column = chars_width(&self.chars[line_start..self.cursor]);
         let desired = *self.preferred_column.get_or_insert(current_column);
         self.cursor = next_start + index_for_width(&self.chars[next_start..next_end], desired);
+        self.changed();
         true
     }
 
@@ -420,6 +446,7 @@ impl EditState {
             self.history_index = None;
             self.draft.clear();
             self.preferred_column = None;
+            self.changed();
         }
     }
 }
@@ -430,16 +457,19 @@ struct ScrollState {
     offset: usize,
     previous_width: Option<usize>,
     previous_rows: usize,
+    revision: u64,
 }
 
 impl ScrollState {
     fn scroll_up(&mut self, amount: usize, total_rows: usize, body_height: usize) {
         let max_offset = total_rows.saturating_sub(body_height);
         self.offset = self.offset.saturating_add(amount).min(max_offset);
+        self.revision = self.revision.wrapping_add(1);
     }
 
     fn scroll_down(&mut self, amount: usize) {
         self.offset = self.offset.saturating_sub(amount);
+        self.revision = self.revision.wrapping_add(1);
     }
 
     fn page_up(&mut self, total_rows: usize, body_height: usize) {
@@ -517,6 +547,23 @@ const COMMAND_ITEMS: &[(&str, &str)] = &[
     ("/exit", "退出 genome-vr"),
 ];
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RenderSnapshot {
+    width: u16,
+    height: u16,
+    shared_revision: usize,
+    edit_revision: u64,
+    scroll_revision: u64,
+    content_revision: u64,
+    panel_revision: u64,
+    background_count: usize,
+    elapsed_seconds: u64,
+    tool_calls_used: usize,
+    model_elapsed_ms: Option<u64>,
+    model_total_tokens: u64,
+    queue_signature: (usize, Option<String>),
+}
+
 #[derive(Default)]
 struct ModelMetrics {
     requests: usize,
@@ -552,6 +599,10 @@ pub struct Tui {
     scroll: ScrollState,
     pending_submissions: VecDeque<String>,
     panel: Option<PanelState>,
+    content_revision: u64,
+    panel_revision: u64,
+    last_render: Option<RenderSnapshot>,
+    last_render_time: Option<Instant>,
 }
 
 impl Tui {
@@ -602,20 +653,31 @@ impl Tui {
             scroll: ScrollState::default(),
             pending_submissions: VecDeque::new(),
             panel: None,
+            content_revision: 0,
+            panel_revision: 0,
+            last_render: None,
+            last_render_time: None,
         })
+    }
+
+    fn mark_content_changed(&mut self) {
+        self.content_revision = self.content_revision.wrapping_add(1);
     }
 
     pub fn set_model(&mut self, model: &str) {
         self.model = model.to_owned();
+        self.mark_content_changed();
     }
 
     pub fn set_session(&mut self, session: &str) {
         self.session = session.to_owned();
+        self.mark_content_changed();
     }
 
     pub fn set_tools(&mut self, count: usize, max_tool_calls: usize) {
         self.tool_count = count;
         self.max_tool_calls = max_tool_calls;
+        self.mark_content_changed();
     }
 
     pub fn set_background_activity(&mut self, activity: Arc<AtomicUsize>) {
@@ -624,6 +686,7 @@ impl Tui {
 
     pub fn set_context_chars(&mut self, chars: usize) {
         self.context_chars = chars;
+        self.mark_content_changed();
     }
 
     pub fn set_status(&mut self, status: &str) {
@@ -778,6 +841,7 @@ impl Tui {
         self.last_turn_elapsed = Duration::from_millis(report.elapsed_ms);
         self.turn_started = None;
         self.set_status("空闲");
+        self.mark_content_changed();
     }
 
     pub fn user_prompt_text(&self) -> String {
@@ -798,6 +862,7 @@ impl Tui {
         self.turn_started = Some(Instant::now());
         self.last_turn_elapsed = Duration::ZERO;
         self.set_status("路由中");
+        self.mark_content_changed();
     }
 
     pub fn has_streamed_text(&self) -> bool {
@@ -820,6 +885,7 @@ impl Tui {
         self.current_text.push_str(text);
         self.streamed_text = true;
         self.set_status("流式回答中");
+        self.mark_content_changed();
         self.draw()
     }
 
@@ -841,6 +907,7 @@ impl Tui {
         if self.turn_started.is_none() {
             self.set_status("空闲");
         }
+        self.mark_content_changed();
         self.draw()
     }
 
@@ -991,6 +1058,7 @@ impl Tui {
                 kind: PanelKind::Queue,
                 selected: 0,
             });
+            self.panel_revision = self.panel_revision.wrapping_add(1);
             self.draw()?;
             return Ok(true);
         }
@@ -1088,9 +1156,11 @@ impl Tui {
         } else {
             self.panel = Some(PanelState { kind, selected: 0 });
         }
+        self.panel_revision = self.panel_revision.wrapping_add(1);
     }
 
     fn process_panel_key(&mut self, key: crossterm::event::KeyEvent) -> EditAction {
+        self.panel_revision = self.panel_revision.wrapping_add(1);
         let Some(panel) = self.panel.as_mut() else {
             return EditAction::None;
         };
@@ -1384,6 +1454,7 @@ impl Tui {
         while self.lines.len() > MAX_SCROLLBACK {
             self.lines.pop_front();
         }
+        self.mark_content_changed();
     }
 
     fn rendered_rows(&self, width: usize) -> Vec<(String, LineKind)> {
@@ -1403,6 +1474,35 @@ impl Tui {
             );
         }
         rows
+    }
+
+    fn render_snapshot(&self, width: u16, height: u16) -> RenderSnapshot {
+        let elapsed = self
+            .turn_started
+            .map(|started| started.elapsed())
+            .unwrap_or(self.last_turn_elapsed);
+        RenderSnapshot {
+            width,
+            height,
+            shared_revision: self.handle.revision(),
+            edit_revision: self.edit.revision,
+            scroll_revision: self.scroll.revision,
+            content_revision: self.content_revision,
+            panel_revision: self.panel_revision,
+            background_count: self
+                .background_activity
+                .as_ref()
+                .map(|count| count.load(Ordering::SeqCst))
+                .unwrap_or(0),
+            elapsed_seconds: elapsed.as_secs(),
+            tool_calls_used: self.tool_calls_used,
+            model_elapsed_ms: self.model_metrics.last_elapsed_ms,
+            model_total_tokens: self.model_metrics.total_tokens,
+            queue_signature: (
+                self.pending_submissions.len(),
+                self.pending_submissions.front().cloned(),
+            ),
+        }
     }
 
     fn draw_panel(&self, width: u16, height: u16) -> io::Result<()> {
@@ -1483,9 +1583,10 @@ impl Tui {
         let start_y = available_height.saturating_sub(panel_height) / 2;
         let start_x = width.saturating_sub(panel_width) / 2;
         for (index, (text, selected)) in rows.iter().enumerate() {
-            execute!(
+            queue!(
                 io::stdout(),
                 MoveTo(start_x, start_y + index as u16),
+                Clear(ClearType::CurrentLine),
                 SetForegroundColor(if *selected {
                     Color::Yellow
                 } else {
@@ -1542,9 +1643,30 @@ impl Tui {
             .map(|count| count.load(Ordering::SeqCst))
             .unwrap_or(0);
 
-        execute!(io::stdout(), Clear(ClearType::All), MoveTo(0, 0))?;
-        execute!(
+        let snapshot = self.render_snapshot(width, height);
+        if self.last_render.as_ref() == Some(&snapshot) {
+            return Ok(());
+        }
+        if self
+            .last_render_time
+            .is_some_and(|time| time.elapsed() < Duration::from_millis(16))
+        {
+            return Ok(());
+        }
+        let full_clear = self
+            .last_render
+            .as_ref()
+            .is_none_or(|previous| previous.width != width || previous.height != height);
+        self.last_render = Some(snapshot);
+        self.last_render_time = Some(Instant::now());
+
+        if full_clear {
+            queue!(io::stdout(), Clear(ClearType::All), MoveTo(0, 0))?;
+        }
+        queue!(
             io::stdout(),
+            MoveTo(0, 0),
+            Clear(ClearType::CurrentLine),
             SetForegroundColor(Color::Cyan),
             Print(fit(
                 &format!(
@@ -1557,9 +1679,10 @@ impl Tui {
         )?;
 
         for (index, (line, kind)) in rows.iter().skip(start).take(body_height).enumerate() {
-            execute!(
+            queue!(
                 io::stdout(),
                 MoveTo(0, (index + 1) as u16),
+                Clear(ClearType::CurrentLine),
                 SetForegroundColor(kind.color()),
                 Print(fit(line, width)),
                 ResetColor
@@ -1594,22 +1717,26 @@ impl Tui {
         } else {
             "F1 命令 · F2 状态 · F4 队列 · Alt+Enter 换行".to_owned()
         };
-        execute!(
+        queue!(
             io::stdout(),
             MoveTo(0, separator_row),
+            Clear(ClearType::CurrentLine),
             SetForegroundColor(Color::DarkGrey),
             Print("─".repeat(width as usize)),
             MoveTo(0, height - 2),
+            Clear(ClearType::CurrentLine),
             Print(fit(&format!("─ {navigation}"), width)),
             MoveTo(0, height - 1),
+            Clear(ClearType::CurrentLine),
             Print(fit(&status, width)),
             ResetColor
         )?;
 
         for (index, row) in input.rows.iter().enumerate() {
-            execute!(
+            queue!(
                 io::stdout(),
                 MoveTo(0, input_start + index as u16),
+                Clear(ClearType::CurrentLine),
                 SetForegroundColor(Color::Cyan),
                 Print(row),
                 ResetColor
@@ -1619,7 +1746,7 @@ impl Tui {
         self.draw_panel(width, height)?;
 
         let cursor_column = input.cursor_column.min(text_width.saturating_sub(1));
-        execute!(
+        queue!(
             io::stdout(),
             MoveTo(cursor_column as u16, input_start + input.cursor_row as u16)
         )?;
@@ -2355,6 +2482,61 @@ mod tests {
         assert!(tui.pending_submissions.is_empty());
         assert_eq!(tui.queue_report(), "输入队列为空。");
         Ok(())
+    }
+
+    #[test]
+    fn render_snapshot_tracks_real_state_changes() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let input = Input::open(&directory.path().join("history.txt"))?;
+        let mut tui = Tui::new(input, TuiHandle::new(false))?;
+        let baseline = tui.render_snapshot(80, 24);
+        assert_eq!(baseline, tui.render_snapshot(80, 24));
+
+        tui.edit.insert('x');
+        assert!(tui.render_snapshot(80, 24).edit_revision > baseline.edit_revision);
+        tui.handle.set_status("执行中");
+        assert!(tui.render_snapshot(80, 24).shared_revision > baseline.shared_revision);
+
+        let activity = Arc::new(AtomicUsize::new(0));
+        tui.set_background_activity(Arc::clone(&activity));
+        activity.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(tui.render_snapshot(80, 24).background_count, 1);
+
+        tui.handle_event(StreamEvent::ToolStarted {
+            name: "read_file".to_owned(),
+            used: 3,
+        })?;
+        assert_eq!(tui.render_snapshot(80, 24).tool_calls_used, 3);
+        tui.handle_event(StreamEvent::ModelFinished {
+            elapsed_ms: 42,
+            usage: Some(TokenUsage {
+                prompt_tokens: 5,
+                completion_tokens: 2,
+                total_tokens: 7,
+            }),
+        })?;
+        let snapshot = tui.render_snapshot(80, 24);
+        assert_eq!(snapshot.model_elapsed_ms, Some(42));
+        assert_eq!(snapshot.model_total_tokens, 7);
+
+        tui.pending_submissions.push_back("下一条".to_owned());
+        assert_ne!(
+            snapshot.queue_signature,
+            tui.render_snapshot(80, 24).queue_signature
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn no_op_edits_do_not_advance_revision() {
+        let mut edit = EditState::default();
+        let revision = edit.revision;
+        edit.backspace();
+        edit.move_up();
+        edit.move_down();
+        edit.previous();
+        edit.next();
+        assert_eq!(edit.revision, revision);
     }
 
     #[test]
