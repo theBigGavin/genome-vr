@@ -182,33 +182,33 @@ impl Config {
 
         let raw: RawConfig =
             toml::from_str(&text).with_context(|| format!("无法解析配置文件：{path}"))?;
-        let (base_url, api_key, model_name, max_tokens, max_steps, max_tool_calls) =
-            match raw.model {
-                Some(ModelField::Name(model)) => (
-                    raw.connection.base_url,
-                    raw.connection.api_key,
-                    Some(model),
-                    raw.limits.max_tokens,
-                    raw.limits.max_steps,
-                    raw.limits.max_tool_calls,
-                ),
-                Some(ModelField::Section(section)) => (
-                    section.base_url.or(raw.connection.base_url),
-                    section.api_key.or(raw.connection.api_key),
-                    section.model,
-                    section.max_tokens.or(raw.limits.max_tokens),
-                    section.max_steps.or(raw.limits.max_steps),
-                    section.max_tool_calls.or(raw.limits.max_tool_calls),
-                ),
-                None => (
-                    raw.connection.base_url,
-                    raw.connection.api_key,
-                    None,
-                    raw.limits.max_tokens,
-                    raw.limits.max_steps,
-                    raw.limits.max_tool_calls,
-                ),
-            };
+        let (base_url, api_key, model_name, max_tokens, max_steps, max_tool_calls) = match raw.model
+        {
+            Some(ModelField::Name(model)) => (
+                raw.connection.base_url,
+                raw.connection.api_key,
+                Some(model),
+                raw.limits.max_tokens,
+                raw.limits.max_steps,
+                raw.limits.max_tool_calls,
+            ),
+            Some(ModelField::Section(section)) => (
+                section.base_url.or(raw.connection.base_url),
+                section.api_key.or(raw.connection.api_key),
+                section.model,
+                section.max_tokens.or(raw.limits.max_tokens),
+                section.max_steps.or(raw.limits.max_steps),
+                section.max_tool_calls.or(raw.limits.max_tool_calls),
+            ),
+            None => (
+                raw.connection.base_url,
+                raw.connection.api_key,
+                None,
+                raw.limits.max_tokens,
+                raw.limits.max_steps,
+                raw.limits.max_tool_calls,
+            ),
+        };
         let config = Self {
             base_url: base_url.context("缺少模型服务 base_url")?,
             api_key: api_key.context("缺少模型服务 api_key")?,

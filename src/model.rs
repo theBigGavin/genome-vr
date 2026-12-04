@@ -101,10 +101,25 @@ pub struct AssistantMessage {
     pub tool_calls: Option<Vec<ToolCall>>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct ToolCall {
     pub id: String,
     pub function: FunctionCall,
+}
+
+impl Serialize for ToolCall {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+
+        let mut state = serializer.serialize_struct("ToolCall", 3)?;
+        state.serialize_field("id", &self.id)?;
+        state.serialize_field("type", "function")?;
+        state.serialize_field("function", &self.function)?;
+        state.end()
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -796,6 +811,29 @@ mod tests {
         assert_eq!(value["tool_call_id"], "call_123");
         assert_eq!(value["content"], "file content");
         assert!(value.get("tool_calls").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn history_tool_call_includes_function_type() -> anyhow::Result<()> {
+        let message = Message {
+            role: "assistant".to_owned(),
+            content: None,
+            tool_calls: Some(vec![ToolCall {
+                id: "call_123".to_owned(),
+                function: FunctionCall {
+                    name: "read_file".to_owned(),
+                    arguments: r#"{"path":"Cargo.toml"}"#.to_owned(),
+                },
+            }]),
+            tool_call_id: None,
+        };
+
+        let value = serde_json::to_value(message)?;
+        let call = &value["tool_calls"][0];
+        assert_eq!(call["id"], "call_123");
+        assert_eq!(call["type"], "function");
+        assert_eq!(call["function"]["name"], "read_file");
         Ok(())
     }
 
