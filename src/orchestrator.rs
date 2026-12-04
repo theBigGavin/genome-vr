@@ -12,6 +12,7 @@ use crate::{
     agent::{AgentLimits, run_agent_with_context_and_stream_events, runtime_time_message},
     background::{BackgroundEvent, BackgroundManager, BackgroundRunner},
     discussion::{ProposalAction, ProposalRecord},
+    lane::LaneExecutionLocks,
     model::{ExecutionStage, Message, ModelProvider, StreamEvent},
     skill::SkillRegistry,
     tool::{ToolContext, ToolRegistry},
@@ -58,6 +59,7 @@ pub struct Orchestrator<P: ModelProvider> {
     tools: Arc<ToolRegistry>,
     limits: AgentLimits,
     skills: Option<Arc<SkillRegistry>>,
+    lane_locks: LaneExecutionLocks,
     background: Option<Box<dyn BackgroundRunner>>,
 }
 
@@ -73,6 +75,7 @@ impl<P: ModelProvider> Orchestrator<P> {
             tools,
             limits: AgentLimits::default(),
             skills: None,
+            lane_locks: LaneExecutionLocks::default(),
             background: None,
         }
     }
@@ -90,6 +93,11 @@ impl<P: ModelProvider> Orchestrator<P> {
 
     pub fn with_skill_registry(mut self, skills: Arc<SkillRegistry>) -> Self {
         self.skills = Some(skills);
+        self
+    }
+
+    pub fn with_lane_locks(mut self, locks: LaneExecutionLocks) -> Self {
+        self.lane_locks = locks;
         self
     }
 
@@ -111,7 +119,9 @@ impl<P: ModelProvider> Orchestrator<P> {
         P: Clone + Send + 'static,
     {
         let mut manager =
-            BackgroundManager::new(self.provider.clone(), &self.store, Arc::clone(&self.tools));
+            BackgroundManager::new(self.provider.clone(), &self.store, Arc::clone(&self.tools))
+                .with_limits(self.limits)
+                .with_lane_locks(self.lane_locks.clone());
         if let Some(skills) = &self.skills {
             manager = manager.with_skills(Arc::clone(skills));
         }
@@ -553,57 +563,55 @@ impl<P: ModelProvider> Orchestrator<P> {
             .map(|note| note.content.as_str())
             .context("提案缺少原始用户输入")?;
 
-        let (lane_id, answer) = match proposal.action {
+        let (lane_id, answer, work_item) = match proposal.action {
             ProposalAction::NewLane => {
                 let lane = self.store.create_lane(&discussion.topic)?;
-                let answer = self.execute_lane(&lane.id, input, on_event).await?;
-                (lane.id, answer)
+                let (answer, work_item) = self.execute_lane(&lane.id, input, on_event).await?;
+                (lane.id, answer, work_item)
             }
             ProposalAction::ContinueLane => {
                 let lane_id = proposal
                     .target_lane_id
                     .clone()
                     .context("继续提案缺少目标 Lane")?;
-                let answer = self.execute_lane(&lane_id, input, on_event).await?;
-                (lane_id, answer)
+                let (answer, work_item) = self.execute_lane(&lane_id, input, on_event).await?;
+                (lane_id, answer, work_item)
             }
         };
 
-        if let Some(work_item) = self.store.lane_work_items(&lane_id)?.last() {
-            let evidence = self.store.evidence_for_work_item(&work_item.id)?;
-            let mut facts = vec![
-                format!(
-                    "工作单 {} 状态：{}",
-                    work_item.id,
-                    work_item.status.as_str()
-                ),
-                format!("执行结果：{answer}"),
-            ];
-            facts.extend(
-                evidence.iter().map(|record| {
-                    format!("证据：{}（{}）", record.description, record.content_hash)
-                }),
-            );
-            let skills_used = self.store.work_item_skills(&work_item.id)?;
-            if !skills_used.is_empty() {
-                facts.push(format!("使用 Skill：{}", skills_used.join("、")));
-            }
-
-            self.store.add_structured_note(
-                &discussion.id,
-                crate::discussion::NewNote {
-                    kind: crate::discussion::NoteKind::ExecutionSummary,
-                    title: "执行结果与证据".to_owned(),
-                    facts,
-                    content: answer.clone(),
-                    sources: vec![
-                        format!("work_item:{}", work_item.id),
-                        format!("lane:{lane_id}"),
-                    ],
-                    open_questions: Vec::new(),
-                },
-            )?;
+        let evidence = self.store.evidence_for_work_item(&work_item.id)?;
+        let mut facts = vec![
+            format!(
+                "工作单 {} 状态：{}",
+                work_item.id,
+                work_item.status.as_str()
+            ),
+            format!("执行结果：{answer}"),
+        ];
+        facts.extend(
+            evidence
+                .iter()
+                .map(|record| format!("证据：{}（{}）", record.description, record.content_hash)),
+        );
+        let skills_used = self.store.work_item_skills(&work_item.id)?;
+        if !skills_used.is_empty() {
+            facts.push(format!("使用 Skill：{}", skills_used.join("、")));
         }
+
+        self.store.add_structured_note(
+            &discussion.id,
+            crate::discussion::NewNote {
+                kind: crate::discussion::NoteKind::ExecutionSummary,
+                title: "执行结果与证据".to_owned(),
+                facts,
+                content: answer.clone(),
+                sources: vec![
+                    format!("work_item:{}", work_item.id),
+                    format!("lane:{lane_id}"),
+                ],
+                open_questions: Vec::new(),
+            },
+        )?;
 
         let summary = format!(
             "提案 {} 已确认并执行。结果摘要：{}",
@@ -723,7 +731,8 @@ impl<P: ModelProvider> Orchestrator<P> {
         lane_id: &str,
         input: &str,
         on_event: &mut dyn FnMut(StreamEvent),
-    ) -> anyhow::Result<String> {
+    ) -> anyhow::Result<(String, WorkItem)> {
+        let _execution = self.lane_locks.lock(lane_id).await;
         let objective = self
             .store
             .list_lanes()?
@@ -879,7 +888,8 @@ impl<P: ModelProvider> Orchestrator<P> {
             warn!(error = %format!("{error:#}"), "Lane 摘要更新失败");
         }
 
-        Ok(final_answer)
+        let work_item = self.store.work_item(&work_item.id)?;
+        Ok((final_answer, work_item))
     }
 
     async fn verify_lane_result(
@@ -1006,11 +1016,14 @@ fn repair_unanswered_tool_calls(messages: &mut Vec<Message>, failure: &str) {
 fn start_work_item(store: &mut WorkStore, lane_id: &str, input: &str) -> anyhow::Result<WorkItem> {
     let item =
         store.create_work_item(lane_id, "agent_turn", serde_json::json!({"input": input}))?;
-    store.transition_work_item(&item.id, item.version, WorkStatus::Ready)?;
+    let ready = store.transition_work_item(&item.id, item.version, WorkStatus::Ready)?;
 
-    let claimed = store
-        .claim_next("lane-executor", std::time::Duration::from_secs(300))?
-        .context("Lane 工作单无法领取")?;
+    let claimed = store.claim_work_item(
+        &ready.id,
+        ready.version,
+        "lane-executor",
+        std::time::Duration::from_secs(300),
+    )?;
 
     debug!(
         work_item_id = %claimed.id,
@@ -1274,6 +1287,27 @@ mod tests {
                 4 => Ok(text_message("已按 Skill 完成审查")),
                 _ => panic!("Skill 测试不应产生额外模型请求"),
             }
+        }
+    }
+
+    struct GatedProvider {
+        started: Arc<tokio::sync::Notify>,
+        started_count: Arc<AtomicUsize>,
+        release: Arc<tokio::sync::Notify>,
+        answer: &'static str,
+    }
+
+    impl ModelProvider for GatedProvider {
+        async fn complete(
+            &mut self,
+            _messages: &[Message],
+            _tools: &[ToolDefinition],
+        ) -> anyhow::Result<AssistantMessage> {
+            self.started_count
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.started.notify_one();
+            self.release.notified().await;
+            Ok(text_message(self.answer))
         }
     }
 
@@ -1919,6 +1953,83 @@ mod tests {
             vec!["code-review"]
         );
         assert_eq!(orchestrator.provider.calls, 4);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn same_lane_executions_are_serialized_across_database_connections() -> anyhow::Result<()>
+    {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("work.db");
+        let lane = WorkStore::open(&path)?.create_lane("同 Lane 并发测试")?;
+        let locks = LaneExecutionLocks::default();
+        let first_started = Arc::new(tokio::sync::Notify::new());
+        let first_release = Arc::new(tokio::sync::Notify::new());
+        let second_started = Arc::new(tokio::sync::Notify::new());
+        let second_started_count = Arc::new(AtomicUsize::new(0));
+        let second_release = Arc::new(tokio::sync::Notify::new());
+        let mut first = Orchestrator::new(
+            GatedProvider {
+                started: Arc::clone(&first_started),
+                started_count: Arc::new(AtomicUsize::new(0)),
+                release: Arc::clone(&first_release),
+                answer: "第一轮完成",
+            },
+            WorkStore::open(&path)?,
+        )
+        .with_lane_locks(locks.clone());
+        let mut second = Orchestrator::new(
+            GatedProvider {
+                started: Arc::clone(&second_started),
+                started_count: Arc::clone(&second_started_count),
+                release: Arc::clone(&second_release),
+                answer: "第二轮完成",
+            },
+            WorkStore::open(&path)?,
+        )
+        .with_lane_locks(locks);
+        let lane_id = lane.id.clone();
+
+        let task = async move {
+            let first_lane = lane_id.clone();
+            let mut first_events = |_| {};
+            let mut second_events = |_| {};
+            let first = first.execute_lane(&first_lane, "第一轮", &mut first_events);
+            let second = second.execute_lane(&lane_id, "第二轮", &mut second_events);
+            tokio::join!(first, second)
+        };
+        tokio::pin!(task);
+        tokio::select! {
+            _ = first_started.notified() => {
+                assert_eq!(second_started_count.load(std::sync::atomic::Ordering::SeqCst), 0);
+                first_release.notify_one();
+                second_release.notify_one();
+            }
+            _ = &mut task => panic!("第一轮未释放前任务不应全部结束"),
+        }
+        let (first, second) = task.await;
+        first?;
+        second?;
+
+        let messages = WorkStore::open(&path)?.lane_messages(&lane.id)?;
+        let timeline = messages
+            .iter()
+            .map(|message| {
+                (
+                    message.role.as_str(),
+                    message.content.as_deref().unwrap_or_default(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            timeline,
+            vec![
+                ("user", "第一轮"),
+                ("assistant", "第一轮完成"),
+                ("user", "第二轮"),
+                ("assistant", "第二轮完成"),
+            ]
+        );
         Ok(())
     }
 }

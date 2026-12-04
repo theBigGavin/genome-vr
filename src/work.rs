@@ -319,12 +319,16 @@ impl WorkStore {
             );
         }
 
-        self.connection.execute(
+        let changed = self.connection.execute(
             "UPDATE work_items
              SET status = ?3, version = version + 1, updated_at = ?4
              WHERE id = ?1 AND version = ?2",
             params![id, expected_version, next.as_str(), Utc::now().to_rfc3339()],
         )?;
+
+        if changed != 1 {
+            bail!("工作单状态迁移时发生版本冲突：预期版本 {expected_version}");
+        }
 
         debug!(
             work_item_id = id,
@@ -385,6 +389,50 @@ impl WorkStore {
         );
 
         Ok(Some(item))
+    }
+
+    /// 按 ID 和预期版本原子领取指定的 Ready 工作单，并写入执行租约。
+    pub fn claim_work_item(
+        &mut self,
+        id: &str,
+        expected_version: u64,
+        worker_id: &str,
+        lease: Duration,
+    ) -> anyhow::Result<WorkItem> {
+        let transaction = self.transaction_with_immediate()?;
+        let now = Utc::now();
+        let expires = now + lease;
+        let changed = transaction.execute(
+            "UPDATE work_items
+             SET status = 'running', assigned_worker = ?3, lease_expires_at = ?4,
+                 attempt = attempt + 1, version = version + 1, updated_at = ?5
+             WHERE id = ?1 AND version = ?2 AND status = 'ready'",
+            params![
+                id,
+                expected_version,
+                worker_id,
+                expires.to_rfc3339(),
+                now.to_rfc3339()
+            ],
+        )?;
+
+        if changed != 1 {
+            bail!("工作单领取冲突：{id} 不存在、不是 Ready 或版本不是 {expected_version}");
+        }
+
+        let item = query_work_item(&transaction, id)?.expect("刚更新的工作单必须存在");
+        transaction.commit()?;
+
+        debug!(
+            work_item_id = %item.id,
+            lane_id = %item.lane_id,
+            worker_id,
+            attempt = item.attempt,
+            lease_expires_at = %expires.to_rfc3339(),
+            "Worker 已领取指定工作单"
+        );
+
+        Ok(item)
     }
 
     pub fn complete_work_item(
@@ -996,6 +1044,153 @@ mod tests {
         assert_eq!(recovered.status, WorkStatus::Ready);
         assert_eq!(recovered.attempt, 1);
         assert!(recovered.assigned_worker.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_connections_can_claim_target_work_item_only_once() -> anyhow::Result<()> {
+        use std::sync::{Arc, Barrier};
+
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("work.db");
+        let store = WorkStore::open(&path)?;
+        let lane = store.create_lane("测试指定工作单并发领取")?;
+        let item = store.create_work_item(&lane.id, "test", Value::Null)?;
+        let ready = store.transition_work_item(&item.id, item.version, WorkStatus::Ready)?;
+        let barrier = Arc::new(Barrier::new(2));
+
+        let mut first = WorkStore::open(&path)?;
+        let mut second = WorkStore::open(&path)?;
+        first.connection.busy_timeout(Duration::from_secs(5))?;
+        second.connection.busy_timeout(Duration::from_secs(5))?;
+
+        let first_barrier = Arc::clone(&barrier);
+        let first_id = ready.id.clone();
+        let first_handle = std::thread::spawn(move || -> anyhow::Result<WorkItem> {
+            first_barrier.wait();
+            first.claim_work_item(
+                &first_id,
+                ready.version,
+                "worker-a",
+                Duration::from_secs(30),
+            )
+        });
+        let second_barrier = Arc::clone(&barrier);
+        let second_id = ready.id.clone();
+        let second_handle = std::thread::spawn(move || -> anyhow::Result<WorkItem> {
+            second_barrier.wait();
+            second.claim_work_item(
+                &second_id,
+                ready.version,
+                "worker-b",
+                Duration::from_secs(30),
+            )
+        });
+
+        let results = [
+            first_handle.join().expect("第一个领取线程不应崩溃"),
+            second_handle.join().expect("第二个领取线程不应崩溃"),
+        ];
+        assert_eq!(
+            results.iter().filter(|result| result.is_ok()).count(),
+            1,
+            "同一工作单只能有一个领取成功：{results:?}"
+        );
+
+        let claimed = store.work_item(&ready.id)?;
+        assert_eq!(claimed.status, WorkStatus::Running);
+        assert_eq!(claimed.version, ready.version + 1);
+        assert_eq!(claimed.attempt, 1);
+        assert!(matches!(
+            claimed.assigned_worker.as_deref(),
+            Some("worker-a" | "worker-b")
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_connections_can_claim_different_work_items() -> anyhow::Result<()> {
+        use std::sync::{Arc, Barrier};
+
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("work.db");
+        let store = WorkStore::open(&path)?;
+        let lane = store.create_lane("测试不同工作单并发领取")?;
+        let first = store.create_work_item(&lane.id, "test", Value::Null)?;
+        let second = store.create_work_item(&lane.id, "test", Value::Null)?;
+        let first = store.transition_work_item(&first.id, first.version, WorkStatus::Ready)?;
+        let second = store.transition_work_item(&second.id, second.version, WorkStatus::Ready)?;
+        let barrier = Arc::new(Barrier::new(2));
+
+        let mut first_store = WorkStore::open(&path)?;
+        let mut second_store = WorkStore::open(&path)?;
+        first_store
+            .connection
+            .busy_timeout(Duration::from_secs(5))?;
+        second_store
+            .connection
+            .busy_timeout(Duration::from_secs(5))?;
+
+        let first_barrier = Arc::clone(&barrier);
+        let first_handle = std::thread::spawn(move || -> anyhow::Result<WorkItem> {
+            first_barrier.wait();
+            first_store.claim_work_item(
+                &first.id,
+                first.version,
+                "worker-a",
+                Duration::from_secs(30),
+            )
+        });
+        let second_barrier = Arc::clone(&barrier);
+        let second_handle = std::thread::spawn(move || -> anyhow::Result<WorkItem> {
+            second_barrier.wait();
+            second_store.claim_work_item(
+                &second.id,
+                second.version,
+                "worker-b",
+                Duration::from_secs(30),
+            )
+        });
+
+        let first = first_handle.join().expect("第一个领取线程不应崩溃")?;
+        let second = second_handle.join().expect("第二个领取线程不应崩溃")?;
+        assert_eq!(first.status, WorkStatus::Running);
+        assert_eq!(second.status, WorkStatus::Running);
+        assert_ne!(first.id, second.id);
+        assert_eq!(first.assigned_worker.as_deref(), Some("worker-a"));
+        assert_eq!(second.assigned_worker.as_deref(), Some("worker-b"));
+        Ok(())
+    }
+
+    #[test]
+    fn stale_versions_reject_claims_and_transitions() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut store = WorkStore::open(&directory.path().join("work.db"))?;
+        let lane = store.create_lane("测试过期版本冲突")?;
+        let item = store.create_work_item(&lane.id, "test", Value::Null)?;
+        let ready = store.transition_work_item(&item.id, item.version, WorkStatus::Ready)?;
+        let stale_version = ready.version - 1;
+
+        let claim_error = store
+            .claim_work_item(
+                &ready.id,
+                stale_version,
+                "worker-a",
+                Duration::from_secs(30),
+            )
+            .expect_err("过期版本不应领取成功");
+        assert!(claim_error.to_string().contains("工作单领取冲突"));
+
+        let transition_error = store
+            .transition_work_item(&ready.id, stale_version, WorkStatus::Running)
+            .expect_err("过期版本不应迁移成功");
+        assert!(transition_error.to_string().contains("版本冲突"));
+
+        let unchanged = store.work_item(&ready.id)?;
+        assert_eq!(unchanged.status, WorkStatus::Ready);
+        assert_eq!(unchanged.version, ready.version);
+        assert_eq!(unchanged.attempt, 0);
+        assert!(unchanged.assigned_worker.is_none());
         Ok(())
     }
 

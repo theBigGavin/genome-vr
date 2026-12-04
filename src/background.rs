@@ -10,7 +10,9 @@ use std::{
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 use crate::{
+    agent::AgentLimits,
     discussion::ProposalRecord,
+    lane::LaneExecutionLocks,
     model::{ExecutionReport, ModelProvider, StreamEvent},
     orchestrator::{Orchestrator, OrchestratorResult},
     skill::SkillRegistry,
@@ -48,7 +50,9 @@ pub struct BackgroundManager<P: ModelProvider + Clone + Send + 'static> {
     provider: P,
     work_db: PathBuf,
     tools: Arc<ToolRegistry>,
+    limits: AgentLimits,
     skills: Option<Arc<SkillRegistry>>,
+    lane_locks: LaneExecutionLocks,
     sender: UnboundedSender<BackgroundEvent>,
     receiver: Option<UnboundedReceiver<BackgroundEvent>>,
     active: Arc<AtomicUsize>,
@@ -69,15 +73,27 @@ impl<P: ModelProvider + Clone + Send + 'static> BackgroundManager<P> {
             provider,
             work_db: store.path().to_path_buf(),
             tools,
+            limits: AgentLimits::default(),
             skills: None,
+            lane_locks: LaneExecutionLocks::default(),
             sender,
             receiver: Some(receiver),
             active: Arc::new(AtomicUsize::new(0)),
         }
     }
 
+    pub fn with_limits(mut self, limits: AgentLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
     pub fn with_skills(mut self, skills: Arc<SkillRegistry>) -> Self {
         self.skills = Some(skills);
+        self
+    }
+
+    pub fn with_lane_locks(mut self, locks: LaneExecutionLocks) -> Self {
+        self.lane_locks = locks;
         self
     }
 
@@ -90,7 +106,9 @@ impl<P: ModelProvider + Clone + Send + 'static> BackgroundManager<P> {
         let provider = self.provider.clone();
         let work_db = self.work_db.clone();
         let tools = Arc::clone(&self.tools);
+        let limits = self.limits;
         let skills = self.skills.clone();
+        let lane_locks = self.lane_locks.clone();
         let sender = self.sender.clone();
         let session_path = work_db.clone();
         let proposal_id = proposal.id.clone();
@@ -122,10 +140,12 @@ impl<P: ModelProvider + Clone + Send + 'static> BackgroundManager<P> {
                     let result = async {
                         let store = WorkStore::open(&work_db)
                             .map_err(|error| format!("无法打开后台工作库：{error:#}"))?;
-                        let mut orchestrator = Orchestrator::with_tools(provider, store, tools);
+                        let mut orchestrator =
+                            Orchestrator::with_limits(provider, store, tools, limits);
                         if let Some(skills) = skills {
                             orchestrator = orchestrator.with_skill_registry(skills);
                         }
+                        orchestrator = orchestrator.with_lane_locks(lane_locks);
                         let progress_sender = sender.clone();
                         let progress_session = session_path.clone();
                         orchestrator
@@ -338,6 +358,94 @@ mod tests {
         assert!(report.execution_id.is_some());
         assert_eq!(report.tool_calls.len(), 1);
         assert_eq!(report.tool_calls[0].name, "read_file");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn background_lane_enforces_configured_tool_limit() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = WorkStore::open(&directory.path().join("work.db"))?;
+        let discussion = store.create_discussion("后台工具上限")?;
+        store.add_structured_note(
+            &discussion.id,
+            crate::discussion::NewNote {
+                kind: crate::discussion::NoteKind::UserInput,
+                title: "原始用户目标".to_owned(),
+                facts: Vec::new(),
+                content: "连续读取两次项目配置".to_owned(),
+                sources: vec!["user_input".to_owned()],
+                open_questions: Vec::new(),
+            },
+        )?;
+        let proposal = store.create_proposal(
+            &discussion.id,
+            crate::discussion::ProposalAction::NewLane,
+            None,
+            "unspecified",
+            None,
+        )?;
+        store.confirm_proposal(&proposal.id, &proposal.content_hash)?;
+
+        let tool_reply = |id: &str| AssistantMessage {
+            content: None,
+            tool_calls: Some(vec![ToolCall {
+                id: id.to_owned(),
+                function: FunctionCall {
+                    name: "read_file".to_owned(),
+                    arguments: r#"{"path":"Cargo.toml"}"#.to_owned(),
+                },
+            }]),
+        };
+        let provider = SlowProvider {
+            replies: Arc::new(Mutex::new(VecDeque::from([
+                tool_reply("background_first"),
+                tool_reply("background_over_limit"),
+            ]))),
+        };
+        let mut registry = ToolRegistry::new();
+        registry.register(ReadFileTool)?;
+        let mut manager =
+            BackgroundManager::new(provider, &store, Arc::new(registry)).with_limits(AgentLimits {
+                max_tool_calls: 1,
+                ..AgentLimits::default()
+            });
+        let mut receiver = manager.take_receiver().expect("应提供后台事件接收器");
+
+        let immediate = manager.spawn(proposal)?;
+        assert!(immediate.answer.contains("后台执行"));
+        let (finished, progress) = tokio::time::timeout(Duration::from_secs(2), async {
+            let mut finished = None;
+            let mut progress = Vec::new();
+            while finished.is_none() {
+                match receiver.recv().await {
+                    Some(BackgroundEvent::Progress { event, .. }) => progress.push(event),
+                    Some(BackgroundEvent::Finished(event)) => finished = Some(event),
+                    None => break,
+                }
+            }
+            (finished, progress)
+        })
+        .await?;
+
+        let error = finished
+            .expect("应收到后台完成事件")
+            .result
+            .expect_err("第二次工具调用应被上限阻止");
+        assert!(error.contains("工具调用次数超过限制：1 / 1"), "{error}");
+        let successful_tool_calls = progress
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    StreamEvent::ToolFinished {
+                        name,
+                        outcome: ToolOutcome::Succeeded,
+                        ..
+                    } if name == "read_file"
+                )
+            })
+            .count();
+        assert_eq!(successful_tool_calls, 1);
         Ok(())
     }
 }
