@@ -487,6 +487,12 @@ pub enum TuiControl {
     Cancel,
 }
 
+enum EditAction {
+    None,
+    Submit(String),
+    Exit,
+}
+
 #[derive(Default)]
 struct ModelMetrics {
     requests: usize,
@@ -520,7 +526,7 @@ pub struct Tui {
     input: Input,
     edit: EditState,
     scroll: ScrollState,
-    pending_events: VecDeque<Event>,
+    pending_submissions: VecDeque<String>,
 }
 
 impl Tui {
@@ -569,7 +575,7 @@ impl Tui {
                 ..EditState::default()
             },
             scroll: ScrollState::default(),
-            pending_events: VecDeque::new(),
+            pending_submissions: VecDeque::new(),
         })
     }
 
@@ -961,20 +967,16 @@ impl Tui {
             {
                 (TuiControl::Cancel, false)
             }
-            Event::Key(key) if key.kind == KeyEventKind::Press => match key.code {
-                KeyCode::PageUp => {
-                    self.page_up();
-                    (TuiControl::None, true)
+            Event::Key(key) if key.kind == KeyEventKind::Press => {
+                if let EditAction::Submit(text) = self.process_edit_key(key) {
+                    self.pending_submissions.push_back(text);
                 }
-                KeyCode::PageDown => {
-                    self.page_down();
-                    (TuiControl::None, true)
-                }
-                _ => {
-                    self.pending_events.push_back(Event::Key(key));
-                    (TuiControl::None, false)
-                }
-            },
+                (TuiControl::None, true)
+            }
+            Event::Paste(text) => {
+                self.edit.insert_str(&text);
+                (TuiControl::None, true)
+            }
             Event::Mouse(mouse) => match mouse.kind {
                 MouseEventKind::ScrollUp => {
                     self.scroll_up_lines(3);
@@ -987,11 +989,109 @@ impl Tui {
                 _ => (TuiControl::None, false),
             },
             Event::Resize(_, _) => (TuiControl::None, true),
-            other => {
-                self.pending_events.push_back(other);
-                (TuiControl::None, false)
+            _ => (TuiControl::None, false),
+        }
+    }
+
+    fn process_edit_key(&mut self, key: crossterm::event::KeyEvent) -> EditAction {
+        if key.kind != KeyEventKind::Press {
+            return EditAction::None;
+        }
+        match key.code {
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => EditAction::Exit,
+            KeyCode::Char('j') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.edit.insert('\n');
+                EditAction::None
+            }
+            KeyCode::Char('d')
+                if key.modifiers.contains(KeyModifiers::CONTROL) && self.edit.chars.is_empty() =>
+            {
+                EditAction::Exit
+            }
+            KeyCode::Enter
+                if key
+                    .modifiers
+                    .intersects(KeyModifiers::ALT | KeyModifiers::SHIFT) =>
+            {
+                self.edit.insert('\n');
+                EditAction::None
+            }
+            KeyCode::Enter => {
+                let text = self.edit.text();
+                self.edit.clear();
+                EditAction::Submit(text)
+            }
+            KeyCode::Backspace => {
+                self.edit.backspace();
+                EditAction::None
+            }
+            KeyCode::Delete => {
+                self.edit.delete();
+                EditAction::None
+            }
+            KeyCode::Left => {
+                self.edit.move_left();
+                EditAction::None
+            }
+            KeyCode::Right => {
+                self.edit.move_right();
+                EditAction::None
+            }
+            KeyCode::Home => {
+                self.edit.move_home();
+                EditAction::None
+            }
+            KeyCode::End => {
+                self.edit.move_end();
+                EditAction::None
+            }
+            KeyCode::Up => {
+                if !self.edit.move_up() {
+                    self.edit.previous();
+                }
+                EditAction::None
+            }
+            KeyCode::Down => {
+                if !self.edit.move_down() {
+                    self.edit.next();
+                }
+                EditAction::None
+            }
+            KeyCode::PageUp => {
+                self.page_up();
+                EditAction::None
+            }
+            KeyCode::PageDown => {
+                self.page_down();
+                EditAction::None
+            }
+            KeyCode::Esc => EditAction::Exit,
+            KeyCode::Char('\n') => {
+                self.edit.insert('\n');
+                EditAction::None
+            }
+            KeyCode::Char(character)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                    && !character.is_control() =>
+            {
+                self.edit.insert(character);
+                EditAction::None
+            }
+            _ => EditAction::None,
+        }
+    }
+
+    fn submit_text(&mut self, text: String) -> anyhow::Result<TuiInput> {
+        if !text.trim().is_empty() {
+            self.input.record(&text)?;
+            if self.edit.history.last() != Some(&text) {
+                self.edit.history.push(text.clone());
             }
         }
+        self.push_output(&format!("你> {text}"), LineKind::User);
+        Ok(TuiInput::Line(text))
     }
 
     /// 在输入编辑期间也处理后台完成事件，避免后台结果等待用户回车。
@@ -1007,6 +1107,10 @@ impl Tui {
             });
         }
 
+        if let Some(text) = self.pending_submissions.pop_front() {
+            return self.submit_text(text);
+        }
+
         loop {
             self.draw()?;
 
@@ -1014,9 +1118,7 @@ impl Tui {
                 return Ok(TuiInput::Background(event));
             }
 
-            let next_event = if let Some(event) = self.pending_events.pop_front() {
-                Some(event)
-            } else if event::poll(Duration::from_millis(50))? {
+            let next_event = if event::poll(Duration::from_millis(50))? {
                 Some(event::read()?)
             } else {
                 None
@@ -1040,91 +1142,44 @@ impl Tui {
                 }
                 _ => continue,
             };
-            if key.kind != KeyEventKind::Press {
-                continue;
-            }
 
-            match key.code {
-                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    return Ok(TuiInput::Exit);
-                }
-                KeyCode::Char('j') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    self.edit.insert('\n');
-                }
-                KeyCode::Char('d')
-                    if key.modifiers.contains(KeyModifiers::CONTROL)
-                        && self.edit.chars.is_empty() =>
-                {
-                    return Ok(TuiInput::Exit);
-                }
-                KeyCode::Enter
-                    if key
-                        .modifiers
-                        .intersects(KeyModifiers::ALT | KeyModifiers::SHIFT) =>
-                {
-                    self.edit.insert('\n');
-                }
-                KeyCode::Enter => {
-                    let text = self.edit.text();
-                    if !text.trim().is_empty() {
-                        self.input.record(&text)?;
-                        if self.edit.history.last() != Some(&text) {
-                            self.edit.history.push(text.clone());
-                        }
-                    }
-                    self.push_output(&format!("你> {text}"), LineKind::User);
-                    self.edit.clear();
-                    return Ok(TuiInput::Line(text));
-                }
-                KeyCode::Backspace => self.edit.backspace(),
-                KeyCode::Delete => self.edit.delete(),
-                KeyCode::Left => self.edit.move_left(),
-                KeyCode::Right => self.edit.move_right(),
-                KeyCode::Home => self.edit.move_home(),
-                KeyCode::End => self.edit.move_end(),
-                KeyCode::Up => {
-                    if !self.edit.move_up() {
-                        self.edit.previous();
-                    }
-                }
-                KeyCode::Down => {
-                    if !self.edit.move_down() {
-                        self.edit.next();
-                    }
-                }
-                KeyCode::PageUp => self.page_up(),
-                KeyCode::PageDown => self.page_down(),
-                KeyCode::Esc => return Ok(TuiInput::Exit),
-                KeyCode::Char('\n') => self.edit.insert('\n'),
-                KeyCode::Char(character)
-                    if !key
-                        .modifiers
-                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-                        && !character.is_control() =>
-                {
-                    self.edit.insert(character);
-                }
-                _ => {}
+            match self.process_edit_key(key) {
+                EditAction::Submit(text) => return self.submit_text(text),
+                EditAction::Exit => return Ok(TuiInput::Exit),
+                EditAction::None => {}
             }
         }
     }
 
+    fn current_body_height(&self, height: u16) -> usize {
+        let height = height.max(8);
+        let max_input_rows = ((height as usize) / 3).clamp(1, 5);
+        let input_lines = self
+            .edit
+            .chars
+            .iter()
+            .filter(|character| **character == '\n')
+            .count()
+            + 1;
+        height.saturating_sub(input_lines.min(max_input_rows) as u16 + 4) as usize
+    }
+
     fn page_up(&mut self) {
         let (width, height) = crossterm::terminal::size().unwrap_or((80, 24));
-        let body_height = height.max(8).saturating_sub(4) as usize;
+        let body_height = self.current_body_height(height);
         let total_rows = self.rendered_rows(width.max(20) as usize).len();
         self.scroll.page_up(total_rows, body_height);
     }
 
     fn page_down(&mut self) {
         let (_, height) = crossterm::terminal::size().unwrap_or((80, 24));
-        let body_height = height.max(8).saturating_sub(4) as usize;
+        let body_height = self.current_body_height(height);
         self.scroll.page_down(body_height);
     }
 
     fn scroll_up_lines(&mut self, amount: usize) {
         let (width, height) = crossterm::terminal::size().unwrap_or((80, 24));
-        let body_height = height.max(8).saturating_sub(4) as usize;
+        let body_height = self.current_body_height(height);
         let total_rows = self.rendered_rows(width.max(20) as usize).len();
         self.scroll.scroll_up(amount, total_rows, body_height);
     }
@@ -1196,9 +1251,9 @@ impl Tui {
             max_input_rows,
         );
         let input_height = input.rows.len() as u16;
-        let status_row = height.saturating_sub(input_height + 2);
-        let input_start = height.saturating_sub(input_height);
-        let body_height = height.saturating_sub(input_height + 3) as usize;
+        let input_start = height.saturating_sub(input_height + 2);
+        let separator_row = input_start.saturating_sub(1);
+        let body_height = height.saturating_sub(input_height + 4) as usize;
         let rows = self.rendered_rows(text_width);
         let (start, max_offset) = self
             .scroll
@@ -1266,11 +1321,13 @@ impl Tui {
         };
         execute!(
             io::stdout(),
-            MoveTo(0, status_row),
+            MoveTo(0, separator_row),
             SetForegroundColor(Color::DarkGrey),
+            Print("─".repeat(width as usize)),
+            MoveTo(0, height - 2),
+            Print(fit(&format!("─ {navigation}"), width)),
+            MoveTo(0, height - 1),
             Print(fit(&status, width)),
-            MoveTo(0, status_row + 1),
-            Print(fit(&navigation, width)),
             ResetColor
         )?;
 
@@ -1853,6 +1910,19 @@ mod tests {
     }
 
     #[test]
+    fn multiline_input_only_reduces_the_content_area() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let input = Input::open(&directory.path().join("history.txt"))?;
+        let mut tui = Tui::new(input, TuiHandle::new(false))?;
+        assert_eq!(tui.current_body_height(24), 19);
+
+        tui.edit.set_text("第一行\n第二行\n第三行");
+        assert_eq!(tui.current_body_height(24), 17);
+        assert_eq!(tui.current_body_height(8), 2);
+        Ok(())
+    }
+
+    #[test]
     fn running_events_scroll_without_losing_ordinary_input() -> anyhow::Result<()> {
         use crossterm::event::{KeyEvent, MouseEvent};
 
@@ -1870,8 +1940,8 @@ mod tests {
             KeyModifiers::NONE,
         )));
         assert_eq!(control, TuiControl::None);
-        assert!(!redraw);
-        assert_eq!(tui.pending_events.len(), 1);
+        assert!(redraw);
+        assert_eq!(tui.edit.text(), "x");
 
         let (control, redraw) = tui.process_running_event(Event::Mouse(MouseEvent {
             kind: MouseEventKind::ScrollUp,
@@ -1882,7 +1952,16 @@ mod tests {
         assert_eq!(control, TuiControl::None);
         assert!(redraw);
         assert!(tui.scroll.offset > 0);
-        assert_eq!(tui.pending_events.len(), 1);
+        assert_eq!(tui.edit.text(), "x");
+
+        let (control, redraw) = tui.process_running_event(Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+        assert_eq!(control, TuiControl::None);
+        assert!(redraw);
+        assert_eq!(tui.pending_submissions, VecDeque::from(["x".to_owned()]));
+        assert!(tui.edit.text().is_empty());
 
         let (control, _) = tui.process_running_event(Event::Key(KeyEvent::new(
             KeyCode::Char('c'),
