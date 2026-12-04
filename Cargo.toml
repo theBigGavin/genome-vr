@@ -26,4 +26,4 @@ crossterm = "0.28"
 unicode-width = "0.2"
 chrono = { version = "0.4", features = ["serde"] }
 tempfile = "3"
-rmcp = { version = "1.5.0", default-features = false, features = ["client", "transport-child-process"] }
+rmcp = { version = "1.5.0", default-features = false, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest"] }

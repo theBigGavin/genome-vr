@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use genome_vr::{
-    config::McpServerConfig,
+    config::{McpServerConfig, McpTransport},
     model::{FunctionCall, ToolCall},
     tool::{McpToolProvider, ToolContext, ToolRegistry},
 };
@@ -9,6 +9,8 @@ use genome_vr::{
 fn server_config(timeout_ms: u64) -> McpServerConfig {
     McpServerConfig {
         name: "echo".to_owned(),
+        transport: McpTransport::Stdio,
+        url: None,
         command: "python3".to_owned(),
         args: vec!["tests/fixtures/mcp_echo_server.py".to_owned()],
         enabled: true,

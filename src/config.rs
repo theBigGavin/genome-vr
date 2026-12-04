@@ -35,10 +35,23 @@ pub struct McpConfig {
     pub servers: Vec<McpServerConfig>,
 }
 
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum McpTransport {
+    #[default]
+    Stdio,
+    Http,
+}
+
 #[derive(Clone, Deserialize)]
 pub struct McpServerConfig {
     pub name: String,
+    #[serde(default)]
+    pub transport: McpTransport,
+    #[serde(default)]
     pub command: String,
+    #[serde(default)]
+    pub url: Option<String>,
     #[serde(default)]
     pub args: Vec<String>,
     #[serde(default = "default_mcp_enabled")]
@@ -185,5 +198,33 @@ builtin = ["read_file", "list_dir"]
         .unwrap();
         let config = Config::load(path.to_str().unwrap()).unwrap();
         assert_eq!(config.tools.builtin, vec!["read_file", "list_dir"]);
+    }
+
+    #[test]
+    fn http_mcp_server_config_is_parsed() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        fs::write(
+            &path,
+            r#"
+base_url = "http://localhost:1234"
+api_key = "secret"
+model = "test"
+
+[[mcp.servers]]
+name = "remote"
+transport = "http"
+url = "http://localhost:8000/mcp"
+"#,
+        )
+        .unwrap();
+        let config = Config::load(path.to_str().unwrap()).unwrap();
+        assert_eq!(config.mcp.servers.len(), 1);
+        assert_eq!(config.mcp.servers[0].transport, McpTransport::Http);
+        assert_eq!(
+            config.mcp.servers[0].url.as_deref(),
+            Some("http://localhost:8000/mcp")
+        );
+        assert!(config.mcp.servers[0].command.is_empty());
     }
 }

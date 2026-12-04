@@ -4,13 +4,13 @@ use anyhow::{Context, bail};
 use rmcp::{
     model::{CallToolRequestParams, CallToolResult, RawContent as ContentBlock},
     service::{RoleClient, RunningService, ServiceExt},
-    transport::TokioChildProcess,
+    transport::{StreamableHttpClientTransport, TokioChildProcess},
 };
 use serde_json::Value;
 use tokio::{process::Command, runtime::Runtime};
 
 use crate::{
-    config::McpServerConfig,
+    config::{McpServerConfig, McpTransport},
     tool::{LoadedTool, Tool, ToolContext, ToolProvider},
 };
 
@@ -21,7 +21,7 @@ struct McpClient {
     service: Arc<ClientService>,
 }
 
-/// 一个 stdio MCP Server 及其工具快照。
+/// 一个 stdio 或 Streamable HTTP MCP Server 及其工具快照。
 pub struct McpToolProvider {
     id: String,
     client: Arc<McpClient>,
@@ -32,8 +32,22 @@ pub struct McpToolProvider {
 
 impl McpToolProvider {
     pub async fn connect(config: McpServerConfig) -> anyhow::Result<Self> {
-        if config.name.trim().is_empty() || config.command.trim().is_empty() {
-            bail!("MCP Server 的 name 和 command 不能为空");
+        if config.name.trim().is_empty() {
+            bail!("MCP Server 的 name 不能为空");
+        }
+        match config.transport {
+            McpTransport::Stdio if config.command.trim().is_empty() => {
+                bail!("stdio MCP Server 的 command 不能为空");
+            }
+            McpTransport::Http
+                if config
+                    .url
+                    .as_deref()
+                    .is_none_or(|url| url.trim().is_empty()) =>
+            {
+                bail!("HTTP MCP Server 的 url 不能为空");
+            }
+            _ => {}
         }
         if config.request_timeout_ms == 0 {
             bail!("MCP request_timeout_ms 必须大于 0");
@@ -54,18 +68,31 @@ impl McpToolProvider {
         let (sender, receiver) = tokio::sync::oneshot::channel();
         let command_name = config.command.clone();
         let args = config.args.clone();
+        let transport = config.transport;
+        let url = config.url.clone();
 
         runtime.spawn(async move {
             let result = async {
-                let mut command = Command::new(command_name);
-                command
-                    .args(args)
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::piped())
-                    .stderr(std::process::Stdio::null());
-                let transport =
-                    TokioChildProcess::new(command).context("无法启动 MCP Server 子进程")?;
-                let service = ().serve(transport).await.context("MCP 初始化握手失败")?;
+                let service = match transport {
+                    McpTransport::Stdio => {
+                        let mut command = Command::new(command_name);
+                        command
+                            .args(args)
+                            .stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::piped())
+                            .stderr(std::process::Stdio::null());
+                        let transport = TokioChildProcess::new(command)
+                            .context("无法启动 MCP Server 子进程")?;
+                        ().serve(transport).await.context("MCP 初始化握手失败")?
+                    }
+                    McpTransport::Http => {
+                        let url = url.expect("HTTP transport 已校验 url");
+                        let transport = StreamableHttpClientTransport::from_uri(url);
+                        ().serve(transport)
+                            .await
+                            .context("MCP HTTP 初始化握手失败")?
+                    }
+                };
                 let tools = service
                     .list_all_tools()
                     .await
