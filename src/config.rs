@@ -242,4 +242,12 @@ url = "http://localhost:8000/mcp"
         );
         assert!(config.mcp.servers[0].command.is_empty());
     }
+
+    #[test]
+    fn example_config_is_valid_and_mcp_disabled() {
+        let config = Config::load("config.example.toml").unwrap();
+        assert_eq!(config.mcp.servers.len(), 2);
+        assert!(config.mcp.servers.iter().all(|server| !server.enabled));
+        assert_eq!(config.tools.builtin.len(), 6);
+    }
 }
