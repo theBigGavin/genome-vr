@@ -277,6 +277,10 @@ async fn main() -> anyhow::Result<()> {
                     terminal.set_status("空闲");
                 }
                 "/history" => terminal.system_message(&history_text(&session))?,
+                "/status" => {
+                    let report = terminal.status_report();
+                    terminal.system_message(&report)?;
+                }
                 "/notes" => match notes_text(&orchestrator, &session) {
                     Ok(text) => terminal.system_message(&text)?,
                     Err(error) => {
@@ -683,6 +687,7 @@ fn help_text() -> &'static str {
     "/new          创建新会话\n\
      /wait         等待后台任务完成\n\
      /history      查看当前会话\n\
+     /status       查看本轮模型与工具明细\n\
      /notes        查看讨论与笔记\n\
      /sessions     列出会话，* 表示当前会话\n\
      /use <id>     切换会话\n\

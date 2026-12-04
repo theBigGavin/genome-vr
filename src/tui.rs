@@ -484,13 +484,28 @@ pub enum TuiControl {
     Cancel,
 }
 
+struct ModelRequestRecord {
+    index: usize,
+    elapsed_ms: u64,
+    usage: Option<TokenUsage>,
+}
+
+struct ToolCallRecord {
+    name: String,
+    used: usize,
+    elapsed_ms: u64,
+    outcome: ToolOutcome,
+}
+
 #[derive(Default)]
 struct ModelMetrics {
     requests: usize,
+    in_flight: bool,
     last_elapsed_ms: Option<u64>,
     prompt_tokens: u64,
     completion_tokens: u64,
     total_tokens: u64,
+    history: Vec<ModelRequestRecord>,
 }
 
 /// 真实 TTY 的全屏呈现层，非 TTY 自动复用原有 Terminal。
@@ -502,6 +517,7 @@ pub struct Tui {
     tool_count: usize,
     max_tool_calls: usize,
     tool_calls_used: usize,
+    tool_history: Vec<ToolCallRecord>,
     context_chars: usize,
     turn_started: Option<Instant>,
     last_turn_elapsed: Duration,
@@ -547,6 +563,7 @@ impl Tui {
             tool_count: 0,
             max_tool_calls: 32,
             tool_calls_used: 0,
+            tool_history: Vec::new(),
             context_chars: 0,
             turn_started: None,
             last_turn_elapsed: Duration::ZERO,
@@ -591,6 +608,80 @@ impl Tui {
         self.handle.set_status(status);
     }
 
+    pub fn status_report(&self) -> String {
+        let elapsed = self
+            .turn_started
+            .map(|started| started.elapsed())
+            .unwrap_or(self.last_turn_elapsed);
+        let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+        let background_count = self
+            .background_activity
+            .as_ref()
+            .map(|count| count.load(Ordering::SeqCst))
+            .unwrap_or(0);
+        let mut output = format!(
+            "状态：{} · 本轮 {} · 后台 {}\n模型请求：{} 次 · token {}+{}={}\n",
+            self.handle.status(),
+            tool_elapsed(elapsed_ms),
+            background_count,
+            self.model_metrics.requests,
+            self.model_metrics.prompt_tokens,
+            self.model_metrics.completion_tokens,
+            self.model_metrics.total_tokens
+        );
+
+        if self.model_metrics.history.is_empty() && !self.model_metrics.in_flight {
+            output.push_str("  （暂无模型请求记录）\n");
+        } else {
+            for record in &self.model_metrics.history {
+                output.push_str(&format!(
+                    "  #{} {}",
+                    record.index,
+                    tool_elapsed(record.elapsed_ms)
+                ));
+                if let Some(usage) = &record.usage {
+                    output.push_str(&format!(
+                        " · prompt {} · completion {} · total {}",
+                        usage.prompt_tokens, usage.completion_tokens, usage.total_tokens
+                    ));
+                } else {
+                    output.push_str(" · 未返回 usage");
+                }
+                output.push('\n');
+            }
+            if self.model_metrics.in_flight {
+                output.push_str(&format!(
+                    "  #{} 请求中／尚未返回\n",
+                    self.model_metrics.requests
+                ));
+            }
+        }
+
+        output.push_str(&format!(
+            "工具调用：{}/{}",
+            self.tool_calls_used, self.max_tool_calls
+        ));
+        if self.tool_history.is_empty() {
+            output.push_str("\n  （暂无工具调用记录）");
+        } else {
+            for record in &self.tool_history {
+                let outcome = match &record.outcome {
+                    ToolOutcome::Succeeded => "成功",
+                    ToolOutcome::Failed => "失败",
+                    ToolOutcome::TimedOut => "超时",
+                };
+                output.push_str(&format!(
+                    "\n  #{} {} · {} · {}",
+                    record.used,
+                    record.name,
+                    outcome,
+                    tool_elapsed(record.elapsed_ms)
+                ));
+            }
+        }
+        output
+    }
+
     pub fn user_prompt_text(&self) -> String {
         if self.handle.active {
             "你> ".to_owned()
@@ -604,6 +695,7 @@ impl Tui {
         self.streamed_text = false;
         self.current_text.clear();
         self.tool_calls_used = 0;
+        self.tool_history.clear();
         self.model_metrics = ModelMetrics::default();
         self.turn_started = Some(Instant::now());
         self.last_turn_elapsed = Duration::ZERO;
@@ -689,6 +781,7 @@ impl Tui {
             }
             StreamEvent::ModelStarted => {
                 self.model_metrics.requests += 1;
+                self.model_metrics.in_flight = true;
                 self.model_metrics.last_elapsed_ms = None;
                 self.set_status("模型请求中");
                 self.draw()
@@ -710,7 +803,13 @@ impl Tui {
                 outcome,
             } => {
                 self.tool_calls_used = used;
-                self.set_status(&tool_finished_label(&name, elapsed_ms, outcome));
+                self.set_status(&tool_finished_label(&name, elapsed_ms, outcome.clone()));
+                self.tool_history.push(ToolCallRecord {
+                    name,
+                    used,
+                    elapsed_ms,
+                    outcome,
+                });
                 self.draw()
             }
             StreamEvent::Finished => self.finish_agent_message(),
@@ -718,7 +817,13 @@ impl Tui {
     }
 
     fn record_model_finished(&mut self, elapsed_ms: u64, usage: Option<TokenUsage>) {
+        self.model_metrics.in_flight = false;
         self.model_metrics.last_elapsed_ms = Some(elapsed_ms);
+        self.model_metrics.history.push(ModelRequestRecord {
+            index: self.model_metrics.requests,
+            elapsed_ms,
+            usage: usage.clone(),
+        });
         if let Some(usage) = usage {
             self.model_metrics.prompt_tokens += usage.prompt_tokens;
             self.model_metrics.completion_tokens += usage.completion_tokens;
@@ -1526,6 +1631,38 @@ mod tests {
         tui.finish_turn()?;
         assert!(tui.turn_started.is_none());
         assert_eq!(tui.handle.status(), "空闲");
+        Ok(())
+    }
+
+    #[test]
+    fn status_report_lists_model_and_tool_details() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let input = Input::open(&directory.path().join("history.txt"))?;
+        let mut tui = Tui::new(input, TuiHandle::new(false))?;
+        tui.begin_turn();
+        tui.handle_event(StreamEvent::ModelStarted)?;
+        tui.handle_event(StreamEvent::ModelFinished {
+            elapsed_ms: 12,
+            usage: Some(TokenUsage {
+                prompt_tokens: 10,
+                completion_tokens: 3,
+                total_tokens: 13,
+            }),
+        })?;
+        tui.handle_event(StreamEvent::ModelStarted)?;
+        tui.handle_event(StreamEvent::ToolFinished {
+            name: "read_file".to_owned(),
+            used: 1,
+            elapsed_ms: 25,
+            outcome: ToolOutcome::Succeeded,
+        })?;
+
+        let report = tui.status_report();
+        assert!(report.contains("模型请求：2 次 · token 10+3=13"));
+        assert!(report.contains("#1 12ms · prompt 10 · completion 3 · total 13"));
+        assert!(report.contains("#2 请求中／尚未返回"));
+        assert!(report.contains("工具调用：1/32"));
+        assert!(report.contains("#1 read_file · 成功 · 25ms"));
         Ok(())
     }
 
