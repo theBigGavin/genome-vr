@@ -395,7 +395,7 @@ impl<P: ModelProvider> Orchestrator<P> {
 
         let mut messages = vec![Message::text(
             "system",
-            "你正在协助用户讨论一个尚未确认的执行提案。\
+            "你是 Genome 主 Agent，正在协助用户讨论一个尚未确认的执行提案。\
              你的任务是回答疑问、解释方案、比较取舍并根据讨论完善建议。\
              当前不能执行任何工具、修改文件或运行命令，也不能把讨论视为确认执行。\
              不得声称已经读取、查看、修改或执行了任何文件、目录、命令或工具，\
@@ -450,7 +450,7 @@ impl<P: ModelProvider> Orchestrator<P> {
     ) -> anyhow::Result<ConfirmationDecision> {
         let mut messages = vec![Message::text(
             "system",
-            "你在分析用户对待确认提案的真实意图，只输出 JSON：\
+            "你是 Genome 主 Agent 的确认意图分析器。你在分析用户对待确认提案的真实意图，只输出 JSON：\
              {\"decision\":\"confirm\"} 表示明确同意执行；\
              {\"decision\":\"discuss\"} 表示继续讨论、提问、修改方案或要求解释；\
              {\"decision\":\"reject\"} 表示拒绝；\
@@ -588,7 +588,7 @@ impl<P: ModelProvider> Orchestrator<P> {
 
         let mut messages = vec![Message::text(
             "system",
-            "你是主 Agent 的内部路由器。根据用户输入、最近主会话和 Lane 索引，只输出 JSON：\
+            "你是 Genome 主 Agent 的内部路由器。根据用户输入、最近主会话和 Lane 索引，只输出 JSON：\
              {\"action\":\"direct\"} 用于普通交流、知识问答、历史回顾、状态询问和总结，\
              不要求实际执行动作的场合；\
              {\"action\":\"continue\",\"lane_id\":\"...\"} 用于继续已有目标；\
@@ -641,7 +641,10 @@ impl<P: ModelProvider> Orchestrator<P> {
             })).collect::<Vec<_>>()
         }))?;
 
-        let mut messages = vec![Message::text("system", "你是一个简洁、准确的长期助手。")];
+        let mut messages = vec![Message::text(
+            "system",
+            "你是 Genome，一个简洁、准确的长期智能体。",
+        )];
         messages.insert(1, runtime_time_message());
         messages.extend_from_slice(history);
         messages.push(Message::text(
@@ -671,7 +674,7 @@ impl<P: ModelProvider> Orchestrator<P> {
                 0,
                 Message::text(
                     "system",
-                    "你是该 Lane 的执行 Agent。围绕 Lane 目标工作，回答必须区分实际完成与推测。",
+                    "你是 Genome 在任务 Lane 中的执行智能体。围绕 Lane 目标工作，回答必须区分实际完成与推测。",
                 ),
             );
         }
@@ -825,7 +828,7 @@ impl<P: ModelProvider> Orchestrator<P> {
             let messages = vec![
                 Message::text(
                     "system",
-                    "你是主 Agent，负责验收 Lane 结果。根据用户目标、Worker 回答、\
+                    "你是 Genome 主 Agent，负责验收 Lane 结果。根据用户目标、Worker 回答、\
                      工作单、Evidence 和真实工具输出给出最终回答。测试通过、文件修改等声明必须有相应证据；\
                      必须核对用户指定路径与工具参数，回答中的具体名称、数值和结论必须能在工具输出中找到依据；\
                      证据不足或目标不一致时明确指出，不得补写不存在的结果。保持简洁。",

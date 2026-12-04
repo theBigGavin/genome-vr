@@ -28,6 +28,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use crate::{
     background::BackgroundEvent,
     input::Input,
+    logging::LogLevel,
     model::{
         ExecutionReport, ExecutionStage, ModelRequestRecord, StreamEvent, TokenUsage,
         ToolCallRecord, ToolOutcome,
@@ -37,6 +38,7 @@ use crate::{
 
 const MAX_SCROLLBACK: usize = 500;
 const MAX_LOG_LINES: usize = 200;
+const GENOME_LOGO: &str = include_str!("../assets/genome-logo.txt");
 
 #[derive(Clone, Copy)]
 enum LineKind {
@@ -45,6 +47,7 @@ enum LineKind {
     System,
     Error,
     Log,
+    Logo,
 }
 
 impl LineKind {
@@ -54,7 +57,8 @@ impl LineKind {
             Self::Assistant => Color::Green,
             Self::System => Color::Yellow,
             Self::Error => Color::Red,
-            Self::Log => Color::DarkGrey,
+            Self::Log => Color::Grey,
+            Self::Logo => Color::Cyan,
         }
     }
 }
@@ -579,6 +583,7 @@ enum EditAction {
 enum PanelKind {
     Commands,
     Queue,
+    Logs,
 }
 
 struct PanelState {
@@ -591,6 +596,8 @@ const COMMAND_ITEMS: &[(&str, &str)] = &[
     ("/status history", "查看历史执行报告"),
     ("/history", "查看当前会话消息"),
     ("/queue", "管理待提交输入"),
+    ("/mouse", "切换鼠标捕获与原生选择复制"),
+    ("/log", "打开终端日志级别菜单"),
     ("/notes", "查看讨论与笔记"),
     ("/sessions", "列出并切换 Session"),
     ("/new", "创建新 Session"),
@@ -652,6 +659,8 @@ pub struct Tui {
     pending_submissions: VecDeque<String>,
     panel: Option<PanelState>,
     pending_proposal: Option<String>,
+    mouse_capture: bool,
+    terminal_log_level: LogLevel,
     content_revision: u64,
     panel_revision: u64,
     last_render: Option<RenderSnapshot>,
@@ -661,13 +670,8 @@ pub struct Tui {
 impl Tui {
     pub fn new(input: Input, handle: TuiHandle) -> anyhow::Result<Self> {
         if handle.active {
-            execute!(
-                io::stdout(),
-                EnterAlternateScreen,
-                EnableMouseCapture,
-                EnableBracketedPaste
-            )
-            .context("无法进入全屏终端")?;
+            execute!(io::stdout(), EnterAlternateScreen, EnableBracketedPaste)
+                .context("无法进入全屏终端")?;
             if let Err(error) = enable_raw_mode() {
                 let _ = execute!(
                     io::stdout(),
@@ -707,6 +711,8 @@ impl Tui {
             pending_submissions: VecDeque::new(),
             panel: None,
             pending_proposal: None,
+            mouse_capture: false,
+            terminal_log_level: LogLevel::Debug,
             content_revision: 0,
             panel_revision: 0,
             last_render: None,
@@ -716,6 +722,36 @@ impl Tui {
 
     fn mark_content_changed(&mut self) {
         self.content_revision = self.content_revision.wrapping_add(1);
+    }
+
+    pub fn show_welcome(&mut self) {
+        let welcome = "Genome · 输入 /help 查看命令，F1 打开菜单";
+        if self.handle.active {
+            self.push_output(GENOME_LOGO, LineKind::Logo);
+            self.push_output(welcome, LineKind::System);
+        } else {
+            println!("{GENOME_LOGO}{welcome}");
+        }
+    }
+
+    pub fn set_terminal_log_level(&mut self, level: LogLevel) {
+        if self.terminal_log_level != level {
+            self.terminal_log_level = level;
+            self.panel_revision = self.panel_revision.wrapping_add(1);
+        }
+    }
+
+    pub fn toggle_mouse_capture(&mut self) -> io::Result<bool> {
+        self.mouse_capture = !self.mouse_capture;
+        if self.handle.active {
+            if self.mouse_capture {
+                execute!(io::stdout(), EnableMouseCapture)?;
+            } else {
+                execute!(io::stdout(), DisableMouseCapture)?;
+            }
+        }
+        self.panel_revision = self.panel_revision.wrapping_add(1);
+        Ok(self.mouse_capture)
     }
 
     pub fn set_model(&mut self, model: &str) {
@@ -1118,6 +1154,28 @@ impl Tui {
 
     pub fn queue_command(&mut self, command: &str) -> io::Result<bool> {
         let command = command.trim();
+        if command == "/mouse" {
+            let enabled = self.toggle_mouse_capture()?;
+            self.system_message(if enabled {
+                "已启用鼠标捕获：滚轮浏览内容；再次执行 /mouse 可恢复原生选择复制。"
+            } else {
+                "已关闭鼠标捕获：可以使用终端原生鼠标选择，并用终端快捷键复制。"
+            })?;
+            return Ok(true);
+        }
+        if command == "/log" {
+            let selected = LogLevel::ALL
+                .iter()
+                .position(|level| *level == self.terminal_log_level)
+                .unwrap_or(0);
+            self.panel = Some(PanelState {
+                kind: PanelKind::Logs,
+                selected,
+            });
+            self.panel_revision = self.panel_revision.wrapping_add(1);
+            self.draw()?;
+            return Ok(true);
+        }
         if command == "/queue" {
             self.panel = Some(PanelState {
                 kind: PanelKind::Queue,
@@ -1340,6 +1398,26 @@ impl Tui {
                 }
                 EditAction::None
             }
+            PanelKind::Logs => match key.code {
+                KeyCode::Up => {
+                    panel.selected = panel.selected.saturating_sub(1);
+                    EditAction::None
+                }
+                KeyCode::Down => {
+                    panel.selected = (panel.selected + 1).min(LogLevel::ALL.len() - 1);
+                    EditAction::None
+                }
+                KeyCode::Enter => {
+                    let level = LogLevel::ALL[panel.selected];
+                    self.panel = None;
+                    EditAction::Submit(format!("/log terminal {}", level.as_str()))
+                }
+                KeyCode::Esc => {
+                    self.panel = None;
+                    EditAction::None
+                }
+                _ => EditAction::None,
+            },
         }
     }
 
@@ -1362,6 +1440,12 @@ impl Tui {
             KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.toggle_panel(PanelKind::Commands);
                 return EditAction::None;
+            }
+            KeyCode::F(3) if self.panel.is_none() => {
+                return EditAction::Submit("/mouse".to_owned());
+            }
+            KeyCode::F(5) if self.panel.is_none() => {
+                return EditAction::Submit("/log".to_owned());
             }
             KeyCode::F(4) => {
                 self.toggle_panel(PanelKind::Queue);
@@ -1700,6 +1784,35 @@ impl Tui {
                     "Delete 删除 · Ctrl+D 清空 · Esc 关闭",
                 )
             }
+            PanelKind::Logs => {
+                for (index, level) in LogLevel::ALL.iter().enumerate().skip(start).take(max_items) {
+                    let description = match level {
+                        LogLevel::Off => "关闭终端日志",
+                        LogLevel::Error => "仅显示错误",
+                        LogLevel::Warn => "警告及以上",
+                        LogLevel::Info => "常规运行信息",
+                        LogLevel::Debug => "包含模型请求、返回与思考",
+                        LogLevel::Trace => "最详细的协议跟踪",
+                    };
+                    items.push((
+                        format!(
+                            "{} {}{} · {description}",
+                            if index == panel.selected { "›" } else { " " },
+                            level.as_str().to_ascii_uppercase(),
+                            if *level == self.terminal_log_level {
+                                "（当前）"
+                            } else {
+                                ""
+                            }
+                        ),
+                        index == panel.selected,
+                    ));
+                }
+                (
+                    "终端日志级别 · /log file <级别> 调整文件",
+                    "↑↓ 选择 · Enter 应用 · Esc 关闭",
+                )
+            }
         };
 
         let mut rows = vec![
@@ -1890,7 +2003,7 @@ impl Tui {
             SetForegroundColor(Color::Cyan),
             Print(fit(
                 &format!(
-                    "genome-vr · {} · {} · {} 个工具",
+                    "Genome · {} · {} · {} 个工具",
                     self.model, self.session, self.tool_count
                 ),
                 width,
@@ -1915,7 +2028,7 @@ impl Tui {
             .map(tool_elapsed)
             .unwrap_or_else(|| "—".to_owned());
         let status = format!(
-            "{} · 本轮 {}s · 模型 {} · tok {} · 工具 {}/{} · 后台 {} · ctx {}",
+            "{} · 本轮 {}s · 模型 {} · tok {} · 工具 {}/{} · 后台 {} · ctx {} · 日志 {}",
             self.handle.status(),
             elapsed.as_secs(),
             model_elapsed,
@@ -1923,7 +2036,8 @@ impl Tui {
             self.tool_calls_used,
             self.max_tool_calls,
             background_count,
-            self.context_chars
+            self.context_chars,
+            self.terminal_log_level.as_str().to_ascii_uppercase()
         );
         let navigation = if let Some(queue_hint) = self.queue_hint() {
             queue_hint
@@ -1935,7 +2049,7 @@ impl Tui {
         } else if input.total_rows > input.rows.len() {
             format!("输入共 {} 行 · Alt+Enter 换行", input.total_rows)
         } else {
-            "F1 命令 · F2 状态 · F4 队列 · Alt+Enter 换行".to_owned()
+            "F1 命令 · F3 鼠标 · F5 日志 · Alt+Enter 换行".to_owned()
         };
         queue!(
             io::stdout(),
@@ -1945,9 +2059,11 @@ impl Tui {
             Print("─".repeat(width as usize)),
             MoveTo(0, height - 2),
             Clear(ClearType::CurrentLine),
+            SetForegroundColor(Color::Grey),
             Print(fit(&format!("─ {navigation}"), width)),
             MoveTo(0, height - 1),
             Clear(ClearType::CurrentLine),
+            SetForegroundColor(Color::White),
             Print(fit(&status, width)),
             ResetColor
         )?;
@@ -2902,6 +3018,42 @@ mod tests {
             EditAction::None
         ));
         assert!(tui.pending_proposal.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn mouse_capture_defaults_off_for_native_selection() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let input = Input::open(&directory.path().join("history.txt"))?;
+        let mut tui = Tui::new(input, TuiHandle::new(false))?;
+        assert!(!tui.mouse_capture);
+        assert!(tui.queue_command("/mouse")?);
+        assert!(tui.mouse_capture);
+        assert!(tui.queue_command("/mouse")?);
+        assert!(!tui.mouse_capture);
+        Ok(())
+    }
+
+    #[test]
+    fn log_menu_submits_the_selected_terminal_level() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let input = Input::open(&directory.path().join("history.txt"))?;
+        let mut tui = Tui::new(input, TuiHandle::new(false))?;
+        tui.set_terminal_log_level(LogLevel::Info);
+        assert!(tui.queue_command("/log")?);
+        assert_eq!(
+            tui.panel.as_ref().map(|panel| panel.kind),
+            Some(PanelKind::Logs)
+        );
+        assert_eq!(tui.panel.as_ref().map(|panel| panel.selected), Some(3));
+
+        let action = tui.process_panel_key(crossterm::event::KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        ));
+        assert!(matches!(action, EditAction::Submit(command) if command == "/log terminal info"));
+        assert!(GENOME_LOGO.contains("____"));
+        assert!(GENOME_LOGO.is_ascii());
         Ok(())
     }
 

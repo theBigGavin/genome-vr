@@ -9,7 +9,7 @@ use futures_util::StreamExt;
 use reqwest::{StatusCode, header::RETRY_AFTER};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tracing::debug;
+use tracing::{debug, trace};
 
 use crate::config::Config;
 
@@ -476,6 +476,17 @@ impl ModelProvider for HttpProvider {
     }
 }
 
+fn log_preview(text: &str) -> String {
+    const MAX_CHARS: usize = 12_000;
+    if text.chars().count() <= MAX_CHARS {
+        return text.to_owned();
+    }
+    format!(
+        "{}…（日志内容已截断）",
+        text.chars().take(MAX_CHARS).collect::<String>()
+    )
+}
+
 // 这些参数分别属于连接、认证、协议和流式回调，合并只会增加无意义包装。
 #[allow(clippy::too_many_arguments)]
 async fn chat(
@@ -506,6 +517,17 @@ async fn chat(
         .collect();
 
     debug!(?tool_names, stream, "本次模型请求配置");
+    let request_messages = serde_json::to_string(&request.messages)
+        .unwrap_or_else(|error| format!("无法序列化请求消息日志：{error}"));
+    debug!(
+        model,
+        max_tokens,
+        messages = %log_preview(&request_messages),
+        "模型请求消息全文"
+    );
+    if let Ok(tool_definitions) = serde_json::to_string(&request.tools) {
+        trace!(tools = %log_preview(&tool_definitions), "模型请求工具定义");
+    }
 
     let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
     let response = client
@@ -548,6 +570,11 @@ async fn chat(
             .map_err(|error| ModelError::Protocol(error.to_string()))?
             .message;
 
+        debug!(
+            content = %log_preview(reply.content.as_deref().unwrap_or_default()),
+            tool_calls = %serde_json::to_string(&reply.tool_calls).unwrap_or_default(),
+            "模型非流式返回全文"
+        );
         validate_reply(&reply)?;
         if let Some(content) = reply.content.as_deref() {
             on_event(StreamEvent::Text(content.to_owned()));
@@ -576,6 +603,8 @@ struct StreamChoice {
 #[derive(Deserialize)]
 struct StreamDelta {
     content: Option<String>,
+    #[serde(default, alias = "reasoning")]
+    reasoning_content: Option<String>,
     tool_calls: Option<Vec<StreamToolCall>>,
 }
 
@@ -606,6 +635,7 @@ async fn parse_stream(
     let mut stream = response.bytes_stream();
     let mut buffer = Vec::new();
     let mut content = String::new();
+    let mut reasoning_content = String::new();
     let mut builders: BTreeMap<usize, ToolCallBuilder> = BTreeMap::new();
     let mut usage = None;
     let mut done = false;
@@ -616,7 +646,14 @@ async fn parse_stream(
 
         while let Some(newline) = buffer.iter().position(|byte| *byte == b'\n') {
             let line = buffer.drain(..=newline).collect::<Vec<_>>();
-            if process_sse_line(&line, &mut content, &mut builders, &mut usage, on_event)? {
+            if process_sse_line(
+                &line,
+                &mut content,
+                &mut reasoning_content,
+                &mut builders,
+                &mut usage,
+                on_event,
+            )? {
                 done = true;
                 break;
             }
@@ -628,7 +665,14 @@ async fn parse_stream(
     }
 
     if !done && !buffer.is_empty() {
-        process_sse_line(&buffer, &mut content, &mut builders, &mut usage, on_event)?;
+        process_sse_line(
+            &buffer,
+            &mut content,
+            &mut reasoning_content,
+            &mut builders,
+            &mut usage,
+            on_event,
+        )?;
     }
 
     let content = if content.is_empty() {
@@ -657,6 +701,17 @@ async fn parse_stream(
         content,
         tool_calls,
     };
+    let reasoning_log = if reasoning_content.is_empty() {
+        "(服务商未返回推理字段)".to_owned()
+    } else {
+        log_preview(&reasoning_content)
+    };
+    debug!(
+        content = %log_preview(reply.content.as_deref().unwrap_or_default()),
+        reasoning_content = %reasoning_log,
+        tool_calls = %serde_json::to_string(&reply.tool_calls).unwrap_or_default(),
+        "模型流式返回全文"
+    );
     validate_reply(&reply)?;
     Ok((reply, usage))
 }
@@ -665,6 +720,7 @@ async fn parse_stream(
 fn process_sse_line(
     bytes: &[u8],
     content: &mut String,
+    reasoning_content: &mut String,
     builders: &mut BTreeMap<usize, ToolCallBuilder>,
     usage: &mut Option<TokenUsage>,
     on_event: &mut dyn FnMut(StreamEvent),
@@ -702,6 +758,13 @@ fn process_sse_line(
         {
             content.push_str(&text);
             on_event(StreamEvent::Text(text.to_owned()));
+        }
+
+        if let Some(reasoning) = choice.delta.reasoning_content
+            && !reasoning.is_empty()
+        {
+            trace!(fragment = %log_preview(&reasoning), "模型思考增量");
+            reasoning_content.push_str(&reasoning);
         }
 
         for fragment in choice.delta.tool_calls.unwrap_or_default() {
@@ -834,6 +897,31 @@ mod tests {
         assert_eq!(call["id"], "call_123");
         assert_eq!(call["type"], "function");
         assert_eq!(call["function"]["name"], "read_file");
+        Ok(())
+    }
+
+    #[test]
+    fn reasoning_is_collected_separately_from_answer() -> anyhow::Result<()> {
+        let line =
+            r#"data: {"choices":[{"delta":{"reasoning_content":"先分析","content":"正式答案"}}]}
+
+"#
+            .as_bytes();
+        let mut content = String::new();
+        let mut reasoning = String::new();
+        let mut builders = BTreeMap::new();
+        let mut usage = None;
+        process_sse_line(
+            line,
+            &mut content,
+            &mut reasoning,
+            &mut builders,
+            &mut usage,
+            &mut |_| {},
+        )?;
+        assert_eq!(content, "正式答案");
+        assert_eq!(reasoning, "先分析");
+        assert!(builders.is_empty());
         Ok(())
     }
 

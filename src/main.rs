@@ -30,12 +30,12 @@ use chrono::Utc;
 use session::Session;
 use similar::{ChangeTag, TextDiff};
 use tracing::{error, info, warn};
-use tracing_subscriber::{Layer as _, layer::SubscriberExt, util::SubscriberInitExt};
+use tracing_subscriber::{Layer as _, layer::SubscriberExt, reload, util::SubscriberInitExt};
 
 const SESSION_DIR: &str = "sessions";
 const DEFAULT_SESSION: &str = "default";
 
-const SYSTEM_PROMPT: &str = "你是一个简洁、准确的编程助手。\
+const SYSTEM_PROMPT: &str = "你是 Genome，一个简洁、准确的编程智能体。\
      需要了解项目时，优先使用可用工具获取真实信息，不要猜测文件内容。\
      工具尚未返回结果时，不要声称已经读取或查看。\
      如果工具执行失败，说明原因并选择合理的替代方案。";
@@ -145,22 +145,36 @@ async fn main() -> anyhow::Result<()> {
     let file_appender = tracing_appender::rolling::daily(log_directory, "agent.log");
     let (file_writer, log_guard) = tracing_appender::non_blocking(file_appender);
 
+    let (terminal_filter, terminal_reload) = reload::Layer::new(logging::terminal_filter());
+    let (file_filter, file_reload) = reload::Layer::new(logging::file_filter());
     tracing_subscriber::registry()
         .with(
             tracing_subscriber::fmt::layer()
                 .with_writer(log_writer(ui.clone()))
                 .with_target(false)
                 .with_ansi(false)
-                .with_filter(logging::terminal_filter()),
+                .with_filter(terminal_filter),
         )
         .with(
             tracing_subscriber::fmt::layer()
                 .with_writer(file_writer)
                 .with_target(false)
                 .with_ansi(false)
-                .with_filter(logging::file_filter()),
+                .with_filter(file_filter),
         )
         .try_init()?;
+    let log_control = logging::LogControl::new(
+        move |level| {
+            terminal_reload
+                .modify(|filter| *filter = logging::terminal_filter_for(level))
+                .map_err(|error| anyhow::anyhow!("无法切换终端日志级别：{error}"))
+        },
+        move |level| {
+            file_reload
+                .modify(|filter| *filter = logging::file_filter_for(level))
+                .map_err(|error| anyhow::anyhow!("无法切换文件日志级别：{error}"))
+        },
+    );
 
     // 必须在 main 结束时才释放，否则后台日志线程可能丢失最后一批事件。
     let _log_guard = log_guard;
@@ -241,6 +255,8 @@ async fn main() -> anyhow::Result<()> {
 
     let input = Input::open(Path::new(".agent/input_history.txt"))?;
     let mut terminal = Tui::new(input, ui)?;
+    terminal.show_welcome();
+    terminal.set_terminal_log_level(log_control.settings().terminal);
     terminal.set_model(&model_name);
     terminal.set_session(&session_id(&session));
     terminal.set_tools(tool_count, limits.max_tool_calls);
@@ -348,8 +364,10 @@ async fn main() -> anyhow::Result<()> {
                     }
                 },
                 _ => {
-                    if terminal.queue_command(text)? {
-                        // 队列管理命令立即生效，不进入模型或提交队列。
+                    if handle_log_command(text, &log_control, &mut terminal)? {
+                        // 日志开关和级别立即生效，不进入模型。
+                    } else if terminal.queue_command(text)? {
+                        // 队列、鼠标和面板命令立即生效，不进入模型或提交队列。
                     } else if let Some(raw_page) = text.strip_prefix("/status history ") {
                         match raw_page.trim().parse::<usize>() {
                             Ok(page) if page > 0 => {
@@ -575,6 +593,56 @@ fn work_db_path(session: &Session) -> anyhow::Result<PathBuf> {
 
 fn work_store_for(session: &Session) -> anyhow::Result<WorkStore> {
     WorkStore::open(&work_db_path(session)?)
+}
+
+fn handle_log_command(
+    command: &str,
+    control: &logging::LogControl,
+    terminal: &mut Tui,
+) -> anyhow::Result<bool> {
+    let parts = command.split_whitespace().collect::<Vec<_>>();
+    if parts.first() != Some(&"/log") {
+        return Ok(false);
+    }
+    if parts.len() == 1 {
+        terminal.queue_command("/log")?;
+        return Ok(true);
+    }
+
+    let (destination, raw_level) = match parts.as_slice() {
+        [_, level] => ("terminal", *level),
+        [_, "terminal", level] => ("terminal", *level),
+        [_, "file", level] => ("file", *level),
+        _ => {
+            terminal.error_message(
+                "用法：/log [off|error|warn|info|debug|trace]，或 /log file <级别>",
+            )?;
+            return Ok(true);
+        }
+    };
+    let level = if raw_level.eq_ignore_ascii_case("on") {
+        Some(logging::LogLevel::Debug)
+    } else {
+        logging::LogLevel::parse(raw_level)
+    };
+    let Some(level) = level else {
+        terminal.error_message(&format!("未知日志级别：{raw_level}"))?;
+        return Ok(true);
+    };
+
+    if destination == "file" {
+        control.set_file(level)?;
+    } else {
+        control.set_terminal(level)?;
+        terminal.set_terminal_log_level(level);
+    }
+    let settings = control.settings();
+    terminal.system_message(&format!(
+        "日志已更新：终端 {} · 文件 {}",
+        settings.terminal.as_str().to_ascii_uppercase(),
+        settings.file.as_str().to_ascii_uppercase()
+    ))?;
+    Ok(true)
 }
 
 fn sync_proposal_prompt(
@@ -853,7 +921,10 @@ fn notes_text(
 fn help_text() -> &'static str {
     "F1 / Ctrl+P 打开命令面板\n\
      F2           查看本轮状态\n\
+     F3 / /mouse  切换鼠标捕获与原生选择复制\n\
      F4 / Ctrl+Q  打开输入队列\n\
+     F5 / /log    打开终端日志级别菜单\n\
+     /log file <级别> 独立调整文件日志\n\
      Delete       删除选中队列项\n\
      Ctrl+D       清空输入队列\n\
      Y / N / Esc  批准或拒绝工具审批\n\
@@ -871,4 +942,28 @@ fn help_text() -> &'static str {
      /use <id>     切换会话\n\
      /help         显示帮助\n\
      /exit         退出"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_commands_switch_terminal_and_file_independently() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let input = Input::open(&directory.path().join("history.txt"))?;
+        let mut terminal = Tui::new(input, TuiHandle::new(false))?;
+        let control = logging::LogControl::new(|_| Ok(()), |_| Ok(()));
+
+        assert!(handle_log_command("/log off", &control, &mut terminal)?);
+        assert_eq!(control.settings().terminal, logging::LogLevel::Off);
+        assert!(handle_log_command(
+            "/log file trace",
+            &control,
+            &mut terminal
+        )?);
+        assert_eq!(control.settings().file, logging::LogLevel::Trace);
+        assert_eq!(control.settings().terminal, logging::LogLevel::Off);
+        Ok(())
+    }
 }
