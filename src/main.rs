@@ -163,7 +163,7 @@ async fn main() -> anyhow::Result<()> {
 
     // 本地工具与未来的 MCP 工具共用动态发现和原子注册管线。
     let project_root = std::env::current_dir().context("无法获取项目根目录")?;
-    let mut tools = ToolRegistry::new();
+    let tools = ToolRegistry::new();
     let mut builtin = BuiltinToolProvider::new(
         project_root,
         Arc::new(CliWriteApprover { ui: ui.clone() }),
@@ -172,6 +172,8 @@ async fn main() -> anyhow::Result<()> {
     );
     let loaded_count = tools.load_from(&mut builtin).await?;
     info!(loaded_count, "内置工具动态加载完成");
+    // spawn_blocking 执行工具时需要共享注册表，并保证其生命周期足够长。
+    let tools = Arc::new(tools);
 
     for server in mcp_config
         .servers
@@ -180,19 +182,19 @@ async fn main() -> anyhow::Result<()> {
     {
         let server_name = server.name.clone();
         match McpToolProvider::connect(server).await {
-            Ok(mut provider) => {
-                if let Err(error) = tools.load_from(&mut provider).await {
+            Ok(mut provider) => match tools.load_from(&mut provider).await {
+                Ok(_) => {
+                    let _reload_task = provider.spawn_reload_listener(Arc::clone(&tools));
+                }
+                Err(error) => {
                     warn!(server = server_name, error = %format!("{error:#}"), "MCP 工具注册失败");
                 }
-            }
+            },
             Err(error) => {
                 warn!(server = server_name, error = %format!("{error:#}"), "MCP Server 连接失败，已跳过");
             }
         }
     }
-
-    // spawn_blocking 执行工具时需要共享注册表，并保证其生命周期足够长。
-    let tools = Arc::new(tools);
 
     fs::create_dir_all(SESSION_DIR).context("无法创建会话目录")?;
 

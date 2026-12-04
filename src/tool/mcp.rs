@@ -2,19 +2,35 @@ use std::{sync::Arc, time::Duration};
 
 use anyhow::{Context, bail};
 use rmcp::{
+    ClientHandler,
     model::{CallToolRequestParams, CallToolResult, RawContent as ContentBlock},
-    service::{RoleClient, RunningService, ServiceExt},
+    service::{MaybeSendFuture, NotificationContext, RoleClient, RunningService, ServiceExt},
     transport::{StreamableHttpClientTransport, TokioChildProcess},
 };
 use serde_json::Value;
-use tokio::{process::Command, runtime::Runtime};
+use tokio::{process::Command, runtime::Runtime, sync::mpsc};
 
 use crate::{
     config::{McpServerConfig, McpTransport},
     tool::{LoadedTool, Tool, ToolContext, ToolProvider},
 };
 
-type ClientService = RunningService<RoleClient, ()>;
+type ClientService = RunningService<RoleClient, ReloadNotifier>;
+
+#[derive(Clone)]
+struct ReloadNotifier {
+    sender: mpsc::UnboundedSender<()>,
+}
+
+impl ClientHandler for ReloadNotifier {
+    fn on_tool_list_changed(
+        &self,
+        _context: NotificationContext<RoleClient>,
+    ) -> impl Future<Output = ()> + MaybeSendFuture + '_ {
+        let _ = self.sender.send(());
+        std::future::ready(())
+    }
+}
 
 struct McpClient {
     runtime: &'static Runtime,
@@ -28,6 +44,7 @@ pub struct McpToolProvider {
     tools: Vec<rmcp::model::Tool>,
     timeout: Duration,
     max_output_chars: usize,
+    reload_receiver: Option<mpsc::UnboundedReceiver<()>>,
 }
 
 impl McpToolProvider {
@@ -70,6 +87,7 @@ impl McpToolProvider {
         let args = config.args.clone();
         let transport = config.transport;
         let url = config.url.clone();
+        let (reload_sender, reload_receiver) = mpsc::unbounded_channel();
 
         runtime.spawn(async move {
             let result = async {
@@ -83,14 +101,22 @@ impl McpToolProvider {
                             .stderr(std::process::Stdio::null());
                         let transport = TokioChildProcess::new(command)
                             .context("无法启动 MCP Server 子进程")?;
-                        ().serve(transport).await.context("MCP 初始化握手失败")?
+                        ReloadNotifier {
+                            sender: reload_sender,
+                        }
+                        .serve(transport)
+                        .await
+                        .context("MCP 初始化握手失败")?
                     }
                     McpTransport::Http => {
                         let url = url.expect("HTTP transport 已校验 url");
                         let transport = StreamableHttpClientTransport::from_uri(url);
-                        ().serve(transport)
-                            .await
-                            .context("MCP HTTP 初始化握手失败")?
+                        ReloadNotifier {
+                            sender: reload_sender,
+                        }
+                        .serve(transport)
+                        .await
+                        .context("MCP HTTP 初始化握手失败")?
                     }
                 };
                 let tools = service
@@ -117,7 +143,40 @@ impl McpToolProvider {
             tools,
             timeout,
             max_output_chars: config.max_output_chars,
+            reload_receiver: Some(reload_receiver),
         })
+    }
+
+    pub fn spawn_reload_listener(
+        &mut self,
+        registry: Arc<crate::tool::ToolRegistry>,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        let mut receiver = self.reload_receiver.take()?;
+        let mut provider = Self {
+            id: self.id.clone(),
+            client: Arc::clone(&self.client),
+            tools: self.tools.clone(),
+            timeout: self.timeout,
+            max_output_chars: self.max_output_chars,
+            reload_receiver: None,
+        };
+        Some(tokio::spawn(async move {
+            while receiver.recv().await.is_some() {
+                if let Err(error) = async {
+                    provider.tools = provider
+                        .client
+                        .service
+                        .list_all_tools()
+                        .await
+                        .context("MCP tools/list 热重载失败")?;
+                    registry.reload_from(&mut provider).await
+                }
+                .await
+                {
+                    tracing::warn!(provider = provider.id, error = %format!("{error:#}"), "MCP 工具热重载失败，保留旧工具表");
+                }
+            }
+        }))
     }
 }
 

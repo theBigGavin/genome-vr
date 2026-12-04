@@ -9,7 +9,13 @@ def respond(request_id, result):
     sys.stdout.flush()
 
 
+def notify(method):
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "method": method, "params": {}}) + "\n")
+    sys.stdout.flush()
+
+
 def main():
+    extra_enabled = False
     for line in sys.stdin:
         try:
             request = json.loads(line)
@@ -44,12 +50,25 @@ def main():
                     "description": "返回长文本",
                     "inputSchema": {"type": "object"},
                 },
-            ]})
+                {
+                    "name": "enable_extra",
+                    "description": "启用额外工具并发送列表变更通知",
+                    "inputSchema": {"type": "object"},
+                },
+            ] + ([{
+                "name": "extra",
+                "description": "热加载新增的额外工具",
+                "inputSchema": {"type": "object"},
+            }] if extra_enabled else [])})
         elif method == "tools/call":
             params = request.get("params", {})
             name = params.get("name")
             arguments = params.get("arguments", {})
-            if name == "slow":
+            if name == "enable_extra":
+                extra_enabled = True
+                text = "extra enabled"
+                notify("notifications/tools/list_changed")
+            elif name == "slow":
                 time.sleep(5)
                 text = "slow done"
             elif name == "long":

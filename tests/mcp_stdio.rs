@@ -32,9 +32,10 @@ fn tool_call(name: &str, arguments: &str) -> ToolCall {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stdio_mcp_discovers_calls_and_handles_failures() -> anyhow::Result<()> {
     let mut provider = McpToolProvider::connect(server_config(30)).await?;
-    let mut registry = ToolRegistry::new();
-    assert_eq!(registry.load_from(&mut provider).await?, 3);
+    let registry = ToolRegistry::new();
+    assert_eq!(registry.load_from(&mut provider).await?, 4);
     let registry = Arc::new(registry);
+    let _reload_task = provider.spawn_reload_listener(Arc::clone(&registry));
 
     let tools = Arc::clone(&registry);
     let output = tokio::task::spawn_blocking(move || {
@@ -55,6 +56,26 @@ async fn stdio_mcp_discovers_calls_and_handles_failures() -> anyhow::Result<()> 
     assert!(output.succeeded);
     assert_eq!(output.content.chars().count(), 12);
     assert!(output.content.ends_with('…'));
+
+    let tools = Arc::clone(&registry);
+    let output = tokio::task::spawn_blocking(move || {
+        tools.execute_detailed(
+            &tool_call("mcp__echo__enable_extra", "{}"),
+            &ToolContext::default(),
+        )
+    })
+    .await?;
+    assert!(output.succeeded);
+    for _ in 0..50 {
+        if registry.contains("mcp__echo__extra") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        registry.contains("mcp__echo__extra"),
+        "tools/list_changed 应触发热重载"
+    );
 
     let tools = Arc::clone(&registry);
     let output = tokio::task::spawn_blocking(move || {

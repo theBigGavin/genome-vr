@@ -18,7 +18,11 @@ pub use run_command::{CommandApprover, RunCommandTool};
 pub use search_text::SearchTextTool;
 pub use write_file::{WriteApprover, WriteFileTool};
 
-use std::{collections::BTreeMap, fmt, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    fmt,
+    sync::{Arc, RwLock},
+};
 
 use anyhow::bail;
 use tracing::{debug, info};
@@ -78,6 +82,7 @@ pub struct LoadedTool {
     pub description: String,
     pub parameters: serde_json::Value,
     pub tool: Arc<dyn Tool>,
+    pub source: String,
 }
 
 impl fmt::Debug for LoadedTool {
@@ -87,6 +92,7 @@ impl fmt::Debug for LoadedTool {
             .field("name", &self.name)
             .field("description", &self.description)
             .field("parameters", &self.parameters)
+            .field("source", &self.source)
             .finish_non_exhaustive()
     }
 }
@@ -102,6 +108,7 @@ impl LoadedTool {
             description: tool.description().to_owned(),
             parameters: tool.parameters(),
             tool,
+            source: "manual".to_owned(),
         }
     }
 
@@ -126,8 +133,8 @@ pub struct ToolExecution {
 
 /// 保存所有已注册工具，并统一生成声明和执行调用。
 pub struct ToolRegistry {
-    // BTreeMap 让工具按名称稳定排序，便于日志和测试。
-    tools: BTreeMap<String, LoadedTool>,
+    // 读写锁让重载可以原子替换一个 Provider，同时保留其他来源。
+    tools: RwLock<BTreeMap<String, LoadedTool>>,
 }
 
 impl Default for ToolRegistry {
@@ -139,7 +146,7 @@ impl Default for ToolRegistry {
 impl ToolRegistry {
     pub fn new() -> Self {
         Self {
-            tools: BTreeMap::new(),
+            tools: RwLock::new(BTreeMap::new()),
         }
     }
 
@@ -149,34 +156,87 @@ impl ToolRegistry {
 
     pub fn register_loaded(&mut self, loaded: LoadedTool) -> anyhow::Result<()> {
         Self::validate_name(&loaded.name)?;
-        if self.tools.contains_key(&loaded.name) {
+        let mut tools = self
+            .tools
+            .write()
+            .map_err(|_| anyhow::anyhow!("工具注册表写锁已损坏"))?;
+        if tools.contains_key(&loaded.name) {
             bail!("工具重复注册：{}", loaded.name);
         }
 
         debug!(tool = %loaded.name, "注册工具");
-        self.tools.insert(loaded.name.clone(), loaded);
+        tools.insert(loaded.name.clone(), loaded);
         Ok(())
     }
 
     /// 先完整发现与校验，再一次性注册，避免失败时留下半套工具。
-    pub async fn load_from<P: ToolProvider>(&mut self, provider: &mut P) -> anyhow::Result<usize> {
+    pub async fn load_from<P: ToolProvider>(&self, provider: &mut P) -> anyhow::Result<usize> {
         let provider_id = provider.id().to_owned();
         let loaded = provider.discover().await?;
         let mut names = std::collections::BTreeSet::new();
 
-        for tool in &loaded {
-            Self::validate_name(&tool.name)?;
-            if self.tools.contains_key(&tool.name) || !names.insert(&tool.name) {
-                bail!("工具提供方 {provider_id} 出现重复工具：{}", tool.name);
+        {
+            let existing = self
+                .tools
+                .read()
+                .map_err(|_| anyhow::anyhow!("工具注册表读锁已损坏"))?;
+            for tool in &loaded {
+                Self::validate_name(&tool.name)?;
+                if existing.contains_key(&tool.name) || !names.insert(&tool.name) {
+                    bail!("工具提供方 {provider_id} 出现重复工具：{}", tool.name);
+                }
             }
         }
 
         let count = loaded.len();
-        for tool in loaded {
+        let mut tools = self
+            .tools
+            .write()
+            .map_err(|_| anyhow::anyhow!("工具注册表写锁已损坏"))?;
+        for mut tool in loaded {
             debug!(provider = provider_id, tool = %tool.name, "动态注册工具");
-            self.tools.insert(tool.name.clone(), tool);
+            tool.source = provider_id.clone();
+            tools.insert(tool.name.clone(), tool);
         }
         info!(provider = provider_id, count, "工具提供方加载完成");
+        Ok(count)
+    }
+
+    /// 仅替换指定 Provider 的工具，其他来源和失败前的旧表保持不变。
+    pub async fn reload_from<P: ToolProvider>(&self, provider: &mut P) -> anyhow::Result<usize> {
+        let provider_id = provider.id().to_owned();
+        let loaded = provider.discover().await?;
+        let mut names = std::collections::BTreeSet::new();
+
+        {
+            let existing = self
+                .tools
+                .read()
+                .map_err(|_| anyhow::anyhow!("工具注册表读锁已损坏"))?;
+            for tool in &loaded {
+                Self::validate_name(&tool.name)?;
+                if !names.insert(&tool.name) {
+                    bail!("工具提供方 {provider_id} 出现重复工具：{}", tool.name);
+                }
+                if existing.iter().any(|(name, existing_tool)| {
+                    name == &tool.name && existing_tool.source != provider_id
+                }) {
+                    bail!("工具名称与其他提供方冲突：{}", tool.name);
+                }
+            }
+        }
+
+        let count = loaded.len();
+        let mut tools = self
+            .tools
+            .write()
+            .map_err(|_| anyhow::anyhow!("工具注册表写锁已损坏"))?;
+        tools.retain(|_, tool| tool.source != provider_id);
+        for mut tool in loaded {
+            tool.source = provider_id.clone();
+            tools.insert(tool.name.clone(), tool);
+        }
+        info!(provider = provider_id, count, "工具提供方热重载完成");
         Ok(count)
     }
 
@@ -188,16 +248,26 @@ impl ToolRegistry {
     }
 
     pub fn len(&self) -> usize {
-        self.tools.len()
+        self.tools.read().map(|tools| tools.len()).unwrap_or(0)
     }
 
     pub fn is_empty(&self) -> bool {
-        self.tools.is_empty()
+        self.len() == 0
+    }
+
+    pub fn contains(&self, name: &str) -> bool {
+        self.tools
+            .read()
+            .map(|tools| tools.contains_key(name))
+            .unwrap_or(false)
     }
 
     /// 每次模型请求都使用同一份注册表快照生成声明。
     pub fn definitions(&self) -> Vec<ToolDefinition> {
-        self.tools.values().map(LoadedTool::definition).collect()
+        self.tools
+            .read()
+            .map(|tools| tools.values().map(LoadedTool::definition).collect())
+            .unwrap_or_default()
     }
 
     /// 根据模型给出的名称找到工具。
@@ -208,15 +278,17 @@ impl ToolRegistry {
     }
 
     pub fn execute_detailed(&self, call: &ToolCall, context: &ToolContext) -> ToolExecution {
-        let result = self
-            .tools
-            .get(&call.function.name)
-            .ok_or_else(|| anyhow::anyhow!("未知工具：{}", call.function.name))
-            .and_then(|loaded| {
-                loaded
-                    .tool
-                    .execute_with_context(&call.function.arguments, context)
-            });
+        let result = match self.tools.read() {
+            Ok(tools) => tools
+                .get(&call.function.name)
+                .ok_or_else(|| anyhow::anyhow!("未知工具：{}", call.function.name))
+                .and_then(|loaded| {
+                    loaded
+                        .tool
+                        .execute_with_context(&call.function.arguments, context)
+                }),
+            Err(_) => Err(anyhow::anyhow!("工具注册表读锁已损坏")),
+        };
 
         match result {
             Ok(content) => ToolExecution {
@@ -246,13 +318,35 @@ impl ToolRegistry {
 mod tests {
     use super::*;
 
+    struct DenyWrite;
+    impl WriteApprover for DenyWrite {
+        fn approve(
+            &self,
+            _path: &std::path::Path,
+            _existing: Option<&str>,
+            _new_content: &str,
+        ) -> bool {
+            false
+        }
+    }
+
     struct StaticProvider {
+        id: String,
         tools: Vec<LoadedTool>,
+    }
+
+    impl StaticProvider {
+        fn new(id: &str, tools: Vec<LoadedTool>) -> Self {
+            Self {
+                id: id.to_owned(),
+                tools,
+            }
+        }
     }
 
     impl ToolProvider for StaticProvider {
         fn id(&self) -> &str {
-            "test"
+            &self.id
         }
 
         async fn discover(&mut self) -> anyhow::Result<Vec<LoadedTool>> {
@@ -265,12 +359,56 @@ mod tests {
         let mut registry = ToolRegistry::new();
         registry.register(ReadFileTool)?;
 
-        let mut provider = StaticProvider {
-            tools: vec![LoadedTool::new(ReadFileTool), LoadedTool::new(ListDirTool)],
-        };
+        let mut provider = StaticProvider::new(
+            "test",
+            vec![LoadedTool::new(ReadFileTool), LoadedTool::new(ListDirTool)],
+        );
         let error = registry.load_from(&mut provider).await.unwrap_err();
         assert!(error.to_string().contains("重复工具"));
         assert_eq!(registry.len(), 1, "失败时不应部分加载 list_dir");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reload_replaces_only_its_own_provider_and_preserves_on_failure() -> anyhow::Result<()>
+    {
+        let registry = ToolRegistry::new();
+        registry
+            .load_from(&mut StaticProvider::new(
+                "alpha",
+                vec![LoadedTool::new(ReadFileTool)],
+            ))
+            .await?;
+        registry
+            .load_from(&mut StaticProvider::new(
+                "beta",
+                vec![LoadedTool::new(ListDirTool)],
+            ))
+            .await?;
+
+        registry
+            .reload_from(&mut StaticProvider::new(
+                "alpha",
+                vec![LoadedTool::new(WriteFileTool::new(
+                    std::env::current_dir()?,
+                    Arc::new(DenyWrite),
+                ))],
+            ))
+            .await?;
+        assert!(!registry.contains("read_file"));
+        assert!(registry.contains("write_file"));
+        assert!(registry.contains("list_dir"));
+
+        let error = registry
+            .reload_from(&mut StaticProvider::new(
+                "alpha",
+                vec![LoadedTool::new(ListDirTool)],
+            ))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("冲突"));
+        assert!(registry.contains("write_file"));
+        assert!(registry.contains("list_dir"));
         Ok(())
     }
 }

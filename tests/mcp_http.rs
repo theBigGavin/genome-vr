@@ -54,7 +54,7 @@ async fn streamable_http_discovers_and_calls_tools() -> anyhow::Result<()> {
     })
     .await?;
 
-    let mut registry = ToolRegistry::new();
+    let registry = ToolRegistry::new();
     assert_eq!(registry.load_from(&mut provider).await?, 1);
     let registry = Arc::new(registry);
     let output = tokio::task::spawn_blocking(move || {
