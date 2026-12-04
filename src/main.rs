@@ -303,7 +303,9 @@ async fn main() -> anyhow::Result<()> {
                     }
                 },
                 _ => {
-                    if let Some(raw_page) = text.strip_prefix("/status history ") {
+                    if terminal.queue_command(text)? {
+                        // 队列管理命令立即生效，不进入模型或提交队列。
+                    } else if let Some(raw_page) = text.strip_prefix("/status history ") {
                         match raw_page.trim().parse::<usize>() {
                             Ok(page) if page > 0 => {
                                 match status_history_text(&orchestrator, &terminal, page) {
@@ -770,6 +772,9 @@ fn help_text() -> &'static str {
      /history      查看当前会话\n\
      /status       查看本轮模型与工具明细\n\
      /status history [页码] 查看历史执行报告\n\
+     /queue        查看待提交输入队列\n\
+     /queue drop <序号> 删除指定输入\n\
+     /queue clear  清空待提交输入\n\
      /notes        查看讨论与笔记\n\
      /sessions     列出会话，* 表示当前会话\n\
      /use <id>     切换会话\n\

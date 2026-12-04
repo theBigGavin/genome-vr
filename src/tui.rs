@@ -945,7 +945,7 @@ impl Tui {
 
         let mut redraw = false;
         while event::poll(Duration::ZERO)? {
-            let (control, event_redraw) = self.process_running_event(event::read()?);
+            let (control, event_redraw) = self.process_running_event(event::read()?)?;
             redraw |= event_redraw;
             if control == TuiControl::Cancel {
                 return Ok(control);
@@ -958,38 +958,98 @@ impl Tui {
         Ok(TuiControl::None)
     }
 
-    fn process_running_event(&mut self, event: Event) -> (TuiControl, bool) {
+    pub fn queue_command(&mut self, command: &str) -> io::Result<bool> {
+        let command = command.trim();
+        if command == "/queue" {
+            let report = self.queue_report();
+            self.system_message(&report)?;
+            return Ok(true);
+        }
+        if command == "/queue clear" {
+            let removed = self.pending_submissions.len();
+            self.pending_submissions.clear();
+            self.system_message(&format!("已清空 {removed} 条待提交输入。"))?;
+            return Ok(true);
+        }
+        if let Some(raw_index) = command.strip_prefix("/queue drop ") {
+            let index = raw_index.trim().parse::<usize>();
+            match index {
+                Ok(index) if index > 0 && index <= self.pending_submissions.len() => {
+                    let removed = self
+                        .pending_submissions
+                        .remove(index - 1)
+                        .expect("已校验队列索引");
+                    self.system_message(&format!(
+                        "已删除第 {index} 条待提交输入：{}",
+                        queue_preview(&removed, 80)
+                    ))?;
+                }
+                _ => {
+                    self.error_message("序号无效，请输入 /queue drop <有效序号>")?;
+                }
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    pub fn queue_report(&self) -> String {
+        if self.pending_submissions.is_empty() {
+            return "输入队列为空。".to_owned();
+        }
+        let mut output = format!(
+            "待提交输入：{} 条\n/queue drop <序号> 删除指定项，/queue clear 清空",
+            self.pending_submissions.len()
+        );
+        for (index, text) in self.pending_submissions.iter().enumerate() {
+            output.push_str(&format!("\n  #{} {}", index + 1, queue_preview(text, 100)));
+        }
+        output
+    }
+
+    fn queue_hint(&self) -> Option<String> {
+        let next = self.pending_submissions.front()?;
+        Some(format!(
+            "队列 {} 条 · 下一条：{} · /queue 管理",
+            self.pending_submissions.len(),
+            queue_preview(next, 24)
+        ))
+    }
+
+    fn process_running_event(&mut self, event: Event) -> io::Result<(TuiControl, bool)> {
         match event {
             Event::Key(key)
                 if key.kind == KeyEventKind::Press
                     && key.code == KeyCode::Char('c')
                     && key.modifiers.contains(KeyModifiers::CONTROL) =>
             {
-                (TuiControl::Cancel, false)
+                Ok((TuiControl::Cancel, false))
             }
             Event::Key(key) if key.kind == KeyEventKind::Press => {
-                if let EditAction::Submit(text) = self.process_edit_key(key) {
+                if let EditAction::Submit(text) = self.process_edit_key(key)
+                    && !self.queue_command(&text)?
+                {
                     self.pending_submissions.push_back(text);
                 }
-                (TuiControl::None, true)
+                Ok((TuiControl::None, true))
             }
             Event::Paste(text) => {
                 self.edit.insert_str(&text);
-                (TuiControl::None, true)
+                Ok((TuiControl::None, true))
             }
             Event::Mouse(mouse) => match mouse.kind {
                 MouseEventKind::ScrollUp => {
                     self.scroll_up_lines(3);
-                    (TuiControl::None, true)
+                    Ok((TuiControl::None, true))
                 }
                 MouseEventKind::ScrollDown => {
                     self.scroll_down_lines(3);
-                    (TuiControl::None, true)
+                    Ok((TuiControl::None, true))
                 }
-                _ => (TuiControl::None, false),
+                _ => Ok((TuiControl::None, false)),
             },
-            Event::Resize(_, _) => (TuiControl::None, true),
-            _ => (TuiControl::None, false),
+            Event::Resize(_, _) => Ok((TuiControl::None, true)),
+            _ => Ok((TuiControl::None, false)),
         }
     }
 
@@ -1309,7 +1369,9 @@ impl Tui {
             background_count,
             self.context_chars
         );
-        let navigation = if self.scroll.offset > 0 {
+        let navigation = if let Some(queue_hint) = self.queue_hint() {
+            queue_hint
+        } else if self.scroll.offset > 0 {
             format!(
                 "滚轮/PgDn 向下 · 已向上滚动 {}/{} 行",
                 self.scroll.offset, max_offset
@@ -1362,6 +1424,20 @@ impl Drop for Tui {
             );
         }
     }
+}
+
+fn queue_preview(text: &str, max_chars: usize) -> String {
+    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.chars().count() <= max_chars {
+        return normalized;
+    }
+    if max_chars <= 1 {
+        return "…".chars().take(max_chars).collect();
+    }
+    format!(
+        "{}…",
+        normalized.chars().take(max_chars - 1).collect::<String>()
+    )
 }
 
 fn stage_label(stage: ExecutionStage) -> &'static str {
@@ -1938,7 +2014,7 @@ mod tests {
         let (control, redraw) = tui.process_running_event(Event::Key(KeyEvent::new(
             KeyCode::Char('x'),
             KeyModifiers::NONE,
-        )));
+        )))?;
         assert_eq!(control, TuiControl::None);
         assert!(redraw);
         assert_eq!(tui.edit.text(), "x");
@@ -1948,7 +2024,7 @@ mod tests {
             column: 1,
             row: 1,
             modifiers: KeyModifiers::NONE,
-        }));
+        }))?;
         assert_eq!(control, TuiControl::None);
         assert!(redraw);
         assert!(tui.scroll.offset > 0);
@@ -1957,17 +2033,56 @@ mod tests {
         let (control, redraw) = tui.process_running_event(Event::Key(KeyEvent::new(
             KeyCode::Enter,
             KeyModifiers::NONE,
-        )));
+        )))?;
         assert_eq!(control, TuiControl::None);
         assert!(redraw);
         assert_eq!(tui.pending_submissions, VecDeque::from(["x".to_owned()]));
         assert!(tui.edit.text().is_empty());
+        assert!(
+            tui.queue_hint()
+                .expect("应显示队列提示")
+                .contains("下一条：x")
+        );
+
+        tui.edit.set_text("/queue drop 1");
+        let (control, _) = tui.process_running_event(Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )))?;
+        assert_eq!(control, TuiControl::None);
+        assert!(tui.pending_submissions.is_empty());
 
         let (control, _) = tui.process_running_event(Event::Key(KeyEvent::new(
             KeyCode::Char('c'),
             KeyModifiers::CONTROL,
-        )));
+        )))?;
         assert_eq!(control, TuiControl::Cancel);
+        Ok(())
+    }
+
+    #[test]
+    fn queue_commands_report_drop_and_clear_pending_input() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let input = Input::open(&directory.path().join("history.txt"))?;
+        let mut tui = Tui::new(input, TuiHandle::new(false))?;
+        tui.pending_submissions =
+            VecDeque::from(["第一条\n带详情".to_owned(), "第二条".to_owned()]);
+
+        let report = tui.queue_report();
+        assert!(report.contains("待提交输入：2 条"));
+        assert!(report.contains("#1 第一条 带详情"));
+        assert!(report.contains("#2 第二条"));
+
+        assert!(tui.queue_command("/queue drop 1")?);
+        assert_eq!(
+            tui.pending_submissions,
+            VecDeque::from(["第二条".to_owned()])
+        );
+        assert!(tui.queue_command("/queue drop 9")?);
+        assert_eq!(tui.pending_submissions.len(), 1);
+        assert!(tui.queue_command("/queue clear")?);
+        assert!(tui.pending_submissions.is_empty());
+        assert_eq!(tui.queue_report(), "输入队列为空。");
         Ok(())
     }
 
