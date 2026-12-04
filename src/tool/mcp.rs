@@ -5,7 +5,10 @@ use rmcp::{
     ClientHandler,
     model::{CallToolRequestParams, CallToolResult, RawContent as ContentBlock},
     service::{MaybeSendFuture, NotificationContext, RoleClient, RunningService, ServiceExt},
-    transport::{StreamableHttpClientTransport, TokioChildProcess},
+    transport::{
+        StreamableHttpClientTransport, TokioChildProcess,
+        streamable_http_client::StreamableHttpClientTransportConfig,
+    },
 };
 use serde_json::Value;
 use tokio::{process::Command, runtime::Runtime, sync::mpsc};
@@ -66,6 +69,14 @@ impl McpToolProvider {
             }
             _ => {}
         }
+        if config.transport == McpTransport::Http
+            && config
+                .bearer_token
+                .as_deref()
+                .is_some_and(|token| token.trim().is_empty())
+        {
+            bail!("HTTP bearer_token 不能为空；不需要认证时请移除此项");
+        }
         if config.request_timeout_ms == 0 {
             bail!("MCP request_timeout_ms 必须大于 0");
         }
@@ -87,6 +98,7 @@ impl McpToolProvider {
         let args = config.args.clone();
         let transport = config.transport;
         let url = config.url.clone();
+        let bearer_token = config.bearer_token.clone();
         let (reload_sender, reload_receiver) = mpsc::unbounded_channel();
 
         runtime.spawn(async move {
@@ -110,7 +122,13 @@ impl McpToolProvider {
                     }
                     McpTransport::Http => {
                         let url = url.expect("HTTP transport 已校验 url");
-                        let transport = StreamableHttpClientTransport::from_uri(url);
+                        let transport_config = StreamableHttpClientTransportConfig::with_uri(url);
+                        let transport_config = match bearer_token {
+                            Some(token) => transport_config.auth_header(token),
+                            None => transport_config,
+                        };
+                        let transport =
+                            StreamableHttpClientTransport::from_config(transport_config);
                         ReloadNotifier {
                             sender: reload_sender,
                         }

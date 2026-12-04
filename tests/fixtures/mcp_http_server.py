@@ -20,7 +20,14 @@ class McpHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def authorized(self):
+        token = getattr(self.server, "token", None)
+        return token is None or self.headers.get("Authorization") == f"Bearer {token}"
+
     def do_POST(self):
+        if not self.authorized():
+            self.send_error(401)
+            return
         try:
             length = int(self.headers.get("Content-Length", "0"))
             request = json.loads(self.rfile.read(length))
@@ -70,6 +77,9 @@ class McpHandler(BaseHTTPRequestHandler):
             self.end_headers()
 
     def do_GET(self):
+        if not self.authorized():
+            self.send_error(401)
+            return
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-cache")
@@ -83,6 +93,9 @@ class McpHandler(BaseHTTPRequestHandler):
             pass
 
     def do_DELETE(self):
+        if not self.authorized():
+            self.send_error(401)
+            return
         self.send_response(200)
         self.send_header("Content-Length", "0")
         self.end_headers()
@@ -91,8 +104,10 @@ class McpHandler(BaseHTTPRequestHandler):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, required=True)
+    parser.add_argument("--token")
     args = parser.parse_args()
     server = ThreadingHTTPServer(("127.0.0.1", args.port), McpHandler)
+    server.token = args.token
     server.daemon_threads = True
     server.serve_forever()
 

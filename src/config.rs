@@ -53,6 +53,8 @@ pub struct McpServerConfig {
     #[serde(default)]
     pub url: Option<String>,
     #[serde(default)]
+    pub bearer_token: Option<String>,
+    #[serde(default)]
     pub args: Vec<String>,
     #[serde(default = "default_mcp_enabled")]
     pub enabled: bool,

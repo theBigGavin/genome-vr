@@ -11,6 +11,7 @@ fn server_config(timeout_ms: u64) -> McpServerConfig {
         name: "echo".to_owned(),
         transport: McpTransport::Stdio,
         url: None,
+        bearer_token: None,
         command: "python3".to_owned(),
         args: vec!["tests/fixtures/mcp_echo_server.py".to_owned()],
         enabled: true,
