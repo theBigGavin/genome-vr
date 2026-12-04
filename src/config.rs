@@ -43,6 +43,15 @@ pub enum McpTransport {
     Http,
 }
 
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum McpApprovalPolicy {
+    Allow,
+    #[default]
+    Ask,
+    Deny,
+}
+
 #[derive(Clone, Deserialize)]
 pub struct McpServerConfig {
     pub name: String,
@@ -54,6 +63,10 @@ pub struct McpServerConfig {
     pub url: Option<String>,
     #[serde(default)]
     pub bearer_token: Option<String>,
+    #[serde(default)]
+    pub approval: McpApprovalPolicy,
+    #[serde(default)]
+    pub tools: Vec<String>,
     #[serde(default)]
     pub args: Vec<String>,
     #[serde(default = "default_mcp_enabled")]

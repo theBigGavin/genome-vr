@@ -11,7 +11,7 @@ mod write_file;
 
 pub use builtin::BuiltinToolProvider;
 pub use list_dir::ListDirTool;
-pub use mcp::McpToolProvider;
+pub use mcp::{McpApprover, McpToolProvider};
 pub use patch_file::PatchFileTool;
 pub use read_file::ReadFileTool;
 pub use run_command::{CommandApprover, RunCommandTool};

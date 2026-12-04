@@ -8,7 +8,10 @@ use genome_vr::{
     logging,
     model::{ExecutionReport, HttpProvider, Message},
     orchestrator::Orchestrator,
-    tool::{BuiltinToolProvider, CommandApprover, McpToolProvider, ToolRegistry, WriteApprover},
+    tool::{
+        BuiltinToolProvider, CommandApprover, McpApprover, McpToolProvider, ToolRegistry,
+        WriteApprover,
+    },
     tui::{Tui, TuiControl, TuiHandle, TuiInput, log_writer},
     work::WorkStore,
 };
@@ -87,6 +90,34 @@ impl CommandApprover for CliCommandApprover {
                 Ok(_) => answer.trim() == "yes",
                 Err(error) => {
                     eprintln!("读取命令确认失败：{error}");
+                    false
+                }
+            }
+        })
+    }
+}
+
+struct CliMcpApprover {
+    ui: TuiHandle,
+}
+
+impl McpApprover for CliMcpApprover {
+    fn approve(&self, server: &str, tool: &str, arguments: &str) -> bool {
+        self.ui.with_approval_terminal("等待 MCP 工具审批", || {
+            println!("\n模型请求调用 MCP 工具：{server} / {tool}");
+            println!("参数：{arguments}");
+            print!("输入 yes 批准执行，其他输入拒绝：");
+
+            if let Err(error) = io::stdout().flush() {
+                eprintln!("无法显示 MCP 确认提示：{error}");
+                return false;
+            }
+
+            let mut answer = String::new();
+            match io::stdin().read_line(&mut answer) {
+                Ok(_) => answer.trim() == "yes",
+                Err(error) => {
+                    eprintln!("读取 MCP 确认失败：{error}");
                     false
                 }
             }
@@ -181,7 +212,12 @@ async fn main() -> anyhow::Result<()> {
         .filter(|server| server.enabled)
     {
         let server_name = server.name.clone();
-        match McpToolProvider::connect(server).await {
+        match McpToolProvider::connect_with_approver(
+            server,
+            Arc::new(CliMcpApprover { ui: ui.clone() }),
+        )
+        .await
+        {
             Ok(mut provider) => match tools.load_from(&mut provider).await {
                 Ok(_) => {
                     let _reload_task = provider.spawn_reload_listener(Arc::clone(&tools));

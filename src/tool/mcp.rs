@@ -14,9 +14,20 @@ use serde_json::Value;
 use tokio::{process::Command, runtime::Runtime, sync::mpsc};
 
 use crate::{
-    config::{McpServerConfig, McpTransport},
+    config::{McpApprovalPolicy, McpServerConfig, McpTransport},
     tool::{LoadedTool, Tool, ToolContext, ToolProvider},
 };
+
+pub trait McpApprover: Send + Sync {
+    fn approve(&self, server: &str, tool: &str, arguments: &str) -> bool;
+}
+
+struct AllowAllMcpApprover;
+impl McpApprover for AllowAllMcpApprover {
+    fn approve(&self, _server: &str, _tool: &str, _arguments: &str) -> bool {
+        true
+    }
+}
 
 type ClientService = RunningService<RoleClient, ReloadNotifier>;
 
@@ -47,11 +58,21 @@ pub struct McpToolProvider {
     tools: Vec<rmcp::model::Tool>,
     timeout: Duration,
     max_output_chars: usize,
+    approval: McpApprovalPolicy,
+    approver: Arc<dyn McpApprover>,
+    allowlist: Vec<String>,
     reload_receiver: Option<mpsc::UnboundedReceiver<()>>,
 }
 
 impl McpToolProvider {
     pub async fn connect(config: McpServerConfig) -> anyhow::Result<Self> {
+        Self::connect_with_approver(config, Arc::new(AllowAllMcpApprover)).await
+    }
+
+    pub async fn connect_with_approver(
+        config: McpServerConfig,
+        approver: Arc<dyn McpApprover>,
+    ) -> anyhow::Result<Self> {
         if config.name.trim().is_empty() {
             bail!("MCP Server 的 name 不能为空");
         }
@@ -161,6 +182,9 @@ impl McpToolProvider {
             tools,
             timeout,
             max_output_chars: config.max_output_chars,
+            approval: config.approval,
+            approver,
+            allowlist: config.tools,
             reload_receiver: Some(reload_receiver),
         })
     }
@@ -176,6 +200,9 @@ impl McpToolProvider {
             tools: self.tools.clone(),
             timeout: self.timeout,
             max_output_chars: self.max_output_chars,
+            approval: self.approval,
+            approver: Arc::clone(&self.approver),
+            allowlist: self.allowlist.clone(),
             reload_receiver: None,
         };
         Some(tokio::spawn(async move {
@@ -208,6 +235,13 @@ impl ToolProvider for McpToolProvider {
         Ok(self
             .tools
             .iter()
+            .filter(|tool| {
+                self.allowlist.is_empty()
+                    || self
+                        .allowlist
+                        .iter()
+                        .any(|allowed| allowed == &tool.name.to_string())
+            })
             .map(|tool| {
                 LoadedTool::from_arc(Arc::new(McpTool {
                     name: format!("mcp__{server_name}__{}", tool.name),
@@ -221,6 +255,9 @@ impl ToolProvider for McpToolProvider {
                     client: Arc::clone(&self.client),
                     timeout: self.timeout,
                     max_output_chars: self.max_output_chars,
+                    approval: self.approval,
+                    approver: Arc::clone(&self.approver),
+                    server_name: server_name.clone(),
                 }))
             })
             .collect())
@@ -235,6 +272,9 @@ struct McpTool {
     client: Arc<McpClient>,
     timeout: Duration,
     max_output_chars: usize,
+    approval: McpApprovalPolicy,
+    approver: Arc<dyn McpApprover>,
+    server_name: String,
 }
 
 impl Tool for McpTool {
@@ -259,6 +299,20 @@ impl Tool for McpTool {
         arguments: &str,
         _context: &ToolContext,
     ) -> anyhow::Result<String> {
+        match self.approval {
+            McpApprovalPolicy::Allow => {}
+            McpApprovalPolicy::Deny => {
+                bail!("MCP 工具 {} 已被 approval=deny 策略禁止", self.remote_name);
+            }
+            McpApprovalPolicy::Ask
+                if !self
+                    .approver
+                    .approve(&self.server_name, &self.remote_name, arguments) =>
+            {
+                bail!("用户拒绝执行 MCP 工具 {}", self.remote_name);
+            }
+            McpApprovalPolicy::Ask => {}
+        }
         let arguments: Value = serde_json::from_str(arguments).context("MCP 参数不是有效 JSON")?;
         let Value::Object(arguments) = arguments else {
             bail!("MCP 参数必须是 JSON object");
