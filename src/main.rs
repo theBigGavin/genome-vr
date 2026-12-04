@@ -268,15 +268,23 @@ async fn main() -> anyhow::Result<()> {
                 }
                 "/wait" => {
                     terminal.set_status("等待后台任务");
-                    match tokio::time::timeout(Duration::from_secs(120), background_events.recv())
-                        .await
-                    {
-                        Ok(Some(event)) => {
+                    let completed = tokio::time::timeout(Duration::from_secs(120), async {
+                        while let Some(event) = background_events.recv().await {
+                            let finished = matches!(&event, BackgroundEvent::Finished(_));
                             handle_background_event(event, &mut session, &mut terminal)?;
+                            if finished {
+                                return Ok::<_, anyhow::Error>(true);
+                            }
                         }
-                        Ok(None) => {
+                        Ok(false)
+                    })
+                    .await;
+                    match completed {
+                        Ok(Ok(true)) => {}
+                        Ok(Ok(false)) => {
                             terminal.system_message("没有正在执行的后台任务。")?;
                         }
+                        Ok(Err(error)) => return Err(error),
                         Err(_) => {
                             terminal.system_message("等待后台任务超时，请稍后继续。")?;
                         }
