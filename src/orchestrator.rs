@@ -126,6 +126,8 @@ impl<P: ModelProvider> Orchestrator<P> {
             StreamEvent::Text(text) => on_event(&text),
             StreamEvent::Finished => on_event("\n"),
             StreamEvent::Stage(_)
+            | StreamEvent::ModelStarted
+            | StreamEvent::ModelFinished { .. }
             | StreamEvent::ToolStarted { .. }
             | StreamEvent::ToolFinished { .. } => {}
         })
@@ -156,7 +158,7 @@ impl<P: ModelProvider> Orchestrator<P> {
             return Ok(result);
         }
 
-        let decision = self.route(input, history).await?;
+        let decision = self.route(input, history, on_event).await?;
 
         match decision.action {
             RouteAction::Direct => {
@@ -266,7 +268,9 @@ impl<P: ModelProvider> Orchestrator<P> {
         }
 
         on_event(StreamEvent::Stage(ExecutionStage::Confirming));
-        let decision = self.classify_confirmation(proposal, input, history).await?;
+        let decision = self
+            .classify_confirmation(proposal, input, history, on_event)
+            .await?;
         match decision {
             ConfirmationDecision::Confirm => {
                 self.store
@@ -400,6 +404,7 @@ impl<P: ModelProvider> Orchestrator<P> {
         proposal: &ProposalRecord,
         input: &str,
         history: &[Message],
+        on_event: &mut dyn FnMut(StreamEvent),
     ) -> anyhow::Result<ConfirmationDecision> {
         let mut messages = vec![Message::text(
             "system",
@@ -427,7 +432,14 @@ impl<P: ModelProvider> Orchestrator<P> {
             ),
         ));
 
-        let reply = self.provider.complete(&messages, &[]).await?;
+        let reply = self
+            .provider
+            .complete_streaming(&messages, &[], &mut |event| {
+                if !matches!(&event, StreamEvent::Text(_) | StreamEvent::Finished) {
+                    on_event(event);
+                }
+            })
+            .await?;
         let content = reply.content.context("确认意图分析没有返回文本")?;
         let decision = parse_confirmation_decision(&content)?;
         debug!(proposal_id = %proposal.id, decision = ?decision, "用户确认意图分析完成");
@@ -512,7 +524,12 @@ impl<P: ModelProvider> Orchestrator<P> {
         })
     }
 
-    async fn route(&mut self, input: &str, history: &[Message]) -> anyhow::Result<RouteDecision> {
+    async fn route(
+        &mut self,
+        input: &str,
+        history: &[Message],
+        on_event: &mut dyn FnMut(StreamEvent),
+    ) -> anyhow::Result<RouteDecision> {
         let lanes = self.store.ensure_fresh_lane_summaries()?;
         debug!(
             input_chars = input.chars().count(),
@@ -546,7 +563,14 @@ impl<P: ModelProvider> Orchestrator<P> {
             format!("用户输入：\n{input}\n\n可用 Lane：\n{lane_json}"),
         ));
 
-        let reply = self.provider.complete(&messages, &[]).await?;
+        let reply = self
+            .provider
+            .complete_streaming(&messages, &[], &mut |event| {
+                if !matches!(&event, StreamEvent::Text(_) | StreamEvent::Finished) {
+                    on_event(event);
+                }
+            })
+            .await?;
         let content = reply.content.context("路由器没有返回文本")?;
         let decision = parse_route(&content)?;
 
@@ -627,6 +651,8 @@ impl<P: ModelProvider> Orchestrator<P> {
                 if matches!(
                     &event,
                     StreamEvent::Stage(_)
+                        | StreamEvent::ModelStarted
+                        | StreamEvent::ModelFinished { .. }
                         | StreamEvent::ToolStarted { .. }
                         | StreamEvent::ToolFinished { .. }
                 ) {

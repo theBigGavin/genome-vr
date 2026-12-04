@@ -28,7 +28,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use crate::{
     background::BackgroundEvent,
     input::Input,
-    model::{ExecutionStage, StreamEvent, ToolOutcome},
+    model::{ExecutionStage, StreamEvent, TokenUsage, ToolOutcome},
     terminal::Terminal,
 };
 
@@ -484,6 +484,15 @@ pub enum TuiControl {
     Cancel,
 }
 
+#[derive(Default)]
+struct ModelMetrics {
+    requests: usize,
+    last_elapsed_ms: Option<u64>,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    total_tokens: u64,
+}
+
 /// 真实 TTY 的全屏呈现层，非 TTY 自动复用原有 Terminal。
 pub struct Tui {
     plain: Terminal<io::Stdout>,
@@ -496,6 +505,7 @@ pub struct Tui {
     context_chars: usize,
     turn_started: Option<Instant>,
     last_turn_elapsed: Duration,
+    model_metrics: ModelMetrics,
     background_activity: Option<Arc<AtomicUsize>>,
     lines: VecDeque<DisplayLine>,
     current_text: String,
@@ -540,6 +550,7 @@ impl Tui {
             context_chars: 0,
             turn_started: None,
             last_turn_elapsed: Duration::ZERO,
+            model_metrics: ModelMetrics::default(),
             background_activity: None,
             lines: VecDeque::new(),
             current_text: String::new(),
@@ -593,6 +604,7 @@ impl Tui {
         self.streamed_text = false;
         self.current_text.clear();
         self.tool_calls_used = 0;
+        self.model_metrics = ModelMetrics::default();
         self.turn_started = Some(Instant::now());
         self.last_turn_elapsed = Duration::ZERO;
         self.set_status("路由中");
@@ -675,6 +687,17 @@ impl Tui {
                 self.set_status(stage_label(stage));
                 self.draw()
             }
+            StreamEvent::ModelStarted => {
+                self.model_metrics.requests += 1;
+                self.model_metrics.last_elapsed_ms = None;
+                self.set_status("模型请求中");
+                self.draw()
+            }
+            StreamEvent::ModelFinished { elapsed_ms, usage } => {
+                self.record_model_finished(elapsed_ms, usage);
+                self.set_status(&format!("模型响应 {}", tool_elapsed(elapsed_ms)));
+                self.draw()
+            }
             StreamEvent::ToolStarted { name, used } => {
                 self.tool_calls_used = used;
                 self.set_status(&format!("工具 {name}"));
@@ -694,10 +717,27 @@ impl Tui {
         }
     }
 
+    fn record_model_finished(&mut self, elapsed_ms: u64, usage: Option<TokenUsage>) {
+        self.model_metrics.last_elapsed_ms = Some(elapsed_ms);
+        if let Some(usage) = usage {
+            self.model_metrics.prompt_tokens += usage.prompt_tokens;
+            self.model_metrics.completion_tokens += usage.completion_tokens;
+            self.model_metrics.total_tokens += usage.total_tokens;
+        }
+    }
+
     pub fn handle_background_progress(&mut self, event: StreamEvent) -> io::Result<()> {
         match event {
             StreamEvent::Stage(stage) => {
                 self.set_status(stage_label(stage));
+                self.draw()
+            }
+            StreamEvent::ModelStarted => {
+                self.set_status("后台模型请求中");
+                self.draw()
+            }
+            StreamEvent::ModelFinished { elapsed_ms, .. } => {
+                self.set_status(&format!("后台模型响应 {}", tool_elapsed(elapsed_ms)));
                 self.draw()
             }
             StreamEvent::ToolStarted { name, .. } => {
@@ -1027,10 +1067,17 @@ impl Tui {
             )?;
         }
 
+        let model_elapsed = self
+            .model_metrics
+            .last_elapsed_ms
+            .map(tool_elapsed)
+            .unwrap_or_else(|| "—".to_owned());
         let status = format!(
-            "{} · 本轮 {}s · 工具 {}/{} · 后台 {} · ctx {}",
+            "{} · 本轮 {}s · 模型 {} · tok {} · 工具 {}/{} · 后台 {} · ctx {}",
             self.handle.status(),
             elapsed.as_secs(),
+            model_elapsed,
+            self.model_metrics.total_tokens,
             self.tool_calls_used,
             self.max_tool_calls,
             background_count,
@@ -1479,6 +1526,55 @@ mod tests {
         tui.finish_turn()?;
         assert!(tui.turn_started.is_none());
         assert_eq!(tui.handle.status(), "空闲");
+        Ok(())
+    }
+
+    #[test]
+    fn model_metrics_accumulate_only_foreground_usage() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let input = Input::open(&directory.path().join("history.txt"))?;
+        let mut tui = Tui::new(input, TuiHandle::new(false))?;
+        tui.begin_turn();
+
+        tui.handle_event(StreamEvent::ModelStarted)?;
+        tui.handle_event(StreamEvent::ModelFinished {
+            elapsed_ms: 12,
+            usage: Some(TokenUsage {
+                prompt_tokens: 10,
+                completion_tokens: 3,
+                total_tokens: 13,
+            }),
+        })?;
+        tui.handle_event(StreamEvent::ModelStarted)?;
+        tui.handle_event(StreamEvent::ModelFinished {
+            elapsed_ms: 42,
+            usage: Some(TokenUsage {
+                prompt_tokens: 5,
+                completion_tokens: 2,
+                total_tokens: 7,
+            }),
+        })?;
+
+        assert_eq!(tui.model_metrics.requests, 2);
+        assert_eq!(tui.model_metrics.last_elapsed_ms, Some(42));
+        assert_eq!(tui.model_metrics.prompt_tokens, 15);
+        assert_eq!(tui.model_metrics.completion_tokens, 5);
+        assert_eq!(tui.model_metrics.total_tokens, 20);
+
+        tui.handle_background_progress(StreamEvent::ModelFinished {
+            elapsed_ms: 99,
+            usage: Some(TokenUsage {
+                prompt_tokens: 100,
+                completion_tokens: 100,
+                total_tokens: 200,
+            }),
+        })?;
+        assert_eq!(tui.model_metrics.total_tokens, 20);
+        assert_eq!(tui.model_metrics.last_elapsed_ms, Some(42));
+
+        tui.begin_turn();
+        assert_eq!(tui.model_metrics.requests, 0);
+        assert_eq!(tui.model_metrics.total_tokens, 0);
         Ok(())
     }
 

@@ -137,6 +137,8 @@ pub async fn run_agent_with_limits_and_events<P: ModelProvider>(
             StreamEvent::Text(text) => on_text(&text),
             StreamEvent::Finished => on_text("\n"),
             StreamEvent::Stage(_)
+            | StreamEvent::ModelStarted
+            | StreamEvent::ModelFinished { .. }
             | StreamEvent::ToolStarted { .. }
             | StreamEvent::ToolFinished { .. } => {}
         }

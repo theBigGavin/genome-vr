@@ -1,4 +1,7 @@
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
 
 use anyhow::Context;
 use chrono::{DateTime, Utc};
@@ -87,6 +90,8 @@ impl ToolDefinition {
 #[derive(Deserialize)]
 struct ChatResponse {
     choices: Vec<Choice>,
+    #[serde(default)]
+    usage: Option<TokenUsage>,
 }
 
 #[derive(Deserialize)]
@@ -124,6 +129,16 @@ pub enum ExecutionStage {
     WaitingConfirmation,
 }
 
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+pub struct TokenUsage {
+    #[serde(default)]
+    pub prompt_tokens: u64,
+    #[serde(default)]
+    pub completion_tokens: u64,
+    #[serde(default)]
+    pub total_tokens: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ToolOutcome {
     Succeeded,
@@ -135,6 +150,11 @@ pub enum ToolOutcome {
 pub enum StreamEvent {
     Text(String),
     Stage(ExecutionStage),
+    ModelStarted,
+    ModelFinished {
+        elapsed_ms: u64,
+        usage: Option<TokenUsage>,
+    },
     ToolStarted {
         name: String,
         used: usize,
@@ -164,7 +184,13 @@ pub trait ModelProvider {
         tools: &[ToolDefinition],
         on_event: &mut dyn FnMut(StreamEvent),
     ) -> anyhow::Result<AssistantMessage> {
+        on_event(StreamEvent::ModelStarted);
+        let started = Instant::now();
         let reply = self.complete(messages, tools).await?;
+        on_event(StreamEvent::ModelFinished {
+            elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            usage: None,
+        });
         if let Some(content) = reply.content.as_deref() {
             on_event(StreamEvent::Text(content.to_owned()));
         }
@@ -302,9 +328,11 @@ impl HttpProvider {
                 messages,
                 tools,
                 stream,
-                &mut |text| {
-                    emitted = true;
-                    on_event(text);
+                &mut |event| {
+                    if matches!(&event, StreamEvent::Text(_)) {
+                        emitted = true;
+                    }
+                    on_event(event);
                 },
             )
             .await;
@@ -382,6 +410,8 @@ async fn chat(
     stream: bool,
     on_event: &mut dyn FnMut(StreamEvent),
 ) -> Result<AssistantMessage, ModelError> {
+    on_event(StreamEvent::ModelStarted);
+    let started = Instant::now();
     let request = ChatRequest {
         model,
         messages: messages.to_vec(),
@@ -427,12 +457,12 @@ async fn chat(
         });
     }
 
-    if stream {
-        parse_stream(response, on_event).await
+    let (reply, usage) = if stream {
+        parse_stream(response, on_event).await?
     } else {
         let response: ChatResponse = response.json().await.map_err(ModelError::Decode)?;
-        let reply = response
-            .choices
+        let ChatResponse { choices, usage } = response;
+        let reply = choices
             .into_iter()
             .next()
             .context("模型没有返回任何 choice")
@@ -443,13 +473,20 @@ async fn chat(
         if let Some(content) = reply.content.as_deref() {
             on_event(StreamEvent::Text(content.to_owned()));
         }
-        Ok(reply)
-    }
+        (reply, usage)
+    };
+    on_event(StreamEvent::ModelFinished {
+        elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        usage,
+    });
+    Ok(reply)
 }
 
 #[derive(Deserialize)]
 struct StreamChunk {
     choices: Vec<StreamChoice>,
+    #[serde(default)]
+    usage: Option<TokenUsage>,
 }
 
 #[derive(Deserialize)]
@@ -486,11 +523,12 @@ struct ToolCallBuilder {
 async fn parse_stream(
     response: reqwest::Response,
     on_event: &mut dyn FnMut(StreamEvent),
-) -> Result<AssistantMessage, ModelError> {
+) -> Result<(AssistantMessage, Option<TokenUsage>), ModelError> {
     let mut stream = response.bytes_stream();
     let mut buffer = Vec::new();
     let mut content = String::new();
     let mut builders: BTreeMap<usize, ToolCallBuilder> = BTreeMap::new();
+    let mut usage = None;
     let mut done = false;
 
     while let Some(chunk) = stream.next().await {
@@ -499,7 +537,7 @@ async fn parse_stream(
 
         while let Some(newline) = buffer.iter().position(|byte| *byte == b'\n') {
             let line = buffer.drain(..=newline).collect::<Vec<_>>();
-            if process_sse_line(&line, &mut content, &mut builders, on_event)? {
+            if process_sse_line(&line, &mut content, &mut builders, &mut usage, on_event)? {
                 done = true;
                 break;
             }
@@ -511,7 +549,7 @@ async fn parse_stream(
     }
 
     if !done && !buffer.is_empty() {
-        process_sse_line(&buffer, &mut content, &mut builders, on_event)?;
+        process_sse_line(&buffer, &mut content, &mut builders, &mut usage, on_event)?;
     }
 
     let content = if content.is_empty() {
@@ -541,7 +579,7 @@ async fn parse_stream(
         tool_calls,
     };
     validate_reply(&reply)?;
-    Ok(reply)
+    Ok((reply, usage))
 }
 
 /// 处理一行 SSE；网络 chunk 可以出现在任意字节位置，因此先按行重组。
@@ -549,6 +587,7 @@ fn process_sse_line(
     bytes: &[u8],
     content: &mut String,
     builders: &mut BTreeMap<usize, ToolCallBuilder>,
+    usage: &mut Option<TokenUsage>,
     on_event: &mut dyn FnMut(StreamEvent),
 ) -> Result<bool, ModelError> {
     let line = std::str::from_utf8(bytes)
@@ -570,8 +609,15 @@ fn process_sse_line(
 
     let chunk: StreamChunk = serde_json::from_str(data)
         .map_err(|error| ModelError::Protocol(format!("无法解析 SSE JSON：{error}")))?;
+    let StreamChunk {
+        choices,
+        usage: chunk_usage,
+    } = chunk;
+    if chunk_usage.is_some() {
+        *usage = chunk_usage;
+    }
 
-    for choice in chunk.choices {
+    for choice in choices {
         if let Some(text) = choice.delta.content
             && !text.is_empty()
         {
@@ -712,7 +758,7 @@ mod tests {
             (
                 "200 OK",
                 None,
-                r#"{"choices":[{"message":{"content":"重试成功","tool_calls":null}}]}"#,
+                r#"{"choices":[{"message":{"content":"重试成功","tool_calls":null}}],"usage":{"prompt_tokens":12,"completion_tokens":4,"total_tokens":16}}"#,
             ),
         ];
 
@@ -747,9 +793,27 @@ mod tests {
                 max_delay: Duration::ZERO,
             });
 
-        let reply = provider.complete(&[], &[]).await?;
+        let mut usage = None;
+        let reply = provider
+            .complete_inner(&[], &[], false, &mut |event| {
+                if let StreamEvent::ModelFinished {
+                    usage: model_usage, ..
+                } = event
+                {
+                    usage = model_usage;
+                }
+            })
+            .await?;
         server.await?;
         assert_eq!(reply.content.as_deref(), Some("重试成功"));
+        assert_eq!(
+            usage,
+            Some(TokenUsage {
+                prompt_tokens: 12,
+                completion_tokens: 4,
+                total_tokens: 16,
+            })
+        );
         Ok(())
     }
 
@@ -763,6 +827,7 @@ mod tests {
             "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\"}}]}}]}\n\n",
             "data: {\"choices\":[{\"delta\":{\"content\":\" world\"}}]}\n\n",
             "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"Cargo.toml\\\"}\"}}]}}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":7,\"total_tokens\":18}}\n\n",
             "data: [DONE]\n\n"
         );
 
@@ -799,11 +864,15 @@ mod tests {
         let mut provider = HttpProvider::new(reqwest::Client::new(), config);
         let mut streamed = String::new();
         let mut finished = false;
+        let mut usage = None;
 
         let reply = provider
             .complete_streaming(&[], &[], &mut |event| match event {
                 StreamEvent::Text(text) => streamed.push_str(&text),
                 StreamEvent::Finished => finished = true,
+                StreamEvent::ModelFinished {
+                    usage: model_usage, ..
+                } => usage = model_usage,
                 _ => {}
             })
             .await?;
@@ -812,6 +881,14 @@ mod tests {
         assert_eq!(streamed, "hello world");
         assert!(finished);
         assert_eq!(reply.content.as_deref(), Some("hello world"));
+        assert_eq!(
+            usage,
+            Some(TokenUsage {
+                prompt_tokens: 11,
+                completion_tokens: 7,
+                total_tokens: 18,
+            })
+        );
         let calls = reply.tool_calls.expect("应该包含工具调用");
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].id, "call_1");

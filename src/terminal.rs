@@ -95,6 +95,8 @@ impl<W: Write> Terminal<W> {
             StreamEvent::Text(text) => self.agent_delta(&text),
             StreamEvent::Finished => self.finish_agent_message(),
             StreamEvent::Stage(_)
+            | StreamEvent::ModelStarted
+            | StreamEvent::ModelFinished { .. }
             | StreamEvent::ToolStarted { .. }
             | StreamEvent::ToolFinished { .. } => Ok(()),
         }

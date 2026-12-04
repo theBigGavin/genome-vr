@@ -117,6 +117,8 @@ impl<P: ModelProvider + Clone + Send + 'static> BackgroundManager<P> {
                                 if matches!(
                                     &event,
                                     StreamEvent::Stage(_)
+                                        | StreamEvent::ModelStarted
+                                        | StreamEvent::ModelFinished { .. }
                                         | StreamEvent::ToolStarted { .. }
                                         | StreamEvent::ToolFinished { .. }
                                 ) {
