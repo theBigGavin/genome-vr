@@ -8,10 +8,7 @@ use genome_vr::{
     logging,
     model::{ExecutionReport, HttpProvider, Message},
     orchestrator::Orchestrator,
-    tool::{
-        CommandApprover, ListDirTool, PatchFileTool, ReadFileTool, RunCommandTool, SearchTextTool,
-        ToolRegistry, WriteApprover, WriteFileTool,
-    },
+    tool::{BuiltinToolProvider, CommandApprover, ToolRegistry, WriteApprover},
     tui::{Tui, TuiControl, TuiHandle, TuiInput, log_writer},
     work::WorkStore,
 };
@@ -160,32 +157,20 @@ async fn main() -> anyhow::Result<()> {
         .build()?;
 
     let model_name = config.model.clone();
+    let tools_config = config.tools.clone();
     let provider = HttpProvider::new(client, config);
-    // 注册工具。
+
+    // 本地工具与未来的 MCP 工具共用动态发现和原子注册管线。
     let project_root = std::env::current_dir().context("无法获取项目根目录")?;
     let mut tools = ToolRegistry::new();
-    tools.register(ReadFileTool)?;
-    tools.register(ListDirTool)?;
-    tools.register(WriteFileTool::new(
-        project_root.clone(),
-        Arc::new(CliWriteApprover { ui: ui.clone() }),
-    ))?;
-    tools.register(PatchFileTool::new(
-        project_root.clone(),
-        Arc::new(CliWriteApprover { ui: ui.clone() }),
-    ))?;
-    tools.register(RunCommandTool::new(
+    let mut builtin = BuiltinToolProvider::new(
         project_root,
+        Arc::new(CliWriteApprover { ui: ui.clone() }),
         Arc::new(CliCommandApprover { ui: ui.clone() }),
-    ))?;
-
-    // 搜索是可选能力：未安装 rg 时禁用该工具，不影响其他功能。
-    match SearchTextTool::detect() {
-        Ok(search) => tools.register(search)?,
-        Err(error) => {
-            warn!(error = %format!("{error:#}"), "rg 不可用，search_text 未注册");
-        }
-    }
+        tools_config,
+    );
+    let loaded_count = tools.load_from(&mut builtin).await?;
+    info!(loaded_count, "内置工具动态加载完成");
 
     // spawn_blocking 执行工具时需要共享注册表，并保证其生命周期足够长。
     let tools = Arc::new(tools);

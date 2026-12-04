@@ -21,6 +21,36 @@ pub struct Config {
 
     #[serde(default = "default_max_tool_calls")]
     pub max_tool_calls: usize,
+
+    #[serde(default)]
+    pub tools: ToolsConfig,
+}
+
+#[derive(Clone, Deserialize)]
+pub struct ToolsConfig {
+    #[serde(default = "default_builtin_tools")]
+    pub builtin: Vec<String>,
+}
+
+impl Default for ToolsConfig {
+    fn default() -> Self {
+        Self {
+            builtin: default_builtin_tools(),
+        }
+    }
+}
+
+fn default_builtin_tools() -> Vec<String> {
+    [
+        "read_file",
+        "list_dir",
+        "write_file",
+        "patch_file",
+        "run_command",
+        "search_text",
+    ]
+    .map(str::to_owned)
+    .to_vec()
 }
 
 const fn default_max_tokens() -> u32 {
@@ -81,6 +111,8 @@ model = "test"
         assert_eq!(defaults.max_tokens, 4096);
         assert_eq!(defaults.max_steps, 16);
         assert_eq!(defaults.max_tool_calls, 32);
+        assert!(defaults.tools.builtin.contains(&"read_file".to_owned()));
+        assert!(defaults.tools.builtin.contains(&"search_text".to_owned()));
 
         fs::write(
             &path,
@@ -98,5 +130,25 @@ max_tool_calls = 64
         assert_eq!(custom.max_tokens, 8192);
         assert_eq!(custom.max_steps, 24);
         assert_eq!(custom.max_tool_calls, 64);
+    }
+
+    #[test]
+    fn builtin_tool_list_can_be_overridden() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        fs::write(
+            &path,
+            r#"
+base_url = "http://localhost:1234"
+api_key = "secret"
+model = "test"
+
+[tools]
+builtin = ["read_file", "list_dir"]
+"#,
+        )
+        .unwrap();
+        let config = Config::load(path.to_str().unwrap()).unwrap();
+        assert_eq!(config.tools.builtin, vec!["read_file", "list_dir"]);
     }
 }

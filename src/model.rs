@@ -65,22 +65,18 @@ pub struct ToolDefinition {
 
 #[derive(Clone, Serialize)]
 struct FunctionDefinition {
-    name: &'static str,
-    description: &'static str,
+    name: String,
+    description: String,
     parameters: serde_json::Value,
 }
 
 impl ToolDefinition {
-    pub fn function(
-        name: &'static str,
-        description: &'static str,
-        parameters: serde_json::Value,
-    ) -> Self {
+    pub fn function(name: &str, description: &str, parameters: serde_json::Value) -> Self {
         Self {
             tool_type: "function",
             function: FunctionDefinition {
-                name,
-                description,
+                name: name.to_owned(),
+                description: description.to_owned(),
                 parameters,
             },
         }
@@ -491,7 +487,7 @@ async fn chat(
     let tool_names: Vec<&str> = request
         .tools
         .iter()
-        .map(|tool| tool.function.name)
+        .map(|tool| tool.function.name.as_str())
         .collect();
 
     debug!(?tool_names, stream, "本次模型请求配置");
@@ -853,6 +849,7 @@ mod tests {
             max_tokens: 4096,
             max_steps: 16,
             max_tool_calls: 32,
+            tools: Default::default(),
         };
         let mut provider =
             HttpProvider::new(reqwest::Client::new(), config).with_retry_policy(RetryPolicy {
@@ -928,6 +925,7 @@ mod tests {
             max_tokens: 4096,
             max_steps: 16,
             max_tool_calls: 32,
+            tools: Default::default(),
         };
         let mut provider = HttpProvider::new(reqwest::Client::new(), config);
         let mut streamed = String::new();
