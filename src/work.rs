@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use tracing::debug;
 use uuid::Uuid;
 
-use crate::model::Message;
+use crate::model::{ExecutionReport, Message};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LaneStatus {
@@ -201,6 +201,11 @@ impl WorkStore {
                 lane_id TEXT PRIMARY KEY REFERENCES lanes(id) ON DELETE CASCADE,
                 covered_messages INTEGER NOT NULL,
                 source_hash TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS execution_reports (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                report_json TEXT NOT NULL,
                 created_at TEXT NOT NULL
             );",
         )?;
@@ -709,6 +714,36 @@ impl WorkStore {
         query_work_item(&self.connection, id)?.with_context(|| format!("工作单不存在：{id}"))
     }
 
+    pub fn save_execution_report(&self, report: &ExecutionReport) -> anyhow::Result<()> {
+        let report_json = serde_json::to_string(report)?;
+        self.connection.execute(
+            "INSERT INTO execution_reports (report_json, created_at) VALUES (?1, ?2)",
+            params![report_json, Utc::now().to_rfc3339()],
+        )?;
+        self.connection.execute(
+            "DELETE FROM execution_reports
+             WHERE id NOT IN (
+                 SELECT id FROM execution_reports ORDER BY id DESC LIMIT 50
+             )",
+            [],
+        )?;
+        Ok(())
+    }
+
+    pub fn latest_execution_report(&self) -> anyhow::Result<Option<ExecutionReport>> {
+        let report_json = self
+            .connection
+            .query_row(
+                "SELECT report_json FROM execution_reports ORDER BY id DESC LIMIT 1",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        report_json
+            .map(|json| serde_json::from_str(&json).context("执行报告 JSON 已损坏"))
+            .transpose()
+    }
+
     fn transaction_with_immediate(&mut self) -> anyhow::Result<Transaction<'_>> {
         Ok(self
             .connection
@@ -870,6 +905,72 @@ mod tests {
         let messages = store.lane_messages(&lane.id)?;
         assert_eq!(messages.len(), 2);
         assert_eq!(messages[1].content.as_deref(), Some("replacement"));
+        Ok(())
+    }
+
+    #[test]
+    fn execution_report_survives_reopen_and_is_pruned() -> anyhow::Result<()> {
+        use crate::model::{ModelRequestRecord, TokenUsage, ToolCallRecord, ToolOutcome};
+
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("work.db");
+        let store = WorkStore::open(&path)?;
+        store.save_execution_report(&ExecutionReport {
+            elapsed_ms: 1_250,
+            model_requests: vec![ModelRequestRecord {
+                index: 1,
+                elapsed_ms: 42,
+                usage: Some(TokenUsage {
+                    prompt_tokens: 10,
+                    completion_tokens: 3,
+                    total_tokens: 13,
+                }),
+            }],
+            tool_calls: vec![ToolCallRecord {
+                name: "read_file".to_owned(),
+                used: 1,
+                elapsed_ms: 25,
+                outcome: ToolOutcome::Succeeded,
+            }],
+        })?;
+        drop(store);
+
+        let store = WorkStore::open(&path)?;
+        let restored = store
+            .latest_execution_report()?
+            .expect("重开后应恢复执行报告");
+        assert_eq!(restored.elapsed_ms, 1_250);
+        assert_eq!(restored.model_requests.len(), 1);
+        assert_eq!(
+            restored.model_requests[0].usage,
+            Some(TokenUsage {
+                prompt_tokens: 10,
+                completion_tokens: 3,
+                total_tokens: 13,
+            })
+        );
+        assert_eq!(restored.tool_calls[0].name, "read_file");
+
+        for elapsed_ms in 0..55 {
+            store.save_execution_report(&ExecutionReport {
+                elapsed_ms,
+                model_requests: Vec::new(),
+                tool_calls: Vec::new(),
+            })?;
+        }
+        let count: i64 =
+            store
+                .connection
+                .query_row("SELECT COUNT(*) FROM execution_reports", [], |row| {
+                    row.get(0)
+                })?;
+        assert_eq!(count, 50);
+        assert_eq!(
+            store
+                .latest_execution_report()?
+                .map(|report| report.elapsed_ms),
+            Some(54)
+        );
         Ok(())
     }
 

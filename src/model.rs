@@ -129,7 +129,7 @@ pub enum ExecutionStage {
     WaitingConfirmation,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TokenUsage {
     #[serde(default)]
     pub prompt_tokens: u64,
@@ -139,11 +139,33 @@ pub struct TokenUsage {
     pub total_tokens: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum ToolOutcome {
     Succeeded,
     Failed,
     TimedOut,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ModelRequestRecord {
+    pub index: usize,
+    pub elapsed_ms: u64,
+    pub usage: Option<TokenUsage>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ToolCallRecord {
+    pub name: String,
+    pub used: usize,
+    pub elapsed_ms: u64,
+    pub outcome: ToolOutcome,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ExecutionReport {
+    pub elapsed_ms: u64,
+    pub model_requests: Vec<ModelRequestRecord>,
+    pub tool_calls: Vec<ToolCallRecord>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

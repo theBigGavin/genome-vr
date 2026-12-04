@@ -28,7 +28,10 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use crate::{
     background::BackgroundEvent,
     input::Input,
-    model::{ExecutionStage, StreamEvent, TokenUsage, ToolOutcome},
+    model::{
+        ExecutionReport, ExecutionStage, ModelRequestRecord, StreamEvent, TokenUsage,
+        ToolCallRecord, ToolOutcome,
+    },
     terminal::Terminal,
 };
 
@@ -484,19 +487,6 @@ pub enum TuiControl {
     Cancel,
 }
 
-struct ModelRequestRecord {
-    index: usize,
-    elapsed_ms: u64,
-    usage: Option<TokenUsage>,
-}
-
-struct ToolCallRecord {
-    name: String,
-    used: usize,
-    elapsed_ms: u64,
-    outcome: ToolOutcome,
-}
-
 #[derive(Default)]
 struct ModelMetrics {
     requests: usize,
@@ -680,6 +670,45 @@ impl Tui {
             }
         }
         output
+    }
+
+    pub fn execution_report(&self) -> ExecutionReport {
+        let elapsed = self
+            .turn_started
+            .map(|started| started.elapsed())
+            .unwrap_or(self.last_turn_elapsed);
+        ExecutionReport {
+            elapsed_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+            model_requests: self.model_metrics.history.clone(),
+            tool_calls: self.tool_history.clone(),
+        }
+    }
+
+    pub fn restore_execution_report(&mut self, report: ExecutionReport) {
+        let mut metrics = ModelMetrics {
+            requests: report.model_requests.len(),
+            in_flight: false,
+            last_elapsed_ms: report.model_requests.last().map(|record| record.elapsed_ms),
+            ..ModelMetrics::default()
+        };
+        for record in &report.model_requests {
+            if let Some(usage) = &record.usage {
+                metrics.prompt_tokens += usage.prompt_tokens;
+                metrics.completion_tokens += usage.completion_tokens;
+                metrics.total_tokens += usage.total_tokens;
+            }
+        }
+        metrics.history = report.model_requests;
+        self.tool_calls_used = report
+            .tool_calls
+            .last()
+            .map(|record| record.used)
+            .unwrap_or(0);
+        self.tool_history = report.tool_calls;
+        self.model_metrics = metrics;
+        self.last_turn_elapsed = Duration::from_millis(report.elapsed_ms);
+        self.turn_started = None;
+        self.set_status("空闲");
     }
 
     pub fn user_prompt_text(&self) -> String {
@@ -1663,6 +1692,44 @@ mod tests {
         assert!(report.contains("#2 请求中／尚未返回"));
         assert!(report.contains("工具调用：1/32"));
         assert!(report.contains("#1 read_file · 成功 · 25ms"));
+        Ok(())
+    }
+
+    #[test]
+    fn restored_execution_report_rebuilds_status() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let input = Input::open(&directory.path().join("history.txt"))?;
+        let mut tui = Tui::new(input, TuiHandle::new(false))?;
+        tui.restore_execution_report(ExecutionReport {
+            elapsed_ms: 1_250,
+            model_requests: vec![ModelRequestRecord {
+                index: 1,
+                elapsed_ms: 12,
+                usage: Some(TokenUsage {
+                    prompt_tokens: 10,
+                    completion_tokens: 3,
+                    total_tokens: 13,
+                }),
+            }],
+            tool_calls: vec![ToolCallRecord {
+                name: "read_file".to_owned(),
+                used: 1,
+                elapsed_ms: 25,
+                outcome: ToolOutcome::Succeeded,
+            }],
+        });
+
+        assert_eq!(tui.model_metrics.requests, 1);
+        assert_eq!(tui.model_metrics.total_tokens, 13);
+        assert_eq!(tui.tool_calls_used, 1);
+        let report = tui.status_report();
+        assert!(report.contains("本轮 1.2s"));
+        assert!(report.contains("模型请求：1 次 · token 10+3=13"));
+        assert!(report.contains("#1 read_file · 成功 · 25ms"));
+        let exported = tui.execution_report();
+        assert_eq!(exported.elapsed_ms, 1_250);
+        assert_eq!(exported.model_requests.len(), 1);
+        assert_eq!(exported.tool_calls.len(), 1);
         Ok(())
     }
 

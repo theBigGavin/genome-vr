@@ -6,7 +6,7 @@ use genome_vr::{
     context::build_context,
     input::Input,
     logging,
-    model::{HttpProvider, Message},
+    model::{ExecutionReport, HttpProvider, Message},
     orchestrator::Orchestrator,
     tool::{
         CommandApprover, ListDirTool, PatchFileTool, ReadFileTool, RunCommandTool, SearchTextTool,
@@ -216,6 +216,9 @@ async fn main() -> anyhow::Result<()> {
     if let Some(activity) = orchestrator.background_activity() {
         terminal.set_background_activity(activity);
     }
+    if let Some(report) = orchestrator.store().latest_execution_report()? {
+        terminal.restore_execution_report(report);
+    }
 
     loop {
         let prompt = terminal.user_prompt_text();
@@ -390,6 +393,12 @@ async fn main() -> anyhow::Result<()> {
 
         // 在提交、错误处理或下一条日志之前结束整轮计时并关闭消息边界。
         terminal.finish_turn()?;
+        if let Err(error) = orchestrator
+            .store()
+            .save_execution_report(&terminal.execution_report())
+        {
+            warn!(error = %format!("{error:#}"), "执行明细保存失败");
+        }
 
         match result {
             Ok(result) => {
@@ -494,12 +503,18 @@ fn activate_session(
 ) -> anyhow::Result<()> {
     // 先成功打开对应工作库，再同时切换，避免 Session 与 Lane 存储错配。
     let store = work_store_for(&loaded)?;
+    let report = store.latest_execution_report()?;
     let session_path = loaded.path().to_path_buf();
     let id = session_id(&loaded);
     orchestrator.replace_store(store);
     *session = loaded;
     terminal.set_session(&id);
     terminal.set_context_chars(0);
+    terminal.restore_execution_report(report.unwrap_or(ExecutionReport {
+        elapsed_ms: 0,
+        model_requests: Vec::new(),
+        tool_calls: Vec::new(),
+    }));
 
     info!(session_path = %session_path.display(), "Session 与 Lane 工作库已同步切换");
     Ok(())
