@@ -1,4 +1,10 @@
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
@@ -22,6 +28,8 @@ pub trait BackgroundRunner: Send {
 
     fn set_work_db(&mut self, path: PathBuf);
 
+    fn activity(&self) -> Arc<AtomicUsize>;
+
     fn take_receiver(&mut self) -> Option<UnboundedReceiver<BackgroundResult>>;
 }
 
@@ -32,6 +40,15 @@ pub struct BackgroundManager<P: ModelProvider + Clone + Send + 'static> {
     tools: Arc<ToolRegistry>,
     sender: UnboundedSender<BackgroundResult>,
     receiver: Option<UnboundedReceiver<BackgroundResult>>,
+    active: Arc<AtomicUsize>,
+}
+
+struct ActiveBackgroundGuard(Arc<AtomicUsize>);
+
+impl Drop for ActiveBackgroundGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl<P: ModelProvider + Clone + Send + 'static> BackgroundManager<P> {
@@ -43,6 +60,7 @@ impl<P: ModelProvider + Clone + Send + 'static> BackgroundManager<P> {
             tools,
             sender,
             receiver: Some(receiver),
+            active: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -58,10 +76,13 @@ impl<P: ModelProvider + Clone + Send + 'static> BackgroundManager<P> {
         let sender = self.sender.clone();
         let session_path = work_db.clone();
         let proposal_id = proposal.id.clone();
+        self.active.fetch_add(1, Ordering::SeqCst);
+        let active = Arc::clone(&self.active);
 
-        std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name(format!("lane-{}", proposal.id))
             .spawn(move || {
+                let _active = ActiveBackgroundGuard(active);
                 let runtime = match tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
@@ -93,7 +114,11 @@ impl<P: ModelProvider + Clone + Send + 'static> BackgroundManager<P> {
                         result,
                     });
                 });
-            })?;
+            });
+        if let Err(error) = spawned {
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            return Err(error.into());
+        }
 
         Ok(OrchestratorResult {
             answer: format!(
@@ -111,6 +136,10 @@ impl<P: ModelProvider + Clone + Send + 'static> BackgroundRunner for BackgroundM
 
     fn spawn(&self, proposal: ProposalRecord) -> anyhow::Result<OrchestratorResult> {
         BackgroundManager::spawn(self, proposal)
+    }
+
+    fn activity(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.active)
     }
 
     fn take_receiver(&mut self) -> Option<UnboundedReceiver<BackgroundResult>> {
@@ -142,7 +171,7 @@ mod tests {
             _messages: &[crate::model::Message],
             _tools: &[ToolDefinition],
         ) -> anyhow::Result<AssistantMessage> {
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
             self.replies
                 .lock()
                 .expect("测试回复锁不可用")
@@ -175,16 +204,27 @@ mod tests {
             store,
         );
         let mut receiver = orchestrator.enable_background();
+        let activity = orchestrator
+            .background_activity()
+            .expect("应提供后台活动计数");
+        assert_eq!(activity.load(Ordering::SeqCst), 0);
 
         let _ = orchestrator.handle("开始一个后台任务").await?;
         let immediate = orchestrator.handle("确认").await?;
         assert!(immediate.answer.contains("后台执行"));
+        assert_eq!(activity.load(Ordering::SeqCst), 1);
 
         let event = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
             .await?
             .expect("应收到后台完成事件");
         let result = event.result.expect("后台任务应成功");
         assert_eq!(result.answer, "后台任务完成");
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while activity.load(Ordering::SeqCst) != 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
         Ok(())
     }
 }

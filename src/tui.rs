@@ -1,7 +1,10 @@
 use std::{
     collections::VecDeque,
     io::{self, IsTerminal, Write},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -22,7 +25,12 @@ use crossterm::{
 use tracing_subscriber::fmt::writer::BoxMakeWriter;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::{background::BackgroundResult, input::Input, model::StreamEvent, terminal::Terminal};
+use crate::{
+    background::BackgroundResult,
+    input::Input,
+    model::{ExecutionStage, StreamEvent},
+    terminal::Terminal,
+};
 
 const MAX_SCROLLBACK: usize = 500;
 const MAX_LOG_LINES: usize = 200;
@@ -484,8 +492,11 @@ pub struct Tui {
     session: String,
     tool_count: usize,
     max_tool_calls: usize,
+    tool_calls_used: usize,
     context_chars: usize,
-    started: Instant,
+    turn_started: Option<Instant>,
+    last_turn_elapsed: Duration,
+    background_activity: Option<Arc<AtomicUsize>>,
     lines: VecDeque<DisplayLine>,
     current_text: String,
     agent_open: bool,
@@ -525,8 +536,11 @@ impl Tui {
             session: "default".to_owned(),
             tool_count: 0,
             max_tool_calls: 32,
+            tool_calls_used: 0,
             context_chars: 0,
-            started: Instant::now(),
+            turn_started: None,
+            last_turn_elapsed: Duration::ZERO,
+            background_activity: None,
             lines: VecDeque::new(),
             current_text: String::new(),
             agent_open: false,
@@ -554,6 +568,10 @@ impl Tui {
         self.max_tool_calls = max_tool_calls;
     }
 
+    pub fn set_background_activity(&mut self, activity: Arc<AtomicUsize>) {
+        self.background_activity = Some(activity);
+    }
+
     pub fn set_context_chars(&mut self, chars: usize) {
         self.context_chars = chars;
     }
@@ -574,6 +592,9 @@ impl Tui {
         self.plain.begin_turn();
         self.streamed_text = false;
         self.current_text.clear();
+        self.tool_calls_used = 0;
+        self.turn_started = Some(Instant::now());
+        self.last_turn_elapsed = Duration::ZERO;
         self.set_status("路由中");
     }
 
@@ -615,8 +636,18 @@ impl Tui {
             self.push_output(&text, LineKind::Assistant);
             self.agent_open = false;
         }
-        self.set_status("空闲");
+        if self.turn_started.is_none() {
+            self.set_status("空闲");
+        }
         self.draw()
+    }
+
+    pub fn finish_turn(&mut self) -> io::Result<()> {
+        if let Some(started) = self.turn_started.take() {
+            self.last_turn_elapsed = started.elapsed();
+        }
+        self.set_status("空闲");
+        self.finish_agent_message()
     }
 
     pub fn system_message(&mut self, text: &str) -> io::Result<()> {
@@ -640,6 +671,15 @@ impl Tui {
     pub fn handle_event(&mut self, event: StreamEvent) -> io::Result<()> {
         match event {
             StreamEvent::Text(text) => self.agent_delta(&text),
+            StreamEvent::Stage(stage) => {
+                self.set_status(stage_label(stage));
+                self.draw()
+            }
+            StreamEvent::ToolStarted { name, used } => {
+                self.tool_calls_used = used;
+                self.set_status(&format!("工具 {name}"));
+                self.draw()
+            }
             StreamEvent::Finished => self.finish_agent_message(),
         }
     }
@@ -917,12 +957,25 @@ impl Tui {
             .scroll
             .visible_start(rows.len(), text_width, body_height);
 
+        let elapsed = self
+            .turn_started
+            .map(|started| started.elapsed())
+            .unwrap_or(self.last_turn_elapsed);
+        let background_count = self
+            .background_activity
+            .as_ref()
+            .map(|count| count.load(Ordering::SeqCst))
+            .unwrap_or(0);
+
         execute!(io::stdout(), Clear(ClearType::All), MoveTo(0, 0))?;
         execute!(
             io::stdout(),
             SetForegroundColor(Color::Cyan),
             Print(fit(
-                &format!("genome-vr · {} · {} 个工具", self.model, self.tool_count),
+                &format!(
+                    "genome-vr · {} · {} · {} 个工具",
+                    self.model, self.session, self.tool_count
+                ),
                 width,
             )),
             ResetColor
@@ -939,12 +992,13 @@ impl Tui {
         }
 
         let status = format!(
-            "{} · {} · {}s · 上下文 {} 字符 · 调用上限 {}",
-            self.session,
+            "{} · 本轮 {}s · 工具 {}/{} · 后台 {} · ctx {}",
             self.handle.status(),
-            self.started.elapsed().as_secs(),
-            self.context_chars,
-            self.max_tool_calls
+            elapsed.as_secs(),
+            self.tool_calls_used,
+            self.max_tool_calls,
+            background_count,
+            self.context_chars
         );
         let navigation = if self.scroll.offset > 0 {
             format!(
@@ -996,6 +1050,19 @@ impl Drop for Tui {
                 LeaveAlternateScreen
             );
         }
+    }
+}
+
+fn stage_label(stage: ExecutionStage) -> &'static str {
+    match stage {
+        ExecutionStage::Routing => "路由中",
+        ExecutionStage::Confirming => "确认意图中",
+        ExecutionStage::Discussing => "讨论中",
+        ExecutionStage::Responding => "准备回答",
+        ExecutionStage::Working => "Lane 执行中",
+        ExecutionStage::Verifying => "验收中",
+        ExecutionStage::Model => "模型推理中",
+        ExecutionStage::WaitingConfirmation => "等待确认",
     }
 }
 
@@ -1327,6 +1394,32 @@ mod tests {
         let (start, _) = scroll.visible_start(140, 40, 20);
         assert_eq!(start, 101);
         assert_eq!(scroll.offset, 19);
+    }
+
+    #[test]
+    fn status_events_keep_turn_timing_until_finish_turn() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let input = Input::open(&directory.path().join("history.txt"))?;
+        let mut tui = Tui::new(input, TuiHandle::new(false))?;
+        tui.begin_turn();
+
+        tui.handle_event(StreamEvent::Stage(ExecutionStage::Model))?;
+        assert_eq!(tui.handle.status(), "模型推理中");
+        tui.handle_event(StreamEvent::ToolStarted {
+            name: "read_file".to_owned(),
+            used: 2,
+        })?;
+        assert_eq!(tui.tool_calls_used, 2);
+        assert_eq!(tui.handle.status(), "工具 read_file");
+
+        tui.handle_event(StreamEvent::Finished)?;
+        assert!(tui.turn_started.is_some());
+        assert_eq!(tui.handle.status(), "工具 read_file");
+
+        tui.finish_turn()?;
+        assert!(tui.turn_started.is_none());
+        assert_eq!(tui.handle.status(), "空闲");
+        Ok(())
     }
 
     #[test]

@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, atomic::AtomicUsize};
 
 use anyhow::{Context, bail};
 use serde::Deserialize;
@@ -9,7 +9,7 @@ use crate::{
     agent::{AgentLimits, run_agent_with_limits_and_stream_events, runtime_time_message},
     background::{BackgroundManager, BackgroundResult, BackgroundRunner},
     discussion::{ProposalAction, ProposalRecord},
-    model::{Message, ModelProvider, StreamEvent},
+    model::{ExecutionStage, Message, ModelProvider, StreamEvent},
     tool::ToolRegistry,
     work::{WorkItem, WorkStatus, WorkStore},
 };
@@ -107,6 +107,12 @@ impl<P: ModelProvider> Orchestrator<P> {
         receiver.expect("后台接收器只应被取出一次")
     }
 
+    pub fn background_activity(&self) -> Option<Arc<AtomicUsize>> {
+        self.background
+            .as_ref()
+            .map(|background| background.activity())
+    }
+
     pub async fn handle(&mut self, input: &str) -> anyhow::Result<OrchestratorResult> {
         self.handle_with_events(input, &mut |_| {}).await
     }
@@ -119,6 +125,7 @@ impl<P: ModelProvider> Orchestrator<P> {
         self.handle_with_stream_events(input, &mut |event| match event {
             StreamEvent::Text(text) => on_event(&text),
             StreamEvent::Finished => on_event("\n"),
+            StreamEvent::Stage(_) | StreamEvent::ToolStarted { .. } => {}
         })
         .await
     }
@@ -138,6 +145,7 @@ impl<P: ModelProvider> Orchestrator<P> {
         history: &[Message],
         on_event: &mut dyn FnMut(StreamEvent),
     ) -> anyhow::Result<OrchestratorResult> {
+        on_event(StreamEvent::Stage(ExecutionStage::Routing));
         if let Some(proposal) = self.store.pending_proposals()?.into_iter().next()
             && let Some(result) = self
                 .handle_pending(&proposal, input, history, on_event)
@@ -168,6 +176,7 @@ impl<P: ModelProvider> Orchestrator<P> {
         input: &str,
         on_event: &mut dyn FnMut(StreamEvent),
     ) -> anyhow::Result<OrchestratorResult> {
+        on_event(StreamEvent::Stage(ExecutionStage::WaitingConfirmation));
         let (action, target_lane_id, objective) = match decision.action {
             RouteAction::Continue => {
                 let lane_id = decision.lane_id.context("continue 路由缺少 lane_id")?;
@@ -254,6 +263,7 @@ impl<P: ModelProvider> Orchestrator<P> {
             return Ok(None);
         }
 
+        on_event(StreamEvent::Stage(ExecutionStage::Confirming));
         let decision = self.classify_confirmation(proposal, input, history).await?;
         match decision {
             ConfirmationDecision::Confirm => {
@@ -314,6 +324,7 @@ impl<P: ModelProvider> Orchestrator<P> {
         history: &[Message],
         on_event: &mut dyn FnMut(StreamEvent),
     ) -> anyhow::Result<OrchestratorResult> {
+        on_event(StreamEvent::Stage(ExecutionStage::Discussing));
         let discussion = self.store.discussion(&proposal.discussion_id)?;
         self.store.add_structured_note(
             &discussion.id,
@@ -426,6 +437,7 @@ impl<P: ModelProvider> Orchestrator<P> {
         proposal: &ProposalRecord,
         on_event: &mut dyn FnMut(StreamEvent),
     ) -> anyhow::Result<OrchestratorResult> {
+        on_event(StreamEvent::Stage(ExecutionStage::Working));
         let discussion = self.store.discussion(&proposal.discussion_id)?;
         let notes = self.store.notes_for_discussion(&discussion.id)?;
         // 讨论用于澄清，不应把“为什么”这类追问误当成新的执行目标。
@@ -551,6 +563,7 @@ impl<P: ModelProvider> Orchestrator<P> {
         history: &[Message],
         on_event: &mut dyn FnMut(StreamEvent),
     ) -> anyhow::Result<String> {
+        on_event(StreamEvent::Stage(ExecutionStage::Responding));
         let lanes = self.store.ensure_fresh_lane_summaries()?;
         let lane_json = serde_json::to_string(&serde_json::json!({
             "lanes": lanes.iter().map(|lane| serde_json::json!({
@@ -691,6 +704,7 @@ impl<P: ModelProvider> Orchestrator<P> {
         worker_answer: &str,
         on_event: &mut dyn FnMut(StreamEvent),
     ) -> String {
+        on_event(StreamEvent::Stage(ExecutionStage::Verifying));
         let verification = async {
             let completed = self.store.work_item(&work_item.id)?;
             if completed.status != WorkStatus::Succeeded {

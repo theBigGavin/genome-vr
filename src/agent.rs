@@ -10,7 +10,7 @@ use tracing::{debug, info};
 use crate::{
     config::Config,
     context::build_context,
-    model::{Message, ModelProvider, StreamEvent},
+    model::{ExecutionStage, Message, ModelProvider, StreamEvent},
     tool::{ToolContext, ToolRegistry},
 };
 
@@ -136,6 +136,7 @@ pub async fn run_agent_with_limits_and_events<P: ModelProvider>(
         match event {
             StreamEvent::Text(text) => on_text(&text),
             StreamEvent::Finished => on_text("\n"),
+            StreamEvent::Stage(_) | StreamEvent::ToolStarted { .. } => {}
         }
     })
     .await
@@ -187,6 +188,7 @@ async fn run_agent_inner<P: ModelProvider>(
     let _cancel_on_drop = CancelToolsOnDrop(tool_context.clone());
 
     for step in 1..=limits.max_steps {
+        on_event(StreamEvent::Stage(ExecutionStage::Model));
         debug!(
             step,
             max_steps = limits.max_steps,
@@ -252,6 +254,10 @@ async fn run_agent_inner<P: ModelProvider>(
                     );
                 }
                 tool_calls_used += 1;
+                on_event(StreamEvent::ToolStarted {
+                    name: call.function.name.clone(),
+                    used: tool_calls_used,
+                });
 
                 debug!(
                     call_id = %call.id,
@@ -491,6 +497,57 @@ mod tests {
         assert_eq!(tools.len(), 1);
         assert_eq!(tools.definitions().len(), 1);
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn agent_emits_stage_and_tool_usage_events() -> anyhow::Result<()> {
+        let mut provider = MockProvider::new(vec![
+            AssistantMessage {
+                content: None,
+                tool_calls: Some(vec![ToolCall {
+                    id: "call_test".to_owned(),
+                    function: FunctionCall {
+                        name: "read_file".to_owned(),
+                        arguments: r#"{"path":"Cargo.toml"}"#.to_owned(),
+                    },
+                }]),
+            },
+            text_reply("读取完成"),
+        ]);
+        let mut messages = vec![
+            Message::text("system", "测试系统规则"),
+            Message::text("user", "请读取 Cargo.toml"),
+        ];
+        let mut registry = ToolRegistry::new();
+        registry.register(ReadFileTool)?;
+        let tools = Arc::new(registry);
+        let mut events = Vec::new();
+
+        run_agent_with_limits_and_stream_events(
+            &mut provider,
+            &mut messages,
+            &tools,
+            AgentLimits::default(),
+            &mut |event| events.push(event),
+        )
+        .await?;
+
+        assert_eq!(
+            events.first(),
+            Some(&StreamEvent::Stage(ExecutionStage::Model))
+        );
+        assert!(events.contains(&StreamEvent::ToolStarted {
+            name: "read_file".to_owned(),
+            used: 1,
+        }));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| **event == StreamEvent::Stage(ExecutionStage::Model))
+                .count(),
+            2
+        );
         Ok(())
     }
 

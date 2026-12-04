@@ -213,6 +213,9 @@ async fn main() -> anyhow::Result<()> {
     terminal.set_model(&model_name);
     terminal.set_session(&session_id(&session));
     terminal.set_tools(tool_count, limits.max_tool_calls);
+    if let Some(activity) = orchestrator.background_activity() {
+        terminal.set_background_activity(activity);
+    }
 
     loop {
         let prompt = terminal.user_prompt_text();
@@ -381,8 +384,8 @@ async fn main() -> anyhow::Result<()> {
             result
         };
 
-        // 在提交、错误处理或下一条日志之前关闭消息边界。
-        terminal.finish_agent_message()?;
+        // 在提交、错误处理或下一条日志之前结束整轮计时并关闭消息边界。
+        terminal.finish_turn()?;
 
         match result {
             Ok(result) => {

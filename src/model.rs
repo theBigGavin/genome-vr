@@ -113,8 +113,22 @@ pub struct FunctionCall {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExecutionStage {
+    Routing,
+    Confirming,
+    Discussing,
+    Responding,
+    Working,
+    Verifying,
+    Model,
+    WaitingConfirmation,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StreamEvent {
     Text(String),
+    Stage(ExecutionStage),
+    ToolStarted { name: String, used: usize },
     Finished,
 }
 
@@ -774,6 +788,7 @@ mod tests {
             .complete_streaming(&[], &[], &mut |event| match event {
                 StreamEvent::Text(text) => streamed.push_str(&text),
                 StreamEvent::Finished => finished = true,
+                _ => {}
             })
             .await?;
         server.await?;
