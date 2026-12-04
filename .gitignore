@@ -6,3 +6,5 @@ session.jsonl
 .agent/
 experience/calculator/target/
 experience/calculator/Cargo.lock
+*.bak
+*.backup
