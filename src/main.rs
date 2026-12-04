@@ -1,7 +1,7 @@
 mod session;
 
 use genome_vr::{
-    background::BackgroundResult,
+    background::{BackgroundEvent, BackgroundResult},
     config::Config,
     context::build_context,
     input::Input,
@@ -222,7 +222,7 @@ async fn main() -> anyhow::Result<()> {
         let line = match terminal.read_line(&prompt, &mut background_events)? {
             TuiInput::Line(line) => line,
             TuiInput::Background(event) => {
-                handle_background_result(event, &mut session, &mut terminal)?;
+                handle_background_event(event, &mut session, &mut terminal)?;
                 continue;
             }
             TuiInput::Exit => break,
@@ -265,7 +265,7 @@ async fn main() -> anyhow::Result<()> {
                         .await
                     {
                         Ok(Some(event)) => {
-                            handle_background_result(event, &mut session, &mut terminal)?;
+                            handle_background_event(event, &mut session, &mut terminal)?;
                         }
                         Ok(None) => {
                             terminal.system_message("没有正在执行的后台任务。")?;
@@ -418,7 +418,7 @@ async fn main() -> anyhow::Result<()> {
         }
 
         for event in pending_background {
-            handle_background_result(event, &mut session, &mut terminal)?;
+            handle_background_event(event, &mut session, &mut terminal)?;
         }
     }
 
@@ -527,6 +527,25 @@ fn sessions_text(current: &Session) -> anyhow::Result<String> {
     }
     output.push_str("  使用 /use <id> 切换会话");
     Ok(output)
+}
+
+fn handle_background_event(
+    event: BackgroundEvent,
+    session: &mut Session,
+    terminal: &mut Tui,
+) -> anyhow::Result<()> {
+    match event {
+        BackgroundEvent::Progress {
+            session_path,
+            event,
+        } => {
+            if session_path == work_db_path(session)? {
+                terminal.handle_background_progress(event)?;
+            }
+            Ok(())
+        }
+        BackgroundEvent::Finished(event) => handle_background_result(event, session, terminal),
+    }
 }
 
 fn handle_background_result(

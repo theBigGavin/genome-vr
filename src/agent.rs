@@ -10,7 +10,7 @@ use tracing::{debug, info};
 use crate::{
     config::Config,
     context::build_context,
-    model::{ExecutionStage, Message, ModelProvider, StreamEvent},
+    model::{ExecutionStage, Message, ModelProvider, StreamEvent, ToolOutcome},
     tool::{ToolContext, ToolRegistry},
 };
 
@@ -136,7 +136,9 @@ pub async fn run_agent_with_limits_and_events<P: ModelProvider>(
         match event {
             StreamEvent::Text(text) => on_text(&text),
             StreamEvent::Finished => on_text("\n"),
-            StreamEvent::Stage(_) | StreamEvent::ToolStarted { .. } => {}
+            StreamEvent::Stage(_)
+            | StreamEvent::ToolStarted { .. }
+            | StreamEvent::ToolFinished { .. } => {}
         }
     })
     .await
@@ -276,12 +278,23 @@ async fn run_agent_inner<P: ModelProvider>(
                 // 文件系统操作是同步的，放进 blocking 线程池，避免阻塞异步 worker。
                 // context 在 Agent future 被丢弃后仍可通知外部进程取消。
                 let task = tokio::task::spawn_blocking(move || {
-                    registry.execute(&pending_call, &pending_context)
+                    registry.execute_detailed(&pending_call, &pending_context)
                 });
 
-                let output = match tokio::time::timeout(limits.tool_timeout, task).await {
-                    Ok(Ok(output)) => output,
-                    Ok(Err(error)) => format!("工具执行失败：异步任务错误：{error}"),
+                let (output, outcome) = match tokio::time::timeout(limits.tool_timeout, task).await
+                {
+                    Ok(Ok(execution)) => {
+                        let outcome = if execution.succeeded {
+                            ToolOutcome::Succeeded
+                        } else {
+                            ToolOutcome::Failed
+                        };
+                        (execution.content, outcome)
+                    }
+                    Ok(Err(error)) => (
+                        format!("工具执行失败：异步任务错误：{error}"),
+                        ToolOutcome::Failed,
+                    ),
                     Err(_) => {
                         debug!(
                             call_id = %call.id,
@@ -289,16 +302,27 @@ async fn run_agent_inner<P: ModelProvider>(
                             "工具等待超时；同步底层操作可能继续运行"
                         );
 
-                        format!(
-                            "工具执行超时：超过 {:?}；宿主已停止等待",
-                            limits.tool_timeout
+                        (
+                            format!(
+                                "工具执行超时：超过 {:?}；宿主已停止等待",
+                                limits.tool_timeout
+                            ),
+                            ToolOutcome::TimedOut,
                         )
                     }
                 };
+                let elapsed_ms =
+                    u64::try_from(tool_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                on_event(StreamEvent::ToolFinished {
+                    name: call.function.name.clone(),
+                    used: tool_calls_used,
+                    elapsed_ms,
+                    outcome,
+                });
 
                 debug!(
                     call_id = %call.id,
-                    elapsed_ms = tool_started.elapsed().as_millis(),
+                    elapsed_ms,
                     output_bytes = output.len(),
                     "工具执行结束，准备写回结果"
                 );
@@ -541,6 +565,15 @@ mod tests {
             name: "read_file".to_owned(),
             used: 1,
         }));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            StreamEvent::ToolFinished {
+                name,
+                used: 1,
+                outcome: ToolOutcome::Succeeded,
+                ..
+            } if name == "read_file"
+        )));
         assert_eq!(
             events
                 .iter()
@@ -601,7 +634,15 @@ mod tests {
             ..AgentLimits::default()
         };
 
-        let answer = run_agent_with_limits(&mut provider, &mut messages, &tools, limits).await?;
+        let mut events = Vec::new();
+        let answer = run_agent_with_limits_and_stream_events(
+            &mut provider,
+            &mut messages,
+            &tools,
+            limits,
+            &mut |event| events.push(event),
+        )
+        .await?;
 
         assert_eq!(answer, "已处理工具超时");
 
@@ -611,6 +652,15 @@ mod tests {
             .expect("超时后仍应写回工具结果");
 
         assert!(tool_result.contains("工具执行超时"));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            StreamEvent::ToolFinished {
+                name,
+                used: 1,
+                outcome: ToolOutcome::TimedOut,
+                ..
+            } if name == "slow_tool"
+        )));
         Ok(())
     }
 
@@ -634,8 +684,16 @@ mod tests {
             Message::text("user", "调用未知工具"),
         ];
         let tools = Arc::new(ToolRegistry::new());
+        let mut events = Vec::new();
 
-        let answer = run_agent(&mut provider, &mut messages, &tools).await?;
+        let answer = run_agent_with_limits_and_stream_events(
+            &mut provider,
+            &mut messages,
+            &tools,
+            AgentLimits::default(),
+            &mut |event| events.push(event),
+        )
+        .await?;
 
         assert_eq!(answer, "无法调用未注册工具");
         let tool_result = provider.requests[1][4]
@@ -644,6 +702,15 @@ mod tests {
             .expect("未知工具也必须产生 tool 结果");
         assert!(tool_result.contains("未知工具"));
         assert!(tool_result.contains("delete_everything"));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            StreamEvent::ToolFinished {
+                name,
+                used: 1,
+                outcome: ToolOutcome::Failed,
+                ..
+            } if name == "delete_everything"
+        )));
         Ok(())
     }
 

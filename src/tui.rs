@@ -26,9 +26,9 @@ use tracing_subscriber::fmt::writer::BoxMakeWriter;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::{
-    background::BackgroundResult,
+    background::BackgroundEvent,
     input::Input,
-    model::{ExecutionStage, StreamEvent},
+    model::{ExecutionStage, StreamEvent, ToolOutcome},
     terminal::Terminal,
 };
 
@@ -474,7 +474,7 @@ impl ScrollState {
 /// 主循环从输入层收到的一行输入或后台完成通知。
 pub enum TuiInput {
     Line(String),
-    Background(BackgroundResult),
+    Background(BackgroundEvent),
     Exit,
 }
 
@@ -680,7 +680,43 @@ impl Tui {
                 self.set_status(&format!("工具 {name}"));
                 self.draw()
             }
+            StreamEvent::ToolFinished {
+                name,
+                used,
+                elapsed_ms,
+                outcome,
+            } => {
+                self.tool_calls_used = used;
+                self.set_status(&tool_finished_label(&name, elapsed_ms, outcome));
+                self.draw()
+            }
             StreamEvent::Finished => self.finish_agent_message(),
+        }
+    }
+
+    pub fn handle_background_progress(&mut self, event: StreamEvent) -> io::Result<()> {
+        match event {
+            StreamEvent::Stage(stage) => {
+                self.set_status(stage_label(stage));
+                self.draw()
+            }
+            StreamEvent::ToolStarted { name, .. } => {
+                self.set_status(&format!("后台工具 {name}"));
+                self.draw()
+            }
+            StreamEvent::ToolFinished {
+                name,
+                elapsed_ms,
+                outcome,
+                ..
+            } => {
+                self.set_status(&format!(
+                    "后台 {}",
+                    tool_finished_label(&name, elapsed_ms, outcome)
+                ));
+                self.draw()
+            }
+            StreamEvent::Text(_) | StreamEvent::Finished => Ok(()),
         }
     }
 
@@ -751,7 +787,7 @@ impl Tui {
     pub fn read_line(
         &mut self,
         prompt: &str,
-        background_events: &mut tokio::sync::mpsc::UnboundedReceiver<BackgroundResult>,
+        background_events: &mut tokio::sync::mpsc::UnboundedReceiver<BackgroundEvent>,
     ) -> anyhow::Result<TuiInput> {
         if !self.handle.active {
             return Ok(match self.input.read_line(prompt)? {
@@ -1063,6 +1099,23 @@ fn stage_label(stage: ExecutionStage) -> &'static str {
         ExecutionStage::Verifying => "验收中",
         ExecutionStage::Model => "模型推理中",
         ExecutionStage::WaitingConfirmation => "等待确认",
+    }
+}
+
+fn tool_finished_label(name: &str, elapsed_ms: u64, outcome: ToolOutcome) -> String {
+    let outcome = match outcome {
+        ToolOutcome::Succeeded => "成功",
+        ToolOutcome::Failed => "失败",
+        ToolOutcome::TimedOut => "超时",
+    };
+    format!("{name} {outcome} · {}", tool_elapsed(elapsed_ms))
+}
+
+fn tool_elapsed(elapsed_ms: u64) -> String {
+    if elapsed_ms < 1_000 {
+        format!("{elapsed_ms}ms")
+    } else {
+        format!("{:.1}s", elapsed_ms as f64 / 1_000.0)
     }
 }
 
@@ -1411,14 +1464,52 @@ mod tests {
         })?;
         assert_eq!(tui.tool_calls_used, 2);
         assert_eq!(tui.handle.status(), "工具 read_file");
+        tui.handle_event(StreamEvent::ToolFinished {
+            name: "read_file".to_owned(),
+            used: 2,
+            elapsed_ms: 1_500,
+            outcome: ToolOutcome::Failed,
+        })?;
+        assert_eq!(tui.handle.status(), "read_file 失败 · 1.5s");
 
         tui.handle_event(StreamEvent::Finished)?;
         assert!(tui.turn_started.is_some());
-        assert_eq!(tui.handle.status(), "工具 read_file");
+        assert_eq!(tui.handle.status(), "read_file 失败 · 1.5s");
 
         tui.finish_turn()?;
         assert!(tui.turn_started.is_none());
         assert_eq!(tui.handle.status(), "空闲");
+        Ok(())
+    }
+
+    #[test]
+    fn background_progress_does_not_change_foreground_tool_count() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let input = Input::open(&directory.path().join("history.txt"))?;
+        let mut tui = Tui::new(input, TuiHandle::new(false))?;
+        tui.handle_event(StreamEvent::ToolStarted {
+            name: "read_file".to_owned(),
+            used: 2,
+        })?;
+
+        tui.handle_background_progress(StreamEvent::ToolStarted {
+            name: "write_file".to_owned(),
+            used: 9,
+        })?;
+        assert_eq!(tui.tool_calls_used, 2);
+        assert_eq!(tui.handle.status(), "后台工具 write_file");
+
+        tui.handle_background_progress(StreamEvent::ToolFinished {
+            name: "write_file".to_owned(),
+            used: 9,
+            elapsed_ms: 25,
+            outcome: ToolOutcome::Succeeded,
+        })?;
+        assert_eq!(tui.tool_calls_used, 2);
+        assert_eq!(tui.handle.status(), "后台 write_file 成功 · 25ms");
+
+        tui.handle_background_progress(StreamEvent::Text("Worker 原文".to_owned()))?;
+        assert!(!tui.agent_open);
         Ok(())
     }
 

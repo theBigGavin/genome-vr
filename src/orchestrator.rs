@@ -7,7 +7,7 @@ use tracing::{debug, warn};
 
 use crate::{
     agent::{AgentLimits, run_agent_with_limits_and_stream_events, runtime_time_message},
-    background::{BackgroundManager, BackgroundResult, BackgroundRunner},
+    background::{BackgroundEvent, BackgroundManager, BackgroundRunner},
     discussion::{ProposalAction, ProposalRecord},
     model::{ExecutionStage, Message, ModelProvider, StreamEvent},
     tool::ToolRegistry,
@@ -95,7 +95,7 @@ impl<P: ModelProvider> Orchestrator<P> {
     }
 
     /// 启用后台 Lane 执行，并取出完成事件接收器。
-    pub fn enable_background(&mut self) -> tokio::sync::mpsc::UnboundedReceiver<BackgroundResult>
+    pub fn enable_background(&mut self) -> tokio::sync::mpsc::UnboundedReceiver<BackgroundEvent>
     where
         P: Clone + Send + 'static,
     {
@@ -125,7 +125,9 @@ impl<P: ModelProvider> Orchestrator<P> {
         self.handle_with_stream_events(input, &mut |event| match event {
             StreamEvent::Text(text) => on_event(&text),
             StreamEvent::Finished => on_event("\n"),
-            StreamEvent::Stage(_) | StreamEvent::ToolStarted { .. } => {}
+            StreamEvent::Stage(_)
+            | StreamEvent::ToolStarted { .. }
+            | StreamEvent::ToolFinished { .. } => {}
         })
         .await
     }
@@ -615,13 +617,22 @@ impl<P: ModelProvider> Orchestrator<P> {
         messages.push(user);
 
         let work_item = start_work_item(&mut self.store, lane_id, input)?;
-        // Worker 回答先交给主 Agent 验收，不直接向用户流式展示。
+        // Worker 回答先交给主 Agent 验收；只转发阶段和工具状态，不展示原始文本。
         let result = run_agent_with_limits_and_stream_events(
             &mut self.provider,
             &mut messages,
             &self.tools,
             self.limits,
-            &mut |_| {},
+            &mut |event| {
+                if matches!(
+                    &event,
+                    StreamEvent::Stage(_)
+                        | StreamEvent::ToolStarted { .. }
+                        | StreamEvent::ToolFinished { .. }
+                ) {
+                    on_event(event);
+                }
+            },
         )
         .await;
 

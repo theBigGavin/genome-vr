@@ -66,6 +66,12 @@ pub trait Tool: Send + Sync {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolExecution {
+    pub content: String,
+    pub succeeded: bool,
+}
+
 /// 保存所有已注册工具，并统一生成声明和执行调用。
 pub struct ToolRegistry {
     // BTreeMap 让工具按名称稳定排序，便于日志和测试。
@@ -116,6 +122,10 @@ impl ToolRegistry {
     ///
     /// 模型只能调用注册表中明确存在的工具。
     pub fn execute(&self, call: &ToolCall, context: &ToolContext) -> String {
+        self.execute_detailed(call, context).content
+    }
+
+    pub fn execute_detailed(&self, call: &ToolCall, context: &ToolContext) -> ToolExecution {
         let result = self
             .tools
             .get(&call.function.name)
@@ -123,9 +133,12 @@ impl ToolRegistry {
             .and_then(|tool| tool.execute_with_context(&call.function.arguments, context));
 
         match result {
-            Ok(content) => content,
+            Ok(content) => ToolExecution {
+                content,
+                succeeded: true,
+            },
             Err(error) => {
-                let message = format!("工具执行失败：{error:#}");
+                let content = format!("工具执行失败：{error:#}");
 
                 debug!(
                     call_id = %call.id,
@@ -134,7 +147,10 @@ impl ToolRegistry {
                     "工具执行失败，错误将作为 tool 消息返回给模型"
                 );
 
-                message
+                ToolExecution {
+                    content,
+                    succeeded: false,
+                }
             }
         }
     }

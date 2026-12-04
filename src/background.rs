@@ -10,7 +10,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 use crate::{
     discussion::ProposalRecord,
-    model::ModelProvider,
+    model::{ModelProvider, StreamEvent},
     orchestrator::{Orchestrator, OrchestratorResult},
     tool::ToolRegistry,
     work::WorkStore,
@@ -22,6 +22,14 @@ pub struct BackgroundResult {
     pub result: Result<OrchestratorResult, String>,
 }
 
+pub enum BackgroundEvent {
+    Progress {
+        session_path: PathBuf,
+        event: StreamEvent,
+    },
+    Finished(BackgroundResult),
+}
+
 /// 后台执行器接口，便于 Orchestrator 按需启用后台 Lane。
 pub trait BackgroundRunner: Send {
     fn spawn(&self, proposal: ProposalRecord) -> anyhow::Result<OrchestratorResult>;
@@ -30,7 +38,7 @@ pub trait BackgroundRunner: Send {
 
     fn activity(&self) -> Arc<AtomicUsize>;
 
-    fn take_receiver(&mut self) -> Option<UnboundedReceiver<BackgroundResult>>;
+    fn take_receiver(&mut self) -> Option<UnboundedReceiver<BackgroundEvent>>;
 }
 
 /// 每个后台执行器拥有独立的数据库连接，避免主对话与 Lane 争用 SQLite。
@@ -38,8 +46,8 @@ pub struct BackgroundManager<P: ModelProvider + Clone + Send + 'static> {
     provider: P,
     work_db: PathBuf,
     tools: Arc<ToolRegistry>,
-    sender: UnboundedSender<BackgroundResult>,
-    receiver: Option<UnboundedReceiver<BackgroundResult>>,
+    sender: UnboundedSender<BackgroundEvent>,
+    receiver: Option<UnboundedReceiver<BackgroundEvent>>,
     active: Arc<AtomicUsize>,
 }
 
@@ -64,7 +72,7 @@ impl<P: ModelProvider + Clone + Send + 'static> BackgroundManager<P> {
         }
     }
 
-    pub fn take_receiver(&mut self) -> Option<UnboundedReceiver<BackgroundResult>> {
+    pub fn take_receiver(&mut self) -> Option<UnboundedReceiver<BackgroundEvent>> {
         self.receiver.take()
     }
 
@@ -89,10 +97,10 @@ impl<P: ModelProvider + Clone + Send + 'static> BackgroundManager<P> {
                 {
                     Ok(runtime) => runtime,
                     Err(error) => {
-                        let _ = sender.send(BackgroundResult {
+                        let _ = sender.send(BackgroundEvent::Finished(BackgroundResult {
                             session_path,
                             result: Err(format!("无法创建后台运行时：{error}")),
-                        });
+                        }));
                         return;
                     }
                 };
@@ -102,17 +110,31 @@ impl<P: ModelProvider + Clone + Send + 'static> BackgroundManager<P> {
                         let store = WorkStore::open(&work_db)
                             .map_err(|error| format!("无法打开后台工作库：{error:#}"))?;
                         let mut orchestrator = Orchestrator::with_tools(provider, store, tools);
+                        let progress_sender = sender.clone();
+                        let progress_session = session_path.clone();
                         orchestrator
-                            .dispatch_proposal(&proposal, &mut |_| {})
+                            .dispatch_proposal(&proposal, &mut |event| {
+                                if matches!(
+                                    &event,
+                                    StreamEvent::Stage(_)
+                                        | StreamEvent::ToolStarted { .. }
+                                        | StreamEvent::ToolFinished { .. }
+                                ) {
+                                    let _ = progress_sender.send(BackgroundEvent::Progress {
+                                        session_path: progress_session.clone(),
+                                        event,
+                                    });
+                                }
+                            })
                             .await
                             .map_err(|error| format!("后台 Lane 执行失败：{error:#}"))
                     }
                     .await;
 
-                    let _ = sender.send(BackgroundResult {
+                    let _ = sender.send(BackgroundEvent::Finished(BackgroundResult {
                         session_path,
                         result,
-                    });
+                    }));
                 });
             });
         if let Err(error) = spawned {
@@ -142,7 +164,7 @@ impl<P: ModelProvider + Clone + Send + 'static> BackgroundRunner for BackgroundM
         Arc::clone(&self.active)
     }
 
-    fn take_receiver(&mut self) -> Option<UnboundedReceiver<BackgroundResult>> {
+    fn take_receiver(&mut self) -> Option<UnboundedReceiver<BackgroundEvent>> {
         BackgroundManager::take_receiver(self)
     }
 }
@@ -158,7 +180,10 @@ mod tests {
     use anyhow::Context;
 
     use super::*;
-    use crate::model::{AssistantMessage, ToolDefinition};
+    use crate::{
+        model::{AssistantMessage, FunctionCall, ToolCall, ToolDefinition, ToolOutcome},
+        tool::ReadFileTool,
+    };
 
     #[derive(Clone)]
     struct SlowProvider {
@@ -184,7 +209,9 @@ mod tests {
     async fn background_proposal_returns_before_lane_finishes() -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
         let store = WorkStore::open(&directory.path().join("work.db"))?;
-        let mut orchestrator = Orchestrator::new(
+        let mut registry = ToolRegistry::new();
+        registry.register(ReadFileTool)?;
+        let mut orchestrator = Orchestrator::with_tools(
             SlowProvider {
                 replies: Arc::new(Mutex::new(VecDeque::from([
                     AssistantMessage {
@@ -196,12 +223,27 @@ mod tests {
                         tool_calls: None,
                     },
                     AssistantMessage {
+                        content: None,
+                        tool_calls: Some(vec![ToolCall {
+                            id: "background_read".to_owned(),
+                            function: FunctionCall {
+                                name: "read_file".to_owned(),
+                                arguments: r#"{"path":"Cargo.toml"}"#.to_owned(),
+                            },
+                        }]),
+                    },
+                    AssistantMessage {
+                        content: Some("Worker 原始回答".into()),
+                        tool_calls: None,
+                    },
+                    AssistantMessage {
                         content: Some("后台任务完成".into()),
                         tool_calls: None,
                     },
                 ]))),
             },
             store,
+            Arc::new(registry),
         );
         let mut receiver = orchestrator.enable_background();
         let activity = orchestrator
@@ -214,11 +256,34 @@ mod tests {
         assert!(immediate.answer.contains("后台执行"));
         assert_eq!(activity.load(Ordering::SeqCst), 1);
 
-        let event = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
-            .await?
-            .expect("应收到后台完成事件");
+        let (event, progress) = tokio::time::timeout(Duration::from_secs(2), async {
+            let mut finished = None;
+            let mut progress = Vec::new();
+            while finished.is_none() {
+                match receiver.recv().await {
+                    Some(BackgroundEvent::Progress { event, .. }) => progress.push(event),
+                    Some(BackgroundEvent::Finished(event)) => finished = Some(event),
+                    None => break,
+                }
+            }
+            (finished, progress)
+        })
+        .await?;
+        assert!(!progress.is_empty(), "应收到后台执行进度");
+        let event = event.expect("应收到后台完成事件");
         let result = event.result.expect("后台任务应成功");
         assert_eq!(result.answer, "后台任务完成");
+        assert!(
+            progress.iter().any(|event| matches!(
+                event,
+                StreamEvent::ToolFinished {
+                    name,
+                    outcome: ToolOutcome::Succeeded,
+                    ..
+                } if name == "read_file"
+            )),
+            "应收到后台工具完成事件，实际进度：{progress:?}"
+        );
         tokio::time::timeout(Duration::from_secs(1), async {
             while activity.load(Ordering::SeqCst) != 0 {
                 tokio::time::sleep(Duration::from_millis(10)).await;

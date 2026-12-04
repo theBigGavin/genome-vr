@@ -125,10 +125,26 @@ pub enum ExecutionStage {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ToolOutcome {
+    Succeeded,
+    Failed,
+    TimedOut,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StreamEvent {
     Text(String),
     Stage(ExecutionStage),
-    ToolStarted { name: String, used: usize },
+    ToolStarted {
+        name: String,
+        used: usize,
+    },
+    ToolFinished {
+        name: String,
+        used: usize,
+        elapsed_ms: u64,
+        outcome: ToolOutcome,
+    },
     Finished,
 }
 
