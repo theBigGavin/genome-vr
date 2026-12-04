@@ -709,9 +709,16 @@ impl<P: ModelProvider> Orchestrator<P> {
         input: &str,
         on_event: &mut dyn FnMut(StreamEvent),
     ) -> anyhow::Result<String> {
+        let objective = self
+            .store
+            .list_lanes()?
+            .into_iter()
+            .find(|lane| lane.id == lane_id)
+            .map(|lane| lane.objective)
+            .with_context(|| format!("执行 Lane 不存在：{lane_id}"))?;
         let mut messages = self.store.lane_messages(lane_id)?;
 
-        // 系统提示由执行器每次注入，不作为历史消息重复保存。
+        // 每次注入目标，修复前已丢失历史的失败 Lane 也能按原目标恢复。
         let system_injected =
             messages.first().map(|message| message.role.as_str()) != Some("system");
         if system_injected {
@@ -719,7 +726,10 @@ impl<P: ModelProvider> Orchestrator<P> {
                 0,
                 Message::text(
                     "system",
-                    "你是 Genome 在任务 Lane 中的执行智能体。围绕 Lane 目标工作，回答必须区分实际完成与推测。",
+                    format!(
+                        "你是 Genome 在任务 Lane 中的执行智能体。当前 Lane 原始目标：{objective}。\
+                         围绕该目标工作，回答必须区分实际完成与推测。"
+                    ),
                 ),
             );
         }
@@ -1167,6 +1177,24 @@ mod tests {
             _tools: &[ToolDefinition],
         ) -> anyhow::Result<AssistantMessage> {
             self.replies.pop_front().context("缺少测试响应")?
+        }
+    }
+
+    struct ObjectiveCheckingProvider;
+
+    impl ModelProvider for ObjectiveCheckingProvider {
+        async fn complete(
+            &mut self,
+            messages: &[Message],
+            _tools: &[ToolDefinition],
+        ) -> anyhow::Result<AssistantMessage> {
+            assert!(messages.iter().any(|message| {
+                message
+                    .content
+                    .as_deref()
+                    .is_some_and(|content| content.contains("修复前丢失的原始目标"))
+            }));
+            Ok(text_message("旧失败 Lane 已按原目标恢复"))
         }
     }
 
@@ -1687,6 +1715,30 @@ mod tests {
                 .evidence_for_work_item(&items[0].id)?
                 .is_empty()
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn legacy_failed_lane_resume_reinstates_its_original_objective() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = WorkStore::open(&directory.path().join("work.db"))?;
+        let lane = store.create_lane("修复前丢失的原始目标")?;
+        let item = store.create_work_item(
+            &lane.id,
+            "agent_turn",
+            serde_json::json!({"input": "原任务"}),
+        )?;
+        let item = store.transition_work_item(&item.id, item.version, WorkStatus::Ready)?;
+        let item = store.transition_work_item(&item.id, item.version, WorkStatus::Running)?;
+        store.transition_work_item(&item.id, item.version, WorkStatus::Failed)?;
+        let mut orchestrator = Orchestrator::new(ObjectiveCheckingProvider, store);
+
+        orchestrator.handle("继续").await?;
+        let result = orchestrator
+            .resolve_pending_proposal(true, &mut |_| {})
+            .await?;
+        assert_eq!(result.lane_id.as_deref(), Some(lane.id.as_str()));
+        assert_eq!(result.answer, "旧失败 Lane 已按原目标恢复");
         Ok(())
     }
 
