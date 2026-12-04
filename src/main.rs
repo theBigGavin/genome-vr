@@ -4,6 +4,7 @@ use genome_vr::{
     background::{BackgroundEvent, BackgroundResult},
     config::Config,
     context::build_context,
+    discussion::ProposalAction,
     input::Input,
     logging,
     model::{ExecutionReport, HttpProvider, Message},
@@ -249,11 +250,13 @@ async fn main() -> anyhow::Result<()> {
     if let Some(report) = orchestrator.store().latest_execution_report()? {
         terminal.restore_execution_report(report);
     }
+    sync_proposal_prompt(&orchestrator, &mut terminal)?;
 
     loop {
         let prompt = terminal.user_prompt_text();
-        let line = match terminal.read_line(&prompt, &mut background_events)? {
-            TuiInput::Line(line) => line,
+        let (line, proposal_decision) = match terminal.read_line(&prompt, &mut background_events)? {
+            TuiInput::Line(line) => (line, None),
+            TuiInput::ProposalDecision(approved) => (String::new(), Some(approved)),
             TuiInput::Background(event) => {
                 handle_background_event(event, &mut session, &mut terminal)?;
                 continue;
@@ -261,7 +264,11 @@ async fn main() -> anyhow::Result<()> {
             TuiInput::Exit => break,
         };
 
-        let text = line.trim();
+        let text = match proposal_decision {
+            Some(true) => "用户已通过 TUI 快捷键确认执行提案",
+            Some(false) => "用户已通过 TUI 快捷键取消提案",
+            None => line.trim(),
+        };
 
         if text.is_empty() {
             continue;
@@ -417,7 +424,17 @@ async fn main() -> anyhow::Result<()> {
             let mut on_event = move |event| {
                 let _ = stream_sender.send(event);
             };
-            let task = orchestrator.handle_with_context(text, &history, &mut on_event);
+            let task = async {
+                if let Some(approved) = proposal_decision {
+                    orchestrator
+                        .resolve_pending_proposal(approved, &mut on_event)
+                        .await
+                } else {
+                    orchestrator
+                        .handle_with_context(text, &history, &mut on_event)
+                        .await
+                }
+            };
             tokio::pin!(task);
 
             let result = loop {
@@ -481,6 +498,7 @@ async fn main() -> anyhow::Result<()> {
                 if !terminal.has_streamed_text() {
                     terminal.agent_message(&result.answer)?;
                 }
+                sync_proposal_prompt(&orchestrator, &mut terminal)?;
             }
             Err(error) => {
                 session.messages_mut().truncate(checkpoint);
@@ -559,6 +577,33 @@ fn work_store_for(session: &Session) -> anyhow::Result<WorkStore> {
     WorkStore::open(&work_db_path(session)?)
 }
 
+fn sync_proposal_prompt(
+    orchestrator: &Orchestrator<HttpProvider>,
+    terminal: &mut Tui,
+) -> anyhow::Result<()> {
+    let detail = if let Some(proposal) = orchestrator.pending_proposal()? {
+        let discussion = orchestrator.store().discussion(&proposal.discussion_id)?;
+        let original_input = orchestrator
+            .store()
+            .notes_for_discussion(&discussion.id)?
+            .first()
+            .map(|note| note.content.clone())
+            .unwrap_or_else(|| discussion.topic.clone());
+        let action = match proposal.action {
+            ProposalAction::NewLane => "新建任务 Lane",
+            ProposalAction::ContinueLane => "继续已有任务 Lane",
+        };
+        Some(format!(
+            "目标：{}\n执行方式：{action}\n\n原始请求：\n{original_input}",
+            discussion.topic
+        ))
+    } else {
+        None
+    };
+    terminal.set_pending_proposal(detail);
+    Ok(())
+}
+
 fn activate_session(
     orchestrator: &mut Orchestrator<HttpProvider>,
     session: &mut Session,
@@ -581,6 +626,7 @@ fn activate_session(
         lane_id: None,
         execution_id: None,
     }));
+    sync_proposal_prompt(orchestrator, terminal)?;
 
     info!(session_path = %session_path.display(), "Session 与 Lane 工作库已同步切换");
     Ok(())
@@ -811,6 +857,7 @@ fn help_text() -> &'static str {
      Delete       删除选中队列项\n\
      Ctrl+D       清空输入队列\n\
      Y / N / Esc  批准或拒绝工具审批\n\
+     提案弹窗     Y 执行 · N 取消 · D/Esc 讨论\n\
      /new          创建新会话\n\
      /wait         等待后台任务完成\n\
      /history      查看当前会话\n\

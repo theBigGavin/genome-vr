@@ -557,6 +557,7 @@ impl ScrollState {
 /// 主循环从输入层收到的一行输入或后台完成通知。
 pub enum TuiInput {
     Line(String),
+    ProposalDecision(bool),
     Background(BackgroundEvent),
     Exit,
 }
@@ -570,6 +571,7 @@ pub enum TuiControl {
 enum EditAction {
     None,
     Submit(String),
+    ProposalDecision(bool),
     Exit,
 }
 
@@ -649,6 +651,7 @@ pub struct Tui {
     scroll: ScrollState,
     pending_submissions: VecDeque<String>,
     panel: Option<PanelState>,
+    pending_proposal: Option<String>,
     content_revision: u64,
     panel_revision: u64,
     last_render: Option<RenderSnapshot>,
@@ -703,6 +706,7 @@ impl Tui {
             scroll: ScrollState::default(),
             pending_submissions: VecDeque::new(),
             panel: None,
+            pending_proposal: None,
             content_revision: 0,
             panel_revision: 0,
             last_render: None,
@@ -722,6 +726,20 @@ impl Tui {
     pub fn set_session(&mut self, session: &str) {
         self.session = session.to_owned();
         self.mark_content_changed();
+    }
+
+    pub fn set_pending_proposal(&mut self, detail: Option<String>) {
+        let detail = if self.handle.active { detail } else { None };
+        if self.pending_proposal == detail {
+            return;
+        }
+        self.pending_proposal = detail;
+        self.panel_revision = self.panel_revision.wrapping_add(1);
+        self.set_status(if self.pending_proposal.is_some() {
+            "等待提案确认"
+        } else {
+            "空闲"
+        });
     }
 
     pub fn set_tools(&mut self, count: usize, max_tool_calls: usize) {
@@ -1234,6 +1252,29 @@ impl Tui {
         }
     }
 
+    fn process_proposal_key(&mut self, key: crossterm::event::KeyEvent) -> EditAction {
+        let no_command_modifier = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        let decision = match key.code {
+            KeyCode::Char('y' | 'Y') if no_command_modifier => Some(true),
+            KeyCode::Char('n' | 'N') if no_command_modifier => Some(false),
+            _ => None,
+        };
+        if let Some(approved) = decision {
+            self.pending_proposal = None;
+            self.panel_revision = self.panel_revision.wrapping_add(1);
+            return EditAction::ProposalDecision(approved);
+        }
+
+        if matches!(key.code, KeyCode::Char('d' | 'D') | KeyCode::Esc) && no_command_modifier {
+            self.pending_proposal = None;
+            self.panel_revision = self.panel_revision.wrapping_add(1);
+            self.set_status("空闲");
+        }
+        EditAction::None
+    }
+
     fn toggle_panel(&mut self, kind: PanelKind) {
         if self.panel.as_ref().is_some_and(|panel| panel.kind == kind) {
             self.panel = None;
@@ -1309,6 +1350,9 @@ impl Tui {
         if self.handle.approval_pending() {
             self.process_approval_key(key);
             return EditAction::None;
+        }
+        if self.pending_proposal.is_some() {
+            return self.process_proposal_key(key);
         }
         match key.code {
             KeyCode::F(1) => {
@@ -1483,6 +1527,15 @@ impl Tui {
 
             match self.process_edit_key(key) {
                 EditAction::Submit(text) => return self.submit_text(text),
+                EditAction::ProposalDecision(approved) => {
+                    let action = if approved {
+                        "确认执行提案"
+                    } else {
+                        "取消提案"
+                    };
+                    self.push_output(&format!("你> [{action}]"), LineKind::User);
+                    return Ok(TuiInput::ProposalDecision(approved));
+                }
                 EditAction::Exit => return Ok(TuiInput::Exit),
                 EditAction::None => {}
             }
@@ -1691,10 +1744,42 @@ impl Tui {
         let Some(prompt) = self.handle.approval_snapshot() else {
             return Ok(());
         };
+        self.draw_modal(
+            width,
+            height,
+            &prompt.title,
+            &prompt.detail,
+            "Y 批准 · N / Esc 拒绝",
+        )
+    }
+
+    fn draw_proposal(&self, width: u16, height: u16) -> io::Result<()> {
+        if self.handle.approval_pending() {
+            return Ok(());
+        }
+        let Some(detail) = &self.pending_proposal else {
+            return Ok(());
+        };
+        self.draw_modal(
+            width,
+            height,
+            "Agent 执行提案",
+            detail,
+            "Y 确认执行 · N 取消 · D / Esc 讨论",
+        )
+    }
+
+    fn draw_modal(
+        &self,
+        width: u16,
+        height: u16,
+        title: &str,
+        detail: &str,
+        footer: &str,
+    ) -> io::Result<()> {
         let panel_width = width.min(76);
         let inner_width = panel_width.saturating_sub(2) as usize;
-        let detail_lines = prompt
-            .detail
+        let detail_lines = detail
             .lines()
             .flat_map(|line| wrap_text(line, inner_width))
             .collect::<Vec<_>>();
@@ -1703,7 +1788,7 @@ impl Tui {
 
         let mut rows = vec![
             format!("┌{}┐", "─".repeat(inner_width)),
-            format!("│{}│", fit_pad(&format!(" {}", prompt.title), inner_width)),
+            format!("│{}│", fit_pad(&format!(" {title}"), inner_width)),
             format!("├{}┤", "─".repeat(inner_width)),
         ];
         for line in detail_lines.iter().take(max_detail_rows) {
@@ -1712,16 +1797,10 @@ impl Tui {
         if hidden_rows > 0 {
             rows.push(format!(
                 "│{}│",
-                fit_pad(
-                    &format!(" … 其余 {hidden_rows} 行未显示；拒绝不会执行操作"),
-                    inner_width
-                )
+                fit_pad(&format!(" … 其余 {hidden_rows} 行未显示"), inner_width)
             ));
         }
-        rows.push(format!(
-            "│{}│",
-            fit_pad(" Y 批准 · N / Esc 拒绝", inner_width)
-        ));
+        rows.push(format!("│{}│", fit_pad(&format!(" {footer}"), inner_width)));
         rows.push(format!("└{}┘", "─".repeat(inner_width)));
 
         let panel_height = rows.len() as u16;
@@ -1885,6 +1964,7 @@ impl Tui {
         }
 
         self.draw_panel(width, height)?;
+        self.draw_proposal(width, height)?;
         self.draw_approval(width, height)?;
 
         let cursor_column = input.cursor_column.min(text_width.saturating_sub(1));
@@ -2774,6 +2854,54 @@ mod tests {
                 .and_then(|prompt| prompt.decision),
             Some(false)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn proposal_shortcuts_return_decisions_and_allow_discussion() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let input = Input::open(&directory.path().join("history.txt"))?;
+        let mut tui = Tui::new(input, TuiHandle::new(false))?;
+        tui.pending_proposal = Some("目标：测试提案".to_owned());
+
+        assert!(matches!(
+            tui.process_edit_key(crossterm::event::KeyEvent::new(
+                KeyCode::Char('x'),
+                KeyModifiers::NONE
+            )),
+            EditAction::None
+        ));
+        assert!(tui.pending_proposal.is_some());
+        assert!(tui.edit.text().is_empty());
+
+        assert!(matches!(
+            tui.process_edit_key(crossterm::event::KeyEvent::new(
+                KeyCode::Char('y'),
+                KeyModifiers::NONE
+            )),
+            EditAction::ProposalDecision(true)
+        ));
+        assert!(tui.pending_proposal.is_none());
+
+        tui.pending_proposal = Some("目标：测试提案".to_owned());
+        assert!(matches!(
+            tui.process_edit_key(crossterm::event::KeyEvent::new(
+                KeyCode::Char('n'),
+                KeyModifiers::NONE
+            )),
+            EditAction::ProposalDecision(false)
+        ));
+        assert!(tui.pending_proposal.is_none());
+
+        tui.pending_proposal = Some("目标：测试提案".to_owned());
+        assert!(matches!(
+            tui.process_edit_key(crossterm::event::KeyEvent::new(
+                KeyCode::Esc,
+                KeyModifiers::NONE
+            )),
+            EditAction::None
+        ));
+        assert!(tui.pending_proposal.is_none());
         Ok(())
     }
 

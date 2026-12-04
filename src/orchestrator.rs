@@ -231,7 +231,7 @@ impl<P: ModelProvider> Orchestrator<P> {
         )?;
 
         let answer = format!(
-            "这件事我理解为「{objective}」。如果按这个方向推进，请回复“确认”；如果不想继续，直接说明即可。"
+            "这件事我理解为「{objective}」。请确认是否按这个方向推进；如果需要调整或不想继续，直接说明即可。"
         );
         debug!(
             proposal_id = %proposal.id,
@@ -244,6 +244,37 @@ impl<P: ModelProvider> Orchestrator<P> {
             answer,
             lane_id: None,
         })
+    }
+
+    pub fn pending_proposal(&self) -> anyhow::Result<Option<ProposalRecord>> {
+        Ok(self.store.pending_proposals()?.into_iter().next())
+    }
+
+    /// TUI 快捷键直接确认或拒绝提案，不再用模型解释一次确定性的按钮操作。
+    pub async fn resolve_pending_proposal(
+        &mut self,
+        approved: bool,
+        on_event: &mut dyn FnMut(StreamEvent),
+    ) -> anyhow::Result<OrchestratorResult> {
+        let proposal = self.pending_proposal()?.context("没有等待确认的提案")?;
+        if proposal
+            .expires_at
+            .is_some_and(|expires| expires <= chrono::Utc::now())
+        {
+            self.store.pause_discussion(&proposal.discussion_id)?;
+            let answer = "这项提案已过期，没有创建执行任务。".to_owned();
+            on_event(StreamEvent::Text(answer.clone()));
+            return Ok(OrchestratorResult {
+                answer,
+                lane_id: None,
+            });
+        }
+
+        if approved {
+            self.accept_proposal(&proposal, on_event).await
+        } else {
+            self.reject_proposal(&proposal, on_event)
+        }
     }
 
     async fn handle_pending(
@@ -273,16 +304,7 @@ impl<P: ModelProvider> Orchestrator<P> {
             .await?;
         match decision {
             ConfirmationDecision::Confirm => {
-                self.store
-                    .confirm_proposal(&proposal.id, &proposal.content_hash)?;
-
-                if let Some(background) = &self.background {
-                    let result = background.spawn(proposal.clone())?;
-                    Ok(Some(result))
-                } else {
-                    let result = self.dispatch_proposal(proposal, on_event).await?;
-                    Ok(Some(result))
-                }
+                Ok(Some(self.accept_proposal(proposal, on_event).await?))
             }
             ConfirmationDecision::Discuss => {
                 let answer = self
@@ -290,15 +312,7 @@ impl<P: ModelProvider> Orchestrator<P> {
                     .await?;
                 Ok(Some(answer))
             }
-            ConfirmationDecision::Reject => {
-                self.store.reject_proposal(&proposal.id)?;
-                let answer = "已取消这项提案，没有创建执行任务。".to_owned();
-                on_event(StreamEvent::Text(answer.clone()));
-                Ok(Some(OrchestratorResult {
-                    answer,
-                    lane_id: None,
-                }))
-            }
+            ConfirmationDecision::Reject => Ok(Some(self.reject_proposal(proposal, on_event)?)),
             ConfirmationDecision::Postpone => {
                 self.store.pause_discussion(&proposal.discussion_id)?;
                 let answer = "已保留讨论记录，暂不执行；之后可以继续讨论这个方向。".to_owned();
@@ -321,6 +335,34 @@ impl<P: ModelProvider> Orchestrator<P> {
                 }))
             }
         }
+    }
+
+    async fn accept_proposal(
+        &mut self,
+        proposal: &ProposalRecord,
+        on_event: &mut dyn FnMut(StreamEvent),
+    ) -> anyhow::Result<OrchestratorResult> {
+        self.store
+            .confirm_proposal(&proposal.id, &proposal.content_hash)?;
+        if let Some(background) = &self.background {
+            background.spawn(proposal.clone())
+        } else {
+            self.dispatch_proposal(proposal, on_event).await
+        }
+    }
+
+    fn reject_proposal(
+        &mut self,
+        proposal: &ProposalRecord,
+        on_event: &mut dyn FnMut(StreamEvent),
+    ) -> anyhow::Result<OrchestratorResult> {
+        self.store.reject_proposal(&proposal.id)?;
+        let answer = "已取消这项提案，没有创建执行任务。".to_owned();
+        on_event(StreamEvent::Text(answer.clone()));
+        Ok(OrchestratorResult {
+            answer,
+            lane_id: None,
+        })
     }
 
     async fn continue_pending_discussion(
@@ -1066,6 +1108,54 @@ mod tests {
     ) -> anyhow::Result<OrchestratorResult> {
         let _proposal = orchestrator.handle(input).await?;
         orchestrator.handle("确认").await
+    }
+
+    #[tokio::test]
+    async fn shortcut_confirmation_dispatches_without_intent_model_request() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = WorkStore::open(&directory.path().join("work.db"))?;
+        let provider = FallibleProvider {
+            replies: VecDeque::from([
+                Ok(text_message(
+                    r#"{"action":"new","objective":"测试快捷键提案"}"#,
+                )),
+                Ok(text_message("快捷键确认执行完成")),
+            ]),
+        };
+        let mut orchestrator = Orchestrator::new(provider, store);
+        let _proposal = orchestrator.handle("测试快捷键提案").await?;
+        assert!(orchestrator.pending_proposal()?.is_some());
+
+        let result = orchestrator
+            .resolve_pending_proposal(true, &mut |_| {})
+            .await?;
+        assert_eq!(result.answer, "快捷键确认执行完成");
+        assert!(result.lane_id.is_some());
+        assert!(orchestrator.pending_proposal()?.is_none());
+        assert!(orchestrator.provider.replies.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn shortcut_rejection_cancels_without_another_model_request() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = WorkStore::open(&directory.path().join("work.db"))?;
+        let provider = FallibleProvider {
+            replies: VecDeque::from([Ok(text_message(
+                r#"{"action":"new","objective":"不应执行的任务"}"#,
+            ))]),
+        };
+        let mut orchestrator = Orchestrator::new(provider, store);
+        let _proposal = orchestrator.handle("创建任务").await?;
+
+        let result = orchestrator
+            .resolve_pending_proposal(false, &mut |_| {})
+            .await?;
+        assert!(result.answer.contains("已取消"));
+        assert!(result.lane_id.is_none());
+        assert!(orchestrator.pending_proposal()?.is_none());
+        assert!(orchestrator.provider.replies.is_empty());
+        Ok(())
     }
 
     #[test]
