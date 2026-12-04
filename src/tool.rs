@@ -1,5 +1,6 @@
 pub mod builtin;
 mod list_dir;
+pub mod mcp;
 mod patch_file;
 mod path;
 mod process;
@@ -10,6 +11,7 @@ mod write_file;
 
 pub use builtin::BuiltinToolProvider;
 pub use list_dir::ListDirTool;
+pub use mcp::McpToolProvider;
 pub use patch_file::PatchFileTool;
 pub use read_file::ReadFileTool;
 pub use run_command::{CommandApprover, RunCommandTool};

@@ -850,6 +850,7 @@ mod tests {
             max_steps: 16,
             max_tool_calls: 32,
             tools: Default::default(),
+            mcp: Default::default(),
         };
         let mut provider =
             HttpProvider::new(reqwest::Client::new(), config).with_retry_policy(RetryPolicy {
@@ -926,6 +927,7 @@ mod tests {
             max_steps: 16,
             max_tool_calls: 32,
             tools: Default::default(),
+            mcp: Default::default(),
         };
         let mut provider = HttpProvider::new(reqwest::Client::new(), config);
         let mut streamed = String::new();

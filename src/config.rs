@@ -24,6 +24,41 @@ pub struct Config {
 
     #[serde(default)]
     pub tools: ToolsConfig,
+
+    #[serde(default)]
+    pub mcp: McpConfig,
+}
+
+#[derive(Clone, Default, Deserialize)]
+pub struct McpConfig {
+    #[serde(default)]
+    pub servers: Vec<McpServerConfig>,
+}
+
+#[derive(Clone, Deserialize)]
+pub struct McpServerConfig {
+    pub name: String,
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default = "default_mcp_enabled")]
+    pub enabled: bool,
+    #[serde(default = "default_mcp_timeout_ms")]
+    pub request_timeout_ms: u64,
+    #[serde(default = "default_mcp_output_chars")]
+    pub max_output_chars: usize,
+}
+
+const fn default_mcp_enabled() -> bool {
+    true
+}
+
+const fn default_mcp_timeout_ms() -> u64 {
+    10_000
+}
+
+const fn default_mcp_output_chars() -> usize {
+    12_000
 }
 
 #[derive(Clone, Deserialize)]

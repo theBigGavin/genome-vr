@@ -8,7 +8,7 @@ use genome_vr::{
     logging,
     model::{ExecutionReport, HttpProvider, Message},
     orchestrator::Orchestrator,
-    tool::{BuiltinToolProvider, CommandApprover, ToolRegistry, WriteApprover},
+    tool::{BuiltinToolProvider, CommandApprover, McpToolProvider, ToolRegistry, WriteApprover},
     tui::{Tui, TuiControl, TuiHandle, TuiInput, log_writer},
     work::WorkStore,
 };
@@ -158,6 +158,7 @@ async fn main() -> anyhow::Result<()> {
 
     let model_name = config.model.clone();
     let tools_config = config.tools.clone();
+    let mcp_config = config.mcp.clone();
     let provider = HttpProvider::new(client, config);
 
     // 本地工具与未来的 MCP 工具共用动态发现和原子注册管线。
@@ -171,6 +172,24 @@ async fn main() -> anyhow::Result<()> {
     );
     let loaded_count = tools.load_from(&mut builtin).await?;
     info!(loaded_count, "内置工具动态加载完成");
+
+    for server in mcp_config
+        .servers
+        .into_iter()
+        .filter(|server| server.enabled)
+    {
+        let server_name = server.name.clone();
+        match McpToolProvider::connect(server).await {
+            Ok(mut provider) => {
+                if let Err(error) = tools.load_from(&mut provider).await {
+                    warn!(server = server_name, error = %format!("{error:#}"), "MCP 工具注册失败");
+                }
+            }
+            Err(error) => {
+                warn!(server = server_name, error = %format!("{error:#}"), "MCP Server 连接失败，已跳过");
+            }
+        }
+    }
 
     // spawn_blocking 执行工具时需要共享注册表，并保证其生命周期足够长。
     let tools = Arc::new(tools);

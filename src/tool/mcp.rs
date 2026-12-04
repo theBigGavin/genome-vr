@@ -1,0 +1,231 @@
+use std::{sync::Arc, time::Duration};
+
+use anyhow::{Context, bail};
+use rmcp::{
+    model::{CallToolRequestParams, CallToolResult, RawContent as ContentBlock},
+    service::{RoleClient, RunningService, ServiceExt},
+    transport::TokioChildProcess,
+};
+use serde_json::Value;
+use tokio::{process::Command, runtime::Runtime};
+
+use crate::{
+    config::McpServerConfig,
+    tool::{LoadedTool, Tool, ToolContext, ToolProvider},
+};
+
+type ClientService = RunningService<RoleClient, ()>;
+
+struct McpClient {
+    runtime: &'static Runtime,
+    service: Arc<ClientService>,
+}
+
+/// 一个 stdio MCP Server 及其工具快照。
+pub struct McpToolProvider {
+    id: String,
+    client: Arc<McpClient>,
+    tools: Vec<rmcp::model::Tool>,
+    timeout: Duration,
+    max_output_chars: usize,
+}
+
+impl McpToolProvider {
+    pub async fn connect(config: McpServerConfig) -> anyhow::Result<Self> {
+        if config.name.trim().is_empty() || config.command.trim().is_empty() {
+            bail!("MCP Server 的 name 和 command 不能为空");
+        }
+        if config.request_timeout_ms == 0 {
+            bail!("MCP request_timeout_ms 必须大于 0");
+        }
+        if config.max_output_chars == 0 {
+            bail!("MCP max_output_chars 必须大于 0");
+        }
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .context("无法创建 MCP Runtime")?;
+        // MCP 会话是应用级长期组件，不能在异步上下文中直接销毁其 Runtime。
+        let runtime = Box::leak(Box::new(runtime));
+        let timeout = Duration::from_millis(config.request_timeout_ms);
+        let startup_timeout = timeout.max(Duration::from_secs(2));
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let command_name = config.command.clone();
+        let args = config.args.clone();
+
+        runtime.spawn(async move {
+            let result = async {
+                let mut command = Command::new(command_name);
+                command
+                    .args(args)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::null());
+                let transport =
+                    TokioChildProcess::new(command).context("无法启动 MCP Server 子进程")?;
+                let service = ().serve(transport).await.context("MCP 初始化握手失败")?;
+                let tools = service
+                    .list_all_tools()
+                    .await
+                    .context("MCP tools/list 失败")?;
+                anyhow::Ok((service, tools))
+            }
+            .await;
+            let _ = sender.send(result);
+        });
+
+        let (service, tools) = tokio::time::timeout(startup_timeout, receiver)
+            .await
+            .map_err(|_| anyhow::anyhow!("MCP 初始化超过时间限制 {:?}", startup_timeout))?
+            .context("MCP 初始化任务已退出")??;
+        let id = format!("mcp:{}", config.name);
+        Ok(Self {
+            id,
+            client: Arc::new(McpClient {
+                runtime,
+                service: Arc::new(service),
+            }),
+            tools,
+            timeout,
+            max_output_chars: config.max_output_chars,
+        })
+    }
+}
+
+impl ToolProvider for McpToolProvider {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    async fn discover(&mut self) -> anyhow::Result<Vec<LoadedTool>> {
+        let server_name = self.id.trim_start_matches("mcp:").to_owned();
+        Ok(self
+            .tools
+            .iter()
+            .map(|tool| {
+                LoadedTool::from_arc(Arc::new(McpTool {
+                    name: format!("mcp__{server_name}__{}", tool.name),
+                    remote_name: tool.name.to_string(),
+                    description: tool
+                        .description
+                        .clone()
+                        .map(|description| description.into_owned())
+                        .unwrap_or_else(|| "MCP 工具".to_owned()),
+                    parameters: tool.schema_as_json_value(),
+                    client: Arc::clone(&self.client),
+                    timeout: self.timeout,
+                    max_output_chars: self.max_output_chars,
+                }))
+            })
+            .collect())
+    }
+}
+
+struct McpTool {
+    name: String,
+    remote_name: String,
+    description: String,
+    parameters: Value,
+    client: Arc<McpClient>,
+    timeout: Duration,
+    max_output_chars: usize,
+}
+
+impl Tool for McpTool {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn description(&self) -> &str {
+        &self.description
+    }
+
+    fn parameters(&self) -> Value {
+        self.parameters.clone()
+    }
+
+    fn execute(&self, arguments: &str) -> anyhow::Result<String> {
+        self.execute_with_context(arguments, &ToolContext::default())
+    }
+
+    fn execute_with_context(
+        &self,
+        arguments: &str,
+        _context: &ToolContext,
+    ) -> anyhow::Result<String> {
+        let arguments: Value = serde_json::from_str(arguments).context("MCP 参数不是有效 JSON")?;
+        let Value::Object(arguments) = arguments else {
+            bail!("MCP 参数必须是 JSON object");
+        };
+        let params = CallToolRequestParams::new(self.remote_name.clone()).with_arguments(arguments);
+        let result = self.client.runtime.block_on(async {
+            tokio::time::timeout(self.timeout, self.client.service.call_tool(params)).await
+        });
+        let result = result
+            .map_err(|_| anyhow::anyhow!("MCP 工具 {} 调用超时", self.remote_name))?
+            .map_err(|error| anyhow::anyhow!("MCP 工具 {} 调用失败：{error}", self.remote_name))?;
+        let (content, succeeded) = normalize_result(result, self.max_output_chars);
+        if succeeded {
+            Ok(content)
+        } else {
+            bail!(content)
+        }
+    }
+}
+
+fn normalize_result(result: CallToolResult, max_chars: usize) -> (String, bool) {
+    let succeeded = !result.is_error.unwrap_or(false);
+    let mut parts = Vec::new();
+    for block in result.content {
+        let text = match block.raw {
+            ContentBlock::Text(text) => text.text,
+            ContentBlock::Image(image) => format!("[图片 {}]", image.mime_type),
+            ContentBlock::Audio(audio) => format!("[音频 {}]", audio.mime_type),
+            ContentBlock::Resource(resource) => match resource.resource {
+                rmcp::model::ResourceContents::TextResourceContents { text, .. } => text,
+                _ => "[嵌入资源]".to_owned(),
+            },
+            ContentBlock::ResourceLink(resource) => format!("[资源链接] {}", resource.uri),
+        };
+        parts.push(text);
+    }
+    if let Some(structured) = result.structured_content {
+        parts.push(structured.to_string());
+    }
+    let mut output = parts.join("\n");
+    if output.chars().count() > max_chars {
+        output = format!(
+            "{}…",
+            output
+                .chars()
+                .take(max_chars.saturating_sub(1))
+                .collect::<String>()
+        );
+    }
+    (output, succeeded)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_is_normalized_and_truncated() {
+        let result = CallToolResult::success(vec![
+            rmcp::model::Content::text("abcdef"),
+            rmcp::model::Content::text("第二段"),
+        ]);
+        let (output, succeeded) = normalize_result(result, 5);
+        assert!(succeeded);
+        assert_eq!(output, "abcd…");
+    }
+
+    #[test]
+    fn error_result_is_marked_as_failed() {
+        let result = CallToolResult::error(vec![rmcp::model::Content::text("失败")]);
+        let (_, succeeded) = normalize_result(result, 100);
+        assert!(!succeeded);
+    }
+}
