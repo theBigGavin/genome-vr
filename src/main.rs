@@ -767,7 +767,12 @@ fn notes_text(
 }
 
 fn help_text() -> &'static str {
-    "/new          创建新会话\n\
+    "F1 / Ctrl+P 打开命令面板\n\
+     F2           查看本轮状态\n\
+     F4 / Ctrl+Q  打开输入队列\n\
+     Delete       删除选中队列项\n\
+     Ctrl+D       清空输入队列\n\
+     /new          创建新会话\n\
      /wait         等待后台任务完成\n\
      /history      查看当前会话\n\
      /status       查看本轮模型与工具明细\n\

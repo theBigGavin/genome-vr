@@ -493,6 +493,30 @@ enum EditAction {
     Exit,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PanelKind {
+    Commands,
+    Queue,
+}
+
+struct PanelState {
+    kind: PanelKind,
+    selected: usize,
+}
+
+const COMMAND_ITEMS: &[(&str, &str)] = &[
+    ("/status", "查看本轮模型与工具明细"),
+    ("/status history", "查看历史执行报告"),
+    ("/history", "查看当前会话消息"),
+    ("/queue", "管理待提交输入"),
+    ("/notes", "查看讨论与笔记"),
+    ("/sessions", "列出并切换 Session"),
+    ("/new", "创建新 Session"),
+    ("/wait", "等待后台任务完成"),
+    ("/help", "查看命令与快捷键帮助"),
+    ("/exit", "退出 genome-vr"),
+];
+
 #[derive(Default)]
 struct ModelMetrics {
     requests: usize,
@@ -527,6 +551,7 @@ pub struct Tui {
     edit: EditState,
     scroll: ScrollState,
     pending_submissions: VecDeque<String>,
+    panel: Option<PanelState>,
 }
 
 impl Tui {
@@ -576,6 +601,7 @@ impl Tui {
             },
             scroll: ScrollState::default(),
             pending_submissions: VecDeque::new(),
+            panel: None,
         })
     }
 
@@ -961,8 +987,11 @@ impl Tui {
     pub fn queue_command(&mut self, command: &str) -> io::Result<bool> {
         let command = command.trim();
         if command == "/queue" {
-            let report = self.queue_report();
-            self.system_message(&report)?;
+            self.panel = Some(PanelState {
+                kind: PanelKind::Queue,
+                selected: 0,
+            });
+            self.draw()?;
             return Ok(true);
         }
         if command == "/queue clear" {
@@ -1010,7 +1039,7 @@ impl Tui {
     fn queue_hint(&self) -> Option<String> {
         let next = self.pending_submissions.front()?;
         Some(format!(
-            "队列 {} 条 · 下一条：{} · /queue 管理",
+            "队列 {} 条 · 下一条：{} · F4 管理",
             self.pending_submissions.len(),
             queue_preview(next, 24)
         ))
@@ -1053,9 +1082,100 @@ impl Tui {
         }
     }
 
+    fn toggle_panel(&mut self, kind: PanelKind) {
+        if self.panel.as_ref().is_some_and(|panel| panel.kind == kind) {
+            self.panel = None;
+        } else {
+            self.panel = Some(PanelState { kind, selected: 0 });
+        }
+    }
+
+    fn process_panel_key(&mut self, key: crossterm::event::KeyEvent) -> EditAction {
+        let Some(panel) = self.panel.as_mut() else {
+            return EditAction::None;
+        };
+        match panel.kind {
+            PanelKind::Commands => match key.code {
+                KeyCode::Up => {
+                    panel.selected = panel.selected.saturating_sub(1);
+                    EditAction::None
+                }
+                KeyCode::Down => {
+                    panel.selected = (panel.selected + 1).min(COMMAND_ITEMS.len() - 1);
+                    EditAction::None
+                }
+                KeyCode::Enter => {
+                    let command = COMMAND_ITEMS[panel.selected].0.to_owned();
+                    self.panel = None;
+                    EditAction::Submit(command)
+                }
+                KeyCode::Esc => {
+                    self.panel = None;
+                    EditAction::None
+                }
+                _ => EditAction::None,
+            },
+            PanelKind::Queue => {
+                let count = self.pending_submissions.len();
+                match key.code {
+                    KeyCode::Up => {
+                        panel.selected = panel.selected.saturating_sub(1);
+                    }
+                    KeyCode::Down => {
+                        if count > 0 {
+                            panel.selected = (panel.selected + 1).min(count - 1);
+                        }
+                    }
+                    KeyCode::Delete | KeyCode::Backspace => {
+                        if count > 0 {
+                            self.pending_submissions.remove(panel.selected);
+                            panel.selected = panel
+                                .selected
+                                .min(self.pending_submissions.len().saturating_sub(1));
+                        }
+                    }
+                    KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        self.pending_submissions.clear();
+                        panel.selected = 0;
+                    }
+                    KeyCode::Enter | KeyCode::Esc => {
+                        self.panel = None;
+                    }
+                    _ => {}
+                }
+                EditAction::None
+            }
+        }
+    }
+
     fn process_edit_key(&mut self, key: crossterm::event::KeyEvent) -> EditAction {
         if key.kind != KeyEventKind::Press {
             return EditAction::None;
+        }
+        match key.code {
+            KeyCode::F(1) => {
+                self.toggle_panel(PanelKind::Commands);
+                return EditAction::None;
+            }
+            KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.toggle_panel(PanelKind::Commands);
+                return EditAction::None;
+            }
+            KeyCode::F(4) => {
+                self.toggle_panel(PanelKind::Queue);
+                return EditAction::None;
+            }
+            KeyCode::Char('q') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.toggle_panel(PanelKind::Queue);
+                return EditAction::None;
+            }
+            KeyCode::F(2) if self.panel.is_none() => {
+                return EditAction::Submit("/status".to_owned());
+            }
+            _ => {}
+        }
+        if self.panel.is_some() {
+            return self.process_panel_key(key);
         }
         match key.code {
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => EditAction::Exit,
@@ -1285,6 +1405,99 @@ impl Tui {
         rows
     }
 
+    fn draw_panel(&self, width: u16, height: u16) -> io::Result<()> {
+        let Some(panel) = &self.panel else {
+            return Ok(());
+        };
+        let panel_width = width.min(64);
+        let inner_width = panel_width.saturating_sub(2) as usize;
+        let max_items = (height as usize).saturating_sub(10).clamp(1, 10);
+        let start = panel.selected.saturating_sub(max_items - 1);
+        let mut items = Vec::new();
+        let (title, footer) = match panel.kind {
+            PanelKind::Commands => {
+                for (index, (command, description)) in
+                    COMMAND_ITEMS.iter().enumerate().skip(start).take(max_items)
+                {
+                    items.push((
+                        format!(
+                            "{} {command} · {description}",
+                            if index == panel.selected { "›" } else { " " }
+                        ),
+                        index == panel.selected,
+                    ));
+                }
+                (
+                    "命令面板 · F1/Ctrl+P 关闭",
+                    "↑↓ 选择 · Enter 执行 · Esc 关闭",
+                )
+            }
+            PanelKind::Queue => {
+                if self.pending_submissions.is_empty() {
+                    items.push(("  （输入队列为空）".to_owned(), false));
+                } else {
+                    for (index, text) in self
+                        .pending_submissions
+                        .iter()
+                        .enumerate()
+                        .skip(start)
+                        .take(max_items)
+                    {
+                        items.push((
+                            format!(
+                                "{} #{} {}",
+                                if index == panel.selected { "›" } else { " " },
+                                index + 1,
+                                queue_preview(text, inner_width.saturating_sub(10))
+                            ),
+                            index == panel.selected,
+                        ));
+                    }
+                }
+                (
+                    "输入队列 · F4/Ctrl+Q 关闭",
+                    "Delete 删除 · Ctrl+D 清空 · Esc 关闭",
+                )
+            }
+        };
+
+        let mut rows = vec![
+            (format!("┌{}┐", "─".repeat(inner_width)), false),
+            (
+                format!("│{}│", fit_pad(&format!(" {title}"), inner_width)),
+                false,
+            ),
+            (format!("├{}┤", "─".repeat(inner_width)), false),
+        ];
+        for (text, selected) in items {
+            rows.push((format!("│{}│", fit_pad(&text, inner_width)), selected));
+        }
+        rows.push((
+            format!("│{}│", fit_pad(&format!(" {footer}"), inner_width)),
+            false,
+        ));
+        rows.push((format!("└{}┘", "─".repeat(inner_width)), false));
+
+        let panel_height = rows.len() as u16;
+        let available_height = height.saturating_sub(4);
+        let start_y = available_height.saturating_sub(panel_height) / 2;
+        let start_x = width.saturating_sub(panel_width) / 2;
+        for (index, (text, selected)) in rows.iter().enumerate() {
+            execute!(
+                io::stdout(),
+                MoveTo(start_x, start_y + index as u16),
+                SetForegroundColor(if *selected {
+                    Color::Yellow
+                } else {
+                    Color::White
+                }),
+                Print(text),
+                ResetColor
+            )?;
+        }
+        Ok(())
+    }
+
     fn draw(&mut self) -> io::Result<()> {
         if !self.handle.active || self.handle.is_suspended() {
             return Ok(());
@@ -1379,7 +1592,7 @@ impl Tui {
         } else if input.total_rows > input.rows.len() {
             format!("输入共 {} 行 · Alt+Enter 换行", input.total_rows)
         } else {
-            "Alt+Enter 换行 · ↑↓ 历史 · 滚轮/PgUp/PgDn 滚动".to_owned()
+            "F1 命令 · F2 状态 · F4 队列 · Alt+Enter 换行".to_owned()
         };
         execute!(
             io::stdout(),
@@ -1402,6 +1615,8 @@ impl Tui {
                 ResetColor
             )?;
         }
+
+        self.draw_panel(width, height)?;
 
         let cursor_column = input.cursor_column.min(text_width.saturating_sub(1));
         execute!(
@@ -1468,6 +1683,12 @@ fn tool_elapsed(elapsed_ms: u64) -> String {
     } else {
         format!("{:.1}s", elapsed_ms as f64 / 1_000.0)
     }
+}
+
+fn fit_pad(text: &str, width: usize) -> String {
+    let fitted = fit(text, width as u16);
+    let padding = width.saturating_sub(UnicodeWidthStr::width(fitted.as_str()));
+    format!("{fitted}{}", " ".repeat(padding))
 }
 
 fn fit(text: &str, width: u16) -> String {
@@ -2057,6 +2278,56 @@ mod tests {
             KeyModifiers::CONTROL,
         )))?;
         assert_eq!(control, TuiControl::Cancel);
+        Ok(())
+    }
+
+    #[test]
+    fn command_panel_navigates_and_submits_commands() -> anyhow::Result<()> {
+        use crossterm::event::KeyEvent;
+
+        let directory = tempfile::tempdir()?;
+        let input = Input::open(&directory.path().join("history.txt"))?;
+        let mut tui = Tui::new(input, TuiHandle::new(false))?;
+        tui.process_edit_key(KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE));
+        assert_eq!(
+            tui.panel.as_ref().map(|panel| panel.kind),
+            Some(PanelKind::Commands)
+        );
+
+        tui.process_edit_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        let action = tui.process_edit_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(action, EditAction::Submit(command) if command == "/status history"));
+        assert!(tui.panel.is_none());
+
+        tui.process_edit_key(KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE));
+        tui.process_edit_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(tui.panel.is_none());
+        let action = tui.process_edit_key(KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE));
+        assert!(matches!(action, EditAction::Submit(command) if command == "/status"));
+        Ok(())
+    }
+
+    #[test]
+    fn queue_panel_deletes_and_clears_pending_input() -> anyhow::Result<()> {
+        use crossterm::event::KeyEvent;
+
+        let directory = tempfile::tempdir()?;
+        let input = Input::open(&directory.path().join("history.txt"))?;
+        let mut tui = Tui::new(input, TuiHandle::new(false))?;
+        tui.pending_submissions = VecDeque::from(["第一条".to_owned(), "第二条".to_owned()]);
+        tui.process_edit_key(KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE));
+        tui.process_edit_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+
+        tui.process_edit_key(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
+        assert_eq!(
+            tui.pending_submissions,
+            VecDeque::from(["第一条".to_owned()])
+        );
+        tui.process_edit_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        assert!(tui.pending_submissions.is_empty());
+        assert!(tui.panel.is_some());
+        tui.process_edit_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(tui.panel.is_none());
         Ok(())
     }
 
