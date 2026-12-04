@@ -1,4 +1,7 @@
-use std::sync::{Arc, atomic::AtomicUsize};
+use std::{
+    collections::HashSet,
+    sync::{Arc, atomic::AtomicUsize},
+};
 
 use anyhow::{Context, bail};
 use serde::Deserialize;
@@ -158,7 +161,15 @@ impl<P: ModelProvider> Orchestrator<P> {
             return Ok(result);
         }
 
-        let decision = self.route(input, history, on_event).await?;
+        let decision = if let Some(lane_id) = self.failed_continuation_route(input)? {
+            RouteDecision {
+                action: RouteAction::Continue,
+                lane_id: Some(lane_id),
+                objective: None,
+            }
+        } else {
+            self.route(input, history, on_event).await?
+        };
 
         match decision.action {
             RouteAction::Direct => {
@@ -172,6 +183,34 @@ impl<P: ModelProvider> Orchestrator<P> {
                 self.create_task_proposal(decision, input, on_event).await
             }
         }
+    }
+
+    fn failed_continuation_route(&self, input: &str) -> anyhow::Result<Option<String>> {
+        let normalized = input
+            .trim()
+            .trim_matches(|character: char| {
+                matches!(character, '，' | '。' | '！' | '!' | ',' | '.' | '：' | ':')
+            })
+            .to_ascii_lowercase();
+        if !matches!(
+            normalized.as_str(),
+            "继续" | "请继续" | "接着做" | "继续执行" | "继续刚才的任务" | "continue" | "resume"
+        ) {
+            return Ok(None);
+        }
+
+        let failed = self
+            .store
+            .list_lanes()?
+            .into_iter()
+            .filter(|lane| lane.latest_work_status == Some(WorkStatus::Failed))
+            .collect::<Vec<_>>();
+        if failed.len() != 1 {
+            return Ok(None);
+        }
+        let lane_id = failed[0].id.clone();
+        debug!(lane_id, "明确的继续请求将恢复唯一失败 Lane");
+        Ok(Some(lane_id))
     }
 
     async fn create_task_proposal(
@@ -583,6 +622,8 @@ impl<P: ModelProvider> Orchestrator<P> {
                 "id": lane.id,
                 "objective": lane.objective,
                 "summary": lane.summary,
+                "latest_work_status": lane.latest_work_status.map(|status| status.as_str()),
+                "updated_at": lane.updated_at.to_rfc3339(),
             })).collect::<Vec<_>>()
         }))?;
 
@@ -595,6 +636,8 @@ impl<P: ModelProvider> Orchestrator<P> {
              {\"action\":\"new\",\"objective\":\"简短目标\"} 用于新的独立目标。\
              不得编造不存在的 lane_id，不要输出 Markdown。\
              涉及本地文件、代码项目、运行命令或当前环境且要求实际行动时，必须选择 new 或 continue。\
+             用户要求继续、接着做或恢复失败任务时，必须优先 continue 最近的 failed Lane，\
+             除非用户明确要求全新任务，否则不得把恢复请求路由为 new。\
              如果用户只是询问过去做了什么、讨论内容或当前状态，即使涉及代码和工具，\
              也必须 direct，不得把回顾历史当成新任务。",
         )];
@@ -638,6 +681,8 @@ impl<P: ModelProvider> Orchestrator<P> {
                 "id": lane.id,
                 "objective": lane.objective,
                 "summary": lane.summary,
+                "latest_work_status": lane.latest_work_status.map(|status| status.as_str()),
+                "updated_at": lane.updated_at.to_rfc3339(),
             })).collect::<Vec<_>>()
         }))?;
 
@@ -710,13 +755,32 @@ impl<P: ModelProvider> Orchestrator<P> {
         let answer = match result {
             Ok(answer) => answer,
             Err(error) => {
+                let failure_text = format!("{error:#}");
                 self.store.transition_work_item(
                     &work_item.id,
                     work_item.version,
                     WorkStatus::Failed,
                 )?;
-                self.store
-                    .truncate_lane_messages(lane_id, persisted_checkpoint)?;
+
+                repair_unanswered_tool_calls(&mut messages, &failure_text);
+                messages.push(Message::text(
+                    "user",
+                    format!(
+                        "宿主失败记录：上一轮执行失败：{failure_text}。\
+                         后续用户要求继续时，应利用此记录之前的对话和工具结果从失败处恢复，\
+                         不要重新开始目标，也不要重复已经成功的工具操作。"
+                    ),
+                ));
+                for message in &messages[checkpoint + 1..] {
+                    self.store.append_lane_message(lane_id, message)?;
+                }
+                let summary = format!(
+                    "上一轮执行失败：{}。失败现场已保留，可以在当前 Lane 继续。",
+                    failure_text.chars().take(300).collect::<String>()
+                );
+                if let Err(summary_error) = self.store.update_lane_summary(lane_id, &summary) {
+                    warn!(lane_id, error = %format!("{summary_error:#}"), "失败 Lane 摘要更新失败");
+                }
                 return Err(error);
             }
         };
@@ -875,6 +939,27 @@ impl<P: ModelProvider> Orchestrator<P> {
                 fallback
             }
         }
+    }
+}
+
+fn repair_unanswered_tool_calls(messages: &mut Vec<Message>, failure: &str) {
+    let answered = messages
+        .iter()
+        .filter_map(|message| message.tool_call_id.clone())
+        .collect::<HashSet<_>>();
+    let missing = messages
+        .iter()
+        .filter_map(|message| message.tool_calls.as_ref())
+        .flatten()
+        .filter(|call| !answered.contains(&call.id))
+        .map(|call| call.id.clone())
+        .collect::<Vec<_>>();
+
+    for call_id in missing {
+        messages.push(Message::tool_result(
+            call_id,
+            format!("宿主未执行该工具或未能取得结果：{failure}"),
+        ));
     }
 }
 
@@ -1546,7 +1631,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lane_failure_marks_work_failed_and_rolls_back_messages() -> anyhow::Result<()> {
+    async fn failed_lane_preserves_context_and_continue_resumes_the_same_lane() -> anyhow::Result<()>
+    {
         let directory = tempfile::tempdir()?;
         let store = WorkStore::open(&directory.path().join("work.db"))?;
         let provider = FallibleProvider {
@@ -1554,6 +1640,7 @@ mod tests {
                 Ok(text_message(r#"{"action":"new","objective":"失败任务"}"#)),
                 Ok(text_message(r#"{"decision":"confirm"}"#)),
                 Err(anyhow::anyhow!("Worker 执行失败")),
+                Ok(text_message("从失败处恢复成功")),
             ]),
         };
         let mut orchestrator = Orchestrator::new(provider, store);
@@ -1567,17 +1654,103 @@ mod tests {
 
         let lanes = orchestrator.store.list_lanes()?;
         assert_eq!(lanes.len(), 1);
-        assert!(orchestrator.store.lane_messages(&lanes[0].id)?.is_empty());
+        let lane_id = lanes[0].id.clone();
+        assert_eq!(lanes[0].latest_work_status, Some(WorkStatus::Failed));
+        let failed_messages = orchestrator.store.lane_messages(&lane_id)?;
+        assert_eq!(failed_messages.len(), 2);
+        assert!(
+            failed_messages[1]
+                .content
+                .as_deref()
+                .is_some_and(|content| content.contains("宿主失败记录"))
+        );
 
-        let items = orchestrator.store.lane_work_items(&lanes[0].id)?;
-        assert_eq!(items.len(), 1);
+        let _continue_proposal = orchestrator.handle("继续").await?;
+        let proposal = orchestrator
+            .pending_proposal()?
+            .expect("继续应产生恢复提案");
+        assert!(matches!(proposal.action, ProposalAction::ContinueLane));
+        assert_eq!(proposal.target_lane_id.as_deref(), Some(lane_id.as_str()));
+        let result = orchestrator
+            .resolve_pending_proposal(true, &mut |_| {})
+            .await?;
+        assert_eq!(result.lane_id.as_deref(), Some(lane_id.as_str()));
+        assert_eq!(result.answer, "从失败处恢复成功");
+
+        let items = orchestrator.store.lane_work_items(&lane_id)?;
+        assert_eq!(items.len(), 2);
         assert_eq!(items[0].status, WorkStatus::Failed);
+        assert_eq!(items[1].status, WorkStatus::Succeeded);
         assert!(
             orchestrator
                 .store
                 .evidence_for_work_item(&items[0].id)?
                 .is_empty()
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tool_limit_failure_leaves_no_unanswered_tool_call() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = WorkStore::open(&directory.path().join("work.db"))?;
+        let tool_reply = |id: &str| AssistantMessage {
+            content: None,
+            tool_calls: Some(vec![ToolCall {
+                id: id.to_owned(),
+                function: FunctionCall {
+                    name: "read_file".to_owned(),
+                    arguments: r#"{"path":"Cargo.toml"}"#.to_owned(),
+                },
+            }]),
+        };
+        let provider = FallibleProvider {
+            replies: VecDeque::from([
+                Ok(text_message(
+                    r#"{"action":"new","objective":"达到工具上限"}"#,
+                )),
+                Ok(text_message(r#"{"decision":"confirm"}"#)),
+                Ok(tool_reply("call_first")),
+                Ok(tool_reply("call_over_limit")),
+            ]),
+        };
+        let mut registry = ToolRegistry::new();
+        registry.register(ReadFileTool)?;
+        let limits = AgentLimits {
+            max_tool_calls: 1,
+            ..AgentLimits::default()
+        };
+        let mut orchestrator =
+            Orchestrator::with_limits(provider, store, Arc::new(registry), limits);
+
+        orchestrator.handle("执行到工具上限").await?;
+        let error = match orchestrator.handle("确认").await {
+            Ok(_) => panic!("达到工具上限不应返回成功"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("工具调用次数超过限制"));
+
+        let lanes = orchestrator.store.list_lanes()?;
+        let messages = orchestrator.store.lane_messages(&lanes[0].id)?;
+        let requested = messages
+            .iter()
+            .filter_map(|message| message.tool_calls.as_ref())
+            .flatten()
+            .map(|call| call.id.as_str())
+            .collect::<HashSet<_>>();
+        let answered = messages
+            .iter()
+            .filter_map(|message| message.tool_call_id.as_deref())
+            .collect::<HashSet<_>>();
+        assert_eq!(requested, HashSet::from(["call_first", "call_over_limit"]));
+        assert!(requested.is_subset(&answered));
+        assert!(messages.iter().any(|message| {
+            message.tool_call_id.as_deref() == Some("call_over_limit")
+                && message
+                    .content
+                    .as_deref()
+                    .is_some_and(|content| content.contains("工具调用次数超过限制"))
+        }));
         Ok(())
     }
 }

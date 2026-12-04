@@ -85,6 +85,8 @@ pub struct LaneInfo {
     pub id: String,
     pub objective: String,
     pub summary: Option<String>,
+    pub updated_at: DateTime<Utc>,
+    pub latest_work_status: Option<WorkStatus>,
 }
 
 /// 派生摘要的来源信息；原始 Lane 消息才是权威历史。
@@ -461,19 +463,38 @@ impl WorkStore {
 
     /// 主 Agent 路由所需的轻量 Lane 索引，不加载完整消息。
     pub fn list_lanes(&self) -> anyhow::Result<Vec<LaneInfo>> {
-        let mut statement = self
-            .connection
-            .prepare("SELECT id, objective, summary FROM lanes ORDER BY updated_at DESC")?;
+        let mut statement = self.connection.prepare(
+            "SELECT l.id, l.objective, l.summary, l.updated_at,
+                    (SELECT w.status FROM work_items w
+                     WHERE w.lane_id = l.id ORDER BY w.updated_at DESC LIMIT 1)
+             FROM lanes l ORDER BY l.updated_at DESC",
+        )?;
 
-        let lanes = statement
+        let rows = statement
             .query_map([], |row| {
-                Ok(LaneInfo {
-                    id: row.get(0)?,
-                    objective: row.get(1)?,
-                    summary: row.get(2)?,
-                })
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
+        let lanes = rows
+            .into_iter()
+            .map(|(id, objective, summary, updated_at, status)| {
+                Ok(LaneInfo {
+                    id,
+                    objective,
+                    summary,
+                    updated_at: DateTime::parse_from_rfc3339(&updated_at)?.with_timezone(&Utc),
+                    latest_work_status: status
+                        .map(|value| WorkStatus::from_str(&value))
+                        .transpose()?,
+                })
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
 
         Ok(lanes)
     }
@@ -608,9 +629,13 @@ impl WorkStore {
         let summary = messages
             .iter()
             .rev()
-            .find(|message| message.role == "assistant")
-            .and_then(|message| message.content.as_deref())
-            .context("没有可用于重建摘要的 assistant 原始消息")?
+            .find_map(|message| {
+                message
+                    .content
+                    .as_deref()
+                    .filter(|content| !content.trim().is_empty())
+            })
+            .context("没有可用于重建摘要的文本消息")?
             .chars()
             .take(500)
             .collect::<String>();
