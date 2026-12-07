@@ -9,8 +9,9 @@ use serde::Deserialize;
 use tracing::debug;
 
 use super::{
-    Tool,
+    Tool, ToolContext,
     path::resolve_existing,
+    process::CancellationToken,
     write_file::{WriteApprover, approved_atomic_write},
 };
 
@@ -73,14 +74,42 @@ impl Tool for PatchFileTool {
     }
 
     fn execute(&self, arguments: &str) -> anyhow::Result<String> {
-        execute_patch_file_at(&self.root, self.approver.as_ref(), arguments)
+        self.execute_with_context(arguments, &ToolContext::default())
+    }
+
+    fn execute_with_context(
+        &self,
+        arguments: &str,
+        context: &ToolContext,
+    ) -> anyhow::Result<String> {
+        execute_patch_file_at_with_cancellation(
+            &self.root,
+            self.approver.as_ref(),
+            arguments,
+            &context.cancellation_token(),
+        )
     }
 }
 
+#[cfg(test)]
 fn execute_patch_file_at(
     root: &Path,
     approver: &dyn WriteApprover,
     arguments: &str,
+) -> anyhow::Result<String> {
+    execute_patch_file_at_with_cancellation(
+        root,
+        approver,
+        arguments,
+        &CancellationToken::default(),
+    )
+}
+
+fn execute_patch_file_at_with_cancellation(
+    root: &Path,
+    approver: &dyn WriteApprover,
+    arguments: &str,
+    cancellation: &CancellationToken,
 ) -> anyhow::Result<String> {
     let args: PatchFileArgs =
         serde_json::from_str(arguments).context("patch_file 的参数不是有效 JSON")?;
@@ -132,7 +161,7 @@ fn execute_patch_file_at(
         "patch_file 匹配检查通过，等待审批"
     );
 
-    approved_atomic_write(&path, approver, Some(existing), &updated)
+    approved_atomic_write(&path, approver, Some(existing), &updated, cancellation)
 }
 
 #[cfg(test)]

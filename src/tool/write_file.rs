@@ -10,7 +10,7 @@ use serde::Deserialize;
 use tempfile::NamedTempFile;
 use tracing::debug;
 
-use super::{Tool, path::resolve_for_write};
+use super::{Tool, ToolContext, path::resolve_for_write, process::CancellationToken};
 
 const MAX_CONTENT_BYTES: usize = 64 * 1024;
 
@@ -66,13 +66,26 @@ impl Tool for WriteFileTool {
     }
 
     fn execute(&self, arguments: &str) -> anyhow::Result<String> {
+        self.execute_with_context(arguments, &ToolContext::default())
+    }
+
+    fn execute_with_context(
+        &self,
+        arguments: &str,
+        context: &ToolContext,
+    ) -> anyhow::Result<String> {
         let args: WriteFileArgs =
             serde_json::from_str(arguments).context("write_file 的参数不是有效 JSON")?;
-
         let path = resolve_for_write(&self.root, &args.path)?;
         let existing = read_existing_for_write(&path)?;
 
-        approved_atomic_write(&path, self.approver.as_ref(), existing, &args.content)
+        approved_atomic_write(
+            &path,
+            self.approver.as_ref(),
+            existing,
+            &args.content,
+            &context.cancellation_token(),
+        )
     }
 }
 
@@ -103,6 +116,7 @@ pub(super) fn approved_atomic_write(
     approver: &dyn WriteApprover,
     existing: Option<String>,
     new_content: &str,
+    cancellation: &CancellationToken,
 ) -> anyhow::Result<String> {
     if new_content.len() > MAX_CONTENT_BYTES {
         bail!("写入内容超过 64 KiB 限制");
@@ -112,9 +126,12 @@ pub(super) fn approved_atomic_write(
         return Ok(format!("内容未变化：{}", path.display()));
     }
 
+    ensure_write_not_cancelled(cancellation)?;
     if !approver.approve(path, existing.as_deref(), new_content) {
         bail!("用户拒绝了本次写入；请尊重拒绝，不要重复请求同一写入");
     }
+    // 审批可能等待很久，批准不等于仍然允许执行已超时的操作。
+    ensure_write_not_cancelled(cancellation)?;
 
     verify_unchanged(path, existing.as_deref())?;
 
@@ -142,6 +159,7 @@ pub(super) fn approved_atomic_write(
 
     // 在最终替换前再检查一次，覆盖临时文件写入期间的外部修改。
     verify_unchanged(path, existing.as_deref())?;
+    ensure_write_not_cancelled(cancellation)?;
 
     temporary
         .persist(path)
@@ -160,6 +178,13 @@ pub(super) fn approved_atomic_write(
         path.display(),
         new_content.len()
     ))
+}
+
+fn ensure_write_not_cancelled(cancellation: &CancellationToken) -> anyhow::Result<()> {
+    if cancellation.is_cancelled() {
+        bail!("写入操作已取消，不再修改目标文件");
+    }
+    Ok(())
 }
 
 fn verify_unchanged(path: &Path, expected: Option<&str>) -> anyhow::Result<()> {
@@ -195,6 +220,15 @@ mod tests {
     impl WriteApprover for Deny {
         fn approve(&self, _path: &Path, _existing: Option<&str>, _new: &str) -> bool {
             false
+        }
+    }
+
+    struct CancelDuringApproval(CancellationToken);
+
+    impl WriteApprover for CancelDuringApproval {
+        fn approve(&self, _path: &Path, _existing: Option<&str>, _new: &str) -> bool {
+            self.0.cancel();
+            true
         }
     }
 
@@ -241,6 +275,25 @@ mod tests {
 
         assert!(error.to_string().contains("禁止写入"));
         assert!(!directory.path().join("outside.txt").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn cancellation_during_approval_never_writes_the_file() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("note.txt");
+        fs::write(&path, "old")?;
+        let context = ToolContext::default();
+        let tool = WriteFileTool::new(
+            directory.path().to_path_buf(),
+            Arc::new(CancelDuringApproval(context.cancellation_token())),
+        );
+        let arguments = serde_json::json!({"path": "note.txt", "content": "new"});
+        let error = tool
+            .execute_with_context(&arguments.to_string(), &context)
+            .unwrap_err();
+        assert!(error.to_string().contains("取消"));
+        assert_eq!(fs::read_to_string(path)?, "old");
         Ok(())
     }
 }

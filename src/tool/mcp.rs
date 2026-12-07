@@ -297,8 +297,12 @@ impl Tool for McpTool {
     fn execute_with_context(
         &self,
         arguments: &str,
-        _context: &ToolContext,
+        context: &ToolContext,
     ) -> anyhow::Result<String> {
+        let cancellation = context.cancellation_token();
+        if cancellation.is_cancelled() {
+            bail!("MCP 工具 {} 已取消", self.remote_name);
+        }
         match self.approval {
             McpApprovalPolicy::Allow => {}
             McpApprovalPolicy::Deny => {
@@ -313,17 +317,27 @@ impl Tool for McpTool {
             }
             McpApprovalPolicy::Ask => {}
         }
+        if cancellation.is_cancelled() {
+            bail!("MCP 工具 {} 在审批后已取消", self.remote_name);
+        }
         let arguments: Value = serde_json::from_str(arguments).context("MCP 参数不是有效 JSON")?;
         let Value::Object(arguments) = arguments else {
             bail!("MCP 参数必须是 JSON object");
         };
         let params = CallToolRequestParams::new(self.remote_name.clone()).with_arguments(arguments);
         let result = self.client.runtime.block_on(async {
-            tokio::time::timeout(self.timeout, self.client.service.call_tool(params)).await
+            tokio::select! {
+                result = tokio::time::timeout(self.timeout, self.client.service.call_tool(params)) => {
+                    result
+                        .map_err(|_| anyhow::anyhow!("MCP 工具 {} 调用超时", self.remote_name))?
+                        .map_err(|error| anyhow::anyhow!("MCP 工具 {} 调用失败：{error}", self.remote_name))
+                }
+                _ = cancellation.cancelled() => {
+                    Err(anyhow::anyhow!("MCP 工具 {} 已取消", self.remote_name))
+                }
+            }
         });
-        let result = result
-            .map_err(|_| anyhow::anyhow!("MCP 工具 {} 调用超时", self.remote_name))?
-            .map_err(|error| anyhow::anyhow!("MCP 工具 {} 调用失败：{error}", self.remote_name))?;
+        let result = result?;
         let (content, succeeded) = normalize_result(result, self.max_output_chars);
         if succeeded {
             Ok(content)

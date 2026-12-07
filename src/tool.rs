@@ -68,6 +68,13 @@ impl ToolContext {
         self.cancellation.cancel();
     }
 
+    pub(crate) fn child(&self) -> Self {
+        Self {
+            cancellation: self.cancellation.child(),
+            skill_usage: self.skill_usage.clone(),
+        }
+    }
+
     pub fn record_skill_use(&self, name: &str) {
         self.skill_usage.record(name);
     }

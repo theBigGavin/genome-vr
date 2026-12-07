@@ -81,6 +81,10 @@ impl Tool for RunCommandTool {
             serde_json::from_str(arguments).context("run_command 的参数不是有效 JSON")?;
 
         validate_command(&args.program, &args.args)?;
+        let cancellation = context.cancellation_token();
+        if cancellation.is_cancelled() {
+            bail!("命令已取消，不再请求审批或启动进程");
+        }
 
         let root = self.root.canonicalize().context("无法解析命令工作目录")?;
         let timeout_secs = args.timeout_secs.unwrap_or(30).clamp(1, MAX_TIMEOUT_SECS);
@@ -88,6 +92,9 @@ impl Tool for RunCommandTool {
         // 白名单通过后仍需真实用户批准，模型无法自行提升权限。
         if !self.approver.approve(&args.program, &args.args, &root) {
             bail!("用户拒绝执行命令；请尊重拒绝，不要重复请求同一命令");
+        }
+        if cancellation.is_cancelled() {
+            bail!("命令在审批后已取消，不再启动进程");
         }
 
         debug!(
@@ -101,11 +108,7 @@ impl Tool for RunCommandTool {
         let mut command = Command::new(&args.program);
         command.args(&args.args).current_dir(&root);
 
-        let output = run_bounded(
-            command,
-            Duration::from_secs(timeout_secs),
-            &context.cancellation_token(),
-        )?;
+        let output = run_bounded(command, Duration::from_secs(timeout_secs), &cancellation)?;
 
         Ok(format_command_result(output))
     }

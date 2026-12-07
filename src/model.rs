@@ -598,6 +598,7 @@ struct StreamChunk {
 #[derive(Deserialize)]
 struct StreamChoice {
     delta: StreamDelta,
+    finish_reason: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -639,6 +640,7 @@ async fn parse_stream(
     let mut builders: BTreeMap<usize, ToolCallBuilder> = BTreeMap::new();
     let mut usage = None;
     let mut done = false;
+    let mut finish_reason = None;
 
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(ModelError::Transport)?;
@@ -652,6 +654,7 @@ async fn parse_stream(
                 &mut reasoning_content,
                 &mut builders,
                 &mut usage,
+                &mut finish_reason,
                 on_event,
             )? {
                 done = true;
@@ -671,9 +674,12 @@ async fn parse_stream(
             &mut reasoning_content,
             &mut builders,
             &mut usage,
+            &mut finish_reason,
             on_event,
         )?;
     }
+
+    validate_stream_termination(done, finish_reason.as_deref())?;
 
     let content = if content.is_empty() {
         None
@@ -716,6 +722,24 @@ async fn parse_stream(
     Ok((reply, usage))
 }
 
+fn validate_stream_termination(done: bool, finish_reason: Option<&str>) -> Result<(), ModelError> {
+    if matches!(
+        finish_reason,
+        Some("length" | "max_tokens" | "content_filter")
+    ) {
+        return Err(ModelError::Protocol(format!(
+            "模型流式输出被截断，finish_reason={}",
+            finish_reason.unwrap_or_default()
+        )));
+    }
+    if !done && finish_reason.is_none() {
+        return Err(ModelError::Protocol(
+            "模型流式输出意外结束：未收到 [DONE] 或 finish_reason".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 /// 处理一行 SSE；网络 chunk 可以出现在任意字节位置，因此先按行重组。
 fn process_sse_line(
     bytes: &[u8],
@@ -723,6 +747,7 @@ fn process_sse_line(
     reasoning_content: &mut String,
     builders: &mut BTreeMap<usize, ToolCallBuilder>,
     usage: &mut Option<TokenUsage>,
+    finish_reason: &mut Option<String>,
     on_event: &mut dyn FnMut(StreamEvent),
 ) -> Result<bool, ModelError> {
     let line = std::str::from_utf8(bytes)
@@ -753,6 +778,9 @@ fn process_sse_line(
     }
 
     for choice in choices {
+        if let Some(reason) = choice.finish_reason {
+            *finish_reason = Some(reason);
+        }
         if let Some(text) = choice.delta.content
             && !text.is_empty()
         {
@@ -911,18 +939,29 @@ mod tests {
         let mut reasoning = String::new();
         let mut builders = BTreeMap::new();
         let mut usage = None;
+        let mut finish_reason = None;
         process_sse_line(
             line,
             &mut content,
             &mut reasoning,
             &mut builders,
             &mut usage,
+            &mut finish_reason,
             &mut |_| {},
         )?;
         assert_eq!(content, "正式答案");
         assert_eq!(reasoning, "先分析");
         assert!(builders.is_empty());
         Ok(())
+    }
+
+    #[test]
+    fn stream_termination_requires_normal_evidence() {
+        assert!(validate_stream_termination(true, Some("stop")).is_ok());
+        assert!(validate_stream_termination(false, Some("tool_calls")).is_ok());
+        assert!(validate_stream_termination(false, None).is_err());
+        assert!(validate_stream_termination(true, Some("length")).is_err());
+        assert!(validate_stream_termination(false, Some("max_tokens")).is_err());
     }
 
     #[test]

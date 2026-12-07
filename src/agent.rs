@@ -294,7 +294,8 @@ async fn run_agent_inner<P: ModelProvider>(
                 let tool_started = Instant::now();
                 let registry = Arc::clone(tools);
                 let pending_call = call.clone();
-                let pending_context = tool_context.clone();
+                let pending_context = tool_context.child();
+                let cancellation = pending_context.cancellation_token();
 
                 // 文件系统操作是同步的，放进 blocking 线程池，避免阻塞异步 worker。
                 // context 在 Agent future 被丢弃后仍可通知外部进程取消。
@@ -317,15 +318,16 @@ async fn run_agent_inner<P: ModelProvider>(
                         ToolOutcome::Failed,
                     ),
                     Err(_) => {
+                        cancellation.cancel();
                         debug!(
                             call_id = %call.id,
                             tool = %call.function.name,
-                            "工具等待超时；同步底层操作可能继续运行"
+                            "工具等待超时，已取消该调用的底层操作"
                         );
 
                         (
                             format!(
-                                "工具执行超时：超过 {:?}；宿主已停止等待",
+                                "工具执行超时：超过 {:?}；已请求取消该工具调用",
                                 limits.tool_timeout
                             ),
                             ToolOutcome::TimedOut,
