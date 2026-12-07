@@ -1,7 +1,8 @@
 use anyhow::{Context, bail};
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
+use tracing::debug;
 use uuid::Uuid;
 
 use crate::work::WorkStore;
@@ -157,6 +158,16 @@ pub struct NoteRecord {
     pub created_at: DateTime<Utc>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProposalTarget {
+    pub proposal_id: String,
+    pub version: u64,
+    pub objective: String,
+    pub execution_input: String,
+    pub content_hash: String,
+    pub updated_at: DateTime<Utc>,
+}
+
 #[derive(Clone, Debug)]
 pub struct ProposalRecord {
     pub id: String,
@@ -202,7 +213,15 @@ pub(crate) fn migrate(connection: &Connection) -> anyhow::Result<()> {
             created_at TEXT NOT NULL,
             expires_at TEXT
         );
-        PRAGMA user_version = 5;",
+        CREATE TABLE IF NOT EXISTS proposal_targets (
+            proposal_id TEXT PRIMARY KEY REFERENCES proposals(id) ON DELETE CASCADE,
+            version INTEGER NOT NULL,
+            objective TEXT NOT NULL,
+            execution_input TEXT NOT NULL,
+            content_hash TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        PRAGMA user_version = 6;",
     )?;
     ensure_column(
         connection,
@@ -483,6 +502,136 @@ impl WorkStore {
         Ok(proposal)
     }
 
+    pub fn initialize_proposal_target(
+        &mut self,
+        proposal_id: &str,
+        _objective: &str,
+        _execution_input: &str,
+    ) -> anyhow::Result<ProposalTarget> {
+        // 目标和输入由权威讨论笔记合成，避免外部绕过版本与哈希。
+        self.refresh_proposal_target(proposal_id)
+    }
+
+    /// 根据当前讨论笔记生成最新执行版本；内容未变化时复用原版本。
+    pub fn refresh_proposal_target(&mut self, proposal_id: &str) -> anyhow::Result<ProposalTarget> {
+        let proposal = self.proposal(proposal_id)?;
+        let discussion = self.discussion(&proposal.discussion_id)?;
+        let notes = self.notes_for_discussion(&discussion.id)?;
+        let execution_input = compose_execution_input(&notes)?;
+        let content_hash = hash_text(
+            &serde_json::json!({
+                "action": proposal.action.as_str(),
+                "target_lane_id": proposal.target_lane_id,
+                "objective": discussion.topic,
+                "execution_input": execution_input,
+            })
+            .to_string(),
+        );
+        let current = self.find_proposal_target(proposal_id)?;
+        if let Some(ref current) = current
+            && current.content_hash == content_hash
+        {
+            return Ok(current.clone());
+        }
+
+        let target = ProposalTarget {
+            proposal_id: proposal_id.to_owned(),
+            version: current.map(|target| target.version + 1).unwrap_or(1),
+            objective: discussion.topic.clone(),
+            execution_input,
+            content_hash,
+            updated_at: Utc::now(),
+        };
+        let transaction = self.transaction_with_immediate()?;
+        transaction.execute(
+            "INSERT INTO proposal_targets
+             (proposal_id, version, objective, execution_input, content_hash, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(proposal_id) DO UPDATE SET
+                 version = excluded.version,
+                 objective = excluded.objective,
+                 execution_input = excluded.execution_input,
+                 content_hash = excluded.content_hash,
+                 updated_at = excluded.updated_at",
+            params![
+                target.proposal_id,
+                target.version,
+                target.objective,
+                target.execution_input,
+                target.content_hash,
+                target.updated_at.to_rfc3339()
+            ],
+        )?;
+        transaction.execute(
+            "UPDATE proposals SET content_hash = ?2 WHERE id = ?1",
+            params![proposal_id, target.content_hash],
+        )?;
+        transaction.commit()?;
+        debug!(
+            proposal_id,
+            version = target.version,
+            "提案执行目标版本已更新"
+        );
+        Ok(target)
+    }
+
+    pub fn proposal_target(&self, proposal_id: &str) -> anyhow::Result<ProposalTarget> {
+        if let Some(target) = self.find_proposal_target(proposal_id)? {
+            return Ok(target);
+        }
+        // 兼容旧提案：读取时只合成视图，不在界面渲染过程中写数据库。
+        let proposal = self.proposal(proposal_id)?;
+        let discussion = self.discussion(&proposal.discussion_id)?;
+        let execution_input = compose_execution_input(&self.notes_for_discussion(&discussion.id)?)?;
+        let content_hash = hash_text(
+            &serde_json::json!({
+                "action": proposal.action.as_str(),
+                "target_lane_id": proposal.target_lane_id,
+                "objective": discussion.topic,
+                "execution_input": execution_input,
+            })
+            .to_string(),
+        );
+        Ok(ProposalTarget {
+            proposal_id: proposal_id.to_owned(),
+            version: 1,
+            objective: discussion.topic,
+            execution_input,
+            content_hash,
+            updated_at: proposal.created_at,
+        })
+    }
+
+    fn find_proposal_target(&self, proposal_id: &str) -> anyhow::Result<Option<ProposalTarget>> {
+        self.connection
+            .query_row(
+                "SELECT proposal_id, version, objective, execution_input, content_hash, updated_at
+                 FROM proposal_targets WHERE proposal_id = ?1",
+                [proposal_id],
+                |row| {
+                    let updated_at = row.get::<_, String>(5)?;
+                    Ok(ProposalTarget {
+                        proposal_id: row.get(0)?,
+                        version: row.get(1)?,
+                        objective: row.get(2)?,
+                        execution_input: row.get(3)?,
+                        content_hash: row.get(4)?,
+                        updated_at: DateTime::parse_from_rfc3339(&updated_at)
+                            .map_err(|error| {
+                                rusqlite::Error::FromSqlConversionFailure(
+                                    5,
+                                    rusqlite::types::Type::Text,
+                                    Box::new(error),
+                                )
+                            })?
+                            .with_timezone(&Utc),
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
     pub fn confirm_proposal(
         &self,
         proposal_id: &str,
@@ -708,6 +857,28 @@ impl WorkStore {
     }
 }
 
+fn compose_execution_input(notes: &[NoteRecord]) -> anyhow::Result<String> {
+    let original = notes
+        .first()
+        .map(|note| note.content.as_str())
+        .context("提案缺少原始用户输入")?;
+    if notes.len() == 1 {
+        return Ok(original.to_owned());
+    }
+
+    let revisions = notes
+        .iter()
+        .skip(1)
+        .map(|note| format!("## v{} {}\n{}", note.version, note.title, note.content))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    Ok(format!(
+        "原始用户目标：\n{original}\n\n\
+         按时间顺序排列的补充、修订与方案讨论：\n{revisions}\n\n\
+         执行时必须综合全部修订，以最新讨论形成的约束为准；不得只执行最初输入。"
+    ))
+}
+
 fn hash_text(text: &str) -> String {
     format!("sha256:{}", hex::encode(Sha256::digest(text.as_bytes())))
 }
@@ -809,6 +980,59 @@ mod tests {
         assert_eq!(archived.status, DiscussionStatus::Archived);
         assert_eq!(archived.summary.as_deref(), Some("讨论概要＋笔记索引"));
         assert_eq!(store.notes_for_discussion(&discussion.id)?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn proposal_target_tracks_latest_revision_and_invalidates_old_hash() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut store = WorkStore::open(&directory.path().join("work.db"))?;
+        let discussion = store.create_discussion("实现配置热重载")?;
+        store.add_structured_note(
+            &discussion.id,
+            NewNote {
+                kind: NoteKind::UserInput,
+                title: "原始用户目标".to_owned(),
+                facts: vec!["实现热重载".to_owned()],
+                content: "实现配置热重载".to_owned(),
+                sources: vec!["user_input".to_owned()],
+                open_questions: Vec::new(),
+            },
+        )?;
+        let proposal = store.create_proposal(
+            &discussion.id,
+            ProposalAction::NewLane,
+            None,
+            "code_change",
+            None,
+        )?;
+        let first =
+            store.initialize_proposal_target(&proposal.id, &discussion.topic, "实现配置热重载")?;
+        assert_eq!(first.version, 1);
+
+        store.add_structured_note(
+            &discussion.id,
+            NewNote {
+                kind: NoteKind::UserInput,
+                title: "用户补充讨论".to_owned(),
+                facts: vec!["不要修改公开接口".to_owned()],
+                content: "只修改实现，不要修改公开接口".to_owned(),
+                sources: vec!["user_input".to_owned()],
+                open_questions: Vec::new(),
+            },
+        )?;
+        let second = store.refresh_proposal_target(&proposal.id)?;
+        assert_eq!(second.version, 2);
+        assert_ne!(first.content_hash, second.content_hash);
+        assert!(second.execution_input.contains("不要修改公开接口"));
+        assert!(
+            store
+                .confirm_proposal(&proposal.id, &first.content_hash)
+                .is_err()
+        );
+        store.confirm_proposal(&proposal.id, &second.content_hash)?;
+        let unchanged = store.refresh_proposal_target(&proposal.id)?;
+        assert_eq!(unchanged.version, 2);
         Ok(())
     }
 }

@@ -711,20 +711,14 @@ fn sync_proposal_prompt(
     terminal: &mut Tui,
 ) -> anyhow::Result<()> {
     let detail = if let Some(proposal) = orchestrator.pending_proposal()? {
-        let discussion = orchestrator.store().discussion(&proposal.discussion_id)?;
-        let original_input = orchestrator
-            .store()
-            .notes_for_discussion(&discussion.id)?
-            .first()
-            .map(|note| note.content.clone())
-            .unwrap_or_else(|| discussion.topic.clone());
+        let target = orchestrator.store().proposal_target(&proposal.id)?;
         let action = match proposal.action {
             ProposalAction::NewLane => "新建任务 Lane",
             ProposalAction::ContinueLane => "继续已有任务 Lane",
         };
         Some(format!(
-            "目标：{}\n执行方式：{action}\n\n原始请求：\n{original_input}",
-            discussion.topic
+            "目标：{}\n目标版本：v{}\n执行方式：{action}\n\n最新执行内容：\n{}",
+            target.objective, target.version, target.execution_input
         ))
     } else {
         None

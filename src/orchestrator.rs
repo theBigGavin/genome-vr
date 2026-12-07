@@ -11,7 +11,7 @@ use tracing::{debug, warn};
 use crate::{
     agent::{AgentLimits, run_agent_with_context_and_stream_events, runtime_time_message},
     background::{BackgroundEvent, BackgroundManager, BackgroundRunner},
-    discussion::{ProposalAction, ProposalRecord},
+    discussion::{ProposalAction, ProposalRecord, ProposalTarget},
     lane::LaneExecutionLocks,
     model::{ExecutionStage, Message, ModelProvider, StreamEvent},
     skill::SkillRegistry,
@@ -289,6 +289,8 @@ impl<P: ModelProvider> Orchestrator<P> {
             "unspecified",
             Some(chrono::Utc::now() + chrono::Duration::minutes(10)),
         )?;
+        self.store
+            .initialize_proposal_target(&proposal.id, &objective, input)?;
 
         let answer = format!(
             "这件事我理解为「{objective}」。请确认是否按这个方向推进；如果需要调整或不想继续，直接说明即可。"
@@ -494,6 +496,7 @@ impl<P: ModelProvider> Orchestrator<P> {
             &proposal.id,
             Some(chrono::Utc::now() + chrono::Duration::minutes(10)),
         )?;
+        self.store.refresh_proposal_target(&proposal.id)?;
 
         Ok(OrchestratorResult {
             answer,
@@ -555,18 +558,15 @@ impl<P: ModelProvider> Orchestrator<P> {
     ) -> anyhow::Result<OrchestratorResult> {
         on_event(StreamEvent::Stage(ExecutionStage::Working));
         let discussion = self.store.discussion(&proposal.discussion_id)?;
-        let notes = self.store.notes_for_discussion(&discussion.id)?;
-        // 讨论用于澄清，不应把“为什么”这类追问误当成新的执行目标。
-        // 只有结构化修订流程才能改变原始目标；当前一律执行提案最初的用户请求。
-        let input = notes
-            .first()
-            .map(|note| note.content.as_str())
-            .context("提案缺少原始用户输入")?;
+        let target = self.store.proposal_target(&proposal.id)?;
+        let input = target.execution_input.clone();
 
         let (lane_id, answer, work_item) = match proposal.action {
             ProposalAction::NewLane => {
                 let lane = self.store.create_lane(&discussion.topic)?;
-                let (answer, work_item) = self.execute_lane(&lane.id, input, on_event).await?;
+                let (answer, work_item) = self
+                    .execute_lane(&lane.id, &input, Some(&target), on_event)
+                    .await?;
                 (lane.id, answer, work_item)
             }
             ProposalAction::ContinueLane => {
@@ -574,7 +574,9 @@ impl<P: ModelProvider> Orchestrator<P> {
                     .target_lane_id
                     .clone()
                     .context("继续提案缺少目标 Lane")?;
-                let (answer, work_item) = self.execute_lane(&lane_id, input, on_event).await?;
+                let (answer, work_item) = self
+                    .execute_lane(&lane_id, &input, Some(&target), on_event)
+                    .await?;
                 (lane_id, answer, work_item)
             }
         };
@@ -730,6 +732,7 @@ impl<P: ModelProvider> Orchestrator<P> {
         &mut self,
         lane_id: &str,
         input: &str,
+        target: Option<&ProposalTarget>,
         on_event: &mut dyn FnMut(StreamEvent),
     ) -> anyhow::Result<(String, WorkItem)> {
         let _execution = self.lane_locks.lock(lane_id).await;
@@ -750,9 +753,17 @@ impl<P: ModelProvider> Orchestrator<P> {
             .map(|skills| skills.catalog_prompt())
             .filter(|catalog| !catalog.is_empty())
             .unwrap_or_else(|| "（当前没有可用 Skill）".to_owned());
+        let target_line = target
+            .map(|target| {
+                format!(
+                    "当前确认目标版本：v{}；目标哈希：{}。",
+                    target.version, target.content_hash
+                )
+            })
+            .unwrap_or_else(|| "当前没有显式目标版本。".to_owned());
         let system_prompt = format!(
             "你是 Genome 在任务 Lane 中的执行智能体。当前 Lane 原始目标：{objective}。\
-             围绕该目标工作，回答必须区分实际完成与推测。\
+             {target_line}围绕该目标工作，回答必须区分实际完成与推测。\
              可用 Skill 目录（这里只有元数据，没有完整指令）：\n{catalog}\n\
              任务与某个 Skill 匹配时，必须先通过 load_skill 加载完整指令并遵循；\
              不匹配时不要加载，不得臆造不存在的 Skill 或指令。"
@@ -772,7 +783,7 @@ impl<P: ModelProvider> Orchestrator<P> {
         self.store.append_lane_message(lane_id, &user)?;
         messages.push(user);
 
-        let work_item = start_work_item(&mut self.store, lane_id, input)?;
+        let work_item = start_work_item(&mut self.store, lane_id, input, target)?;
         let tool_context = ToolContext::default();
         // Worker 回答先交给主 Agent 验收；只转发阶段和工具状态，不展示原始文本。
         let result = run_agent_with_context_and_stream_events(
@@ -947,6 +958,7 @@ impl<P: ModelProvider> Orchestrator<P> {
                         "user_input": input,
                         "worker_answer": worker_answer,
                         "work_status": completed.status.as_str(),
+                        "work_input": completed.input,
                         "work_result": completed.result,
                         "evidence": evidence_json,
                         "tool_outputs": tool_outputs,
@@ -1005,9 +1017,21 @@ fn repair_unanswered_tool_calls(messages: &mut Vec<Message>, failure: &str) {
     }
 }
 
-fn start_work_item(store: &mut WorkStore, lane_id: &str, input: &str) -> anyhow::Result<WorkItem> {
-    let item =
-        store.create_work_item(lane_id, "agent_turn", serde_json::json!({"input": input}))?;
+fn start_work_item(
+    store: &mut WorkStore,
+    lane_id: &str,
+    input: &str,
+    target: Option<&ProposalTarget>,
+) -> anyhow::Result<WorkItem> {
+    let item = store.create_work_item(
+        lane_id,
+        "agent_turn",
+        serde_json::json!({
+            "input": input,
+            "target_version": target.map(|target| target.version),
+            "target_hash": target.map(|target| target.content_hash.as_str()),
+        }),
+    )?;
     let ready = store.transition_work_item(&item.id, item.version, WorkStatus::Ready)?;
 
     let claimed = store.claim_work_item(
@@ -1274,6 +1298,42 @@ mod tests {
                 4 => Ok(text_message("已按 Skill 完成审查")),
                 _ => panic!("Skill 测试不应产生额外模型请求"),
             }
+        }
+    }
+
+    struct TargetCheckingProvider {
+        replies: VecDeque<AssistantMessage>,
+    }
+
+    impl ModelProvider for TargetCheckingProvider {
+        async fn complete(
+            &mut self,
+            messages: &[Message],
+            _tools: &[ToolDefinition],
+        ) -> anyhow::Result<AssistantMessage> {
+            if messages.iter().any(|message| {
+                message.role == "system"
+                    && message
+                        .content
+                        .as_deref()
+                        .is_some_and(|content| content.contains("任务 Lane"))
+            }) {
+                assert!(messages.iter().any(|message| {
+                    message.role == "system"
+                        && message
+                            .content
+                            .as_deref()
+                            .is_some_and(|content| content.contains("目标版本：v2"))
+                }));
+                assert!(messages.iter().any(|message| {
+                    message.role == "user"
+                        && message.content.as_deref().is_some_and(|content| {
+                            content.contains("实现配置热重载")
+                                && content.contains("只更新文档，不修改代码")
+                        })
+                }));
+            }
+            self.replies.pop_front().context("缺少目标测试响应")
         }
     }
 
@@ -1592,7 +1652,10 @@ mod tests {
         let messages = orchestrator
             .store
             .lane_messages(confirmed.lane_id.as_deref().unwrap())?;
-        assert_eq!(messages[0].content.as_deref(), Some("修复 add"));
+        let input = messages[0].content.as_deref().unwrap_or_default();
+        assert!(input.contains("修复 add"));
+        assert!(input.contains("为什么先讨论再修改？"));
+        assert!(input.contains("先比较减法改加法和边界测试"));
         Ok(())
     }
 
@@ -1981,8 +2044,8 @@ mod tests {
             let first_lane = lane_id.clone();
             let mut first_events = |_| {};
             let mut second_events = |_| {};
-            let first = first.execute_lane(&first_lane, "第一轮", &mut first_events);
-            let second = second.execute_lane(&lane_id, "第二轮", &mut second_events);
+            let first = first.execute_lane(&first_lane, "第一轮", None, &mut first_events);
+            let second = second.execute_lane(&lane_id, "第二轮", None, &mut second_events);
             tokio::join!(first, second)
         };
         tokio::pin!(task);
@@ -2017,6 +2080,38 @@ mod tests {
                 ("assistant", "第二轮完成"),
             ]
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn discussion_revision_executes_latest_target_version() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = WorkStore::open(&directory.path().join("work.db"))?;
+        let provider = TargetCheckingProvider {
+            replies: VecDeque::from([
+                text_message(r#"{"action":"new","objective":"实现配置热重载"}"#),
+                text_message(r#"{"decision":"discuss"}"#),
+                text_message("方案已调整为只更新文档"),
+                text_message("已按最新目标完成"),
+            ]),
+        };
+        let mut orchestrator = Orchestrator::new(provider, store);
+
+        orchestrator.handle("实现配置热重载").await?;
+        let proposal = orchestrator.pending_proposal()?.expect("应创建待确认提案");
+        orchestrator.handle("只更新文档，不修改代码").await?;
+        let target = orchestrator.store.proposal_target(&proposal.id)?;
+        assert_eq!(target.version, 2);
+
+        let result = orchestrator
+            .resolve_pending_proposal(true, &mut |_| {})
+            .await?;
+        assert_eq!(result.answer, "已按最新目标完成");
+        let items = orchestrator
+            .store
+            .lane_work_items(result.lane_id.as_deref().expect("应创建 Lane"))?;
+        assert_eq!(items[0].input["target_version"], 2);
+        assert_eq!(items[0].input["target_hash"], target.content_hash.as_str());
         Ok(())
     }
 }

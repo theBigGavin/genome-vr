@@ -1188,7 +1188,7 @@ impl WorkStore {
             .collect()
     }
 
-    fn transaction_with_immediate(&mut self) -> anyhow::Result<Transaction<'_>> {
+    pub(crate) fn transaction_with_immediate(&mut self) -> anyhow::Result<Transaction<'_>> {
         Ok(self
             .connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?)
