@@ -797,13 +797,28 @@ impl<P: ModelProvider> Orchestrator<P> {
             messages[0].content = Some(system_prompt);
         }
 
+        let tool_context = ToolContext::default();
+        if let Some(skills) = &self.skills {
+            let automatic = skills.automatic_for_task(input)?;
+            for skill in automatic {
+                debug!(skill = %skill.summary.name, "宿主自动加载工程 Skill");
+                tool_context.record_skill_use(&skill.summary.name);
+                messages.push(Message::text(
+                    "system",
+                    format!(
+                        "宿主已根据当前任务自动加载 Skill：{}\n{}",
+                        skill.summary.name, skill.instructions
+                    ),
+                ));
+            }
+        }
+
         let checkpoint = messages.len();
         let user = Message::text("user", input);
         self.store.append_lane_message(lane_id, &user)?;
         messages.push(user);
 
         let work_item = start_work_item(&mut self.store, lane_id, input, target)?;
-        let tool_context = ToolContext::default();
         // Worker 回答先交给主 Agent 验收；只转发阶段和工具状态，不展示原始文本。
         let result = run_agent_with_context_and_stream_events(
             &mut self.provider,
@@ -897,12 +912,21 @@ impl<P: ModelProvider> Orchestrator<P> {
         });
 
         let final_answer = if used_tools {
-            self.verify_lane_result(lane_id, input, &work_item, &answer, on_event)
+            self.verify_lane_result(lane_id, input, &work_item, &answer, &tool_context, on_event)
                 .await
         } else {
             on_event(StreamEvent::Text(answer.clone()));
             answer
         };
+
+        // 自动验收可能在初始提交后新增 code-review 使用记录。
+        let skills_used = tool_context.skills_used();
+        if let Err(record_error) = self
+            .store
+            .record_work_item_skills(&work_item.id, &skills_used)
+        {
+            warn!(work_item_id = %work_item.id, error = %format!("{record_error:#}"), "验收 Skill 使用记录失败");
+        }
 
         let summary = final_answer.chars().take(500).collect::<String>();
         if let Err(error) = self.store.update_lane_summary(lane_id, &summary) {
@@ -920,9 +944,19 @@ impl<P: ModelProvider> Orchestrator<P> {
         input: &str,
         work_item: &WorkItem,
         worker_answer: &str,
+        tool_context: &ToolContext,
         on_event: &mut dyn FnMut(StreamEvent),
     ) -> String {
         on_event(StreamEvent::Stage(ExecutionStage::Verifying));
+        let review_discipline = self
+            .skills
+            .as_ref()
+            .and_then(|skills| skills.load_for_model("code-review").ok())
+            .map(|skill| {
+                tool_context.record_skill_use("code-review");
+                format!("\n自动加载 code-review Skill：\n{}", skill.instructions)
+            })
+            .unwrap_or_default();
         let verification = async {
             let completed = self.store.work_item(&work_item.id)?;
             if completed.status != WorkStatus::Succeeded {
@@ -964,10 +998,12 @@ impl<P: ModelProvider> Orchestrator<P> {
             let messages = vec![
                 Message::text(
                     "system",
-                    "你是 Genome 主 Agent，负责验收 Lane 结果。根据用户目标、Worker 回答、\
-                     工作单、Evidence 和真实工具输出给出最终回答。测试通过、文件修改等声明必须有相应证据；\
-                     必须核对用户指定路径与工具参数，回答中的具体名称、数值和结论必须能在工具输出中找到依据；\
-                     证据不足或目标不一致时明确指出，不得补写不存在的结果。保持简洁。",
+                    format!(
+                        "你是 Genome 主 Agent，负责验收 Lane 结果。根据用户目标、Worker 回答、\
+                         工作单、Evidence 和真实工具输出给出最终回答。测试通过、文件修改等声明必须有相应证据；\
+                         必须核对用户指定路径与工具参数，回答中的具体名称、数值和结论必须能在工具输出中找到依据；\
+                         证据不足或目标不一致时明确指出，不得补写不存在的结果。保持简洁。{review_discipline}"
+                    ),
                 ),
                 runtime_time_message(),
                 Message::text(
@@ -1314,9 +1350,37 @@ mod tests {
                     }));
                     Ok(text_message("已按 Skill 完成审查"))
                 }
-                4 => Ok(text_message("已按 Skill 完成审查")),
+                4 => {
+                    assert!(messages.iter().any(|message| {
+                        message.role == "system"
+                            && message.content.as_deref().is_some_and(|content| {
+                                content.contains("自动加载 code-review Skill")
+                            })
+                    }));
+                    Ok(text_message("已按 Skill 完成审查"))
+                }
                 _ => panic!("Skill 测试不应产生额外模型请求"),
             }
+        }
+    }
+
+    struct AutonomousSkillProvider;
+
+    impl ModelProvider for AutonomousSkillProvider {
+        async fn complete(
+            &mut self,
+            messages: &[Message],
+            _tools: &[ToolDefinition],
+        ) -> anyhow::Result<AssistantMessage> {
+            for skill in ["diagnosing-bugs", "tdd"] {
+                assert!(messages.iter().any(|message| {
+                    message.role == "system"
+                        && message.content.as_deref().is_some_and(|content| {
+                            content.contains(&format!("宿主已根据当前任务自动加载 Skill：{skill}"))
+                        })
+                }));
+            }
+            Ok(text_message("自主工程纪律已加载"))
         }
     }
 
@@ -2170,6 +2234,39 @@ mod tests {
             .execute_lane(&lane.id, "实现功能", None, &mut |_| {})
             .await?;
         assert_eq!(result.0, "项目模型已注入");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn host_autonomously_loads_and_records_task_matched_skills() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        for (name, body) in [("diagnosing-bugs", "先复现缺陷"), ("tdd", "先建立回归测试")]
+        {
+            let skill = directory.path().join("skills").join(name);
+            std::fs::create_dir_all(&skill)?;
+            std::fs::write(
+                skill.join("SKILL.md"),
+                format!("---\nname: {name}\ndescription: {name}\n---\n{body}"),
+            )?;
+        }
+        let skills = Arc::new(SkillRegistry::new(
+            directory.path(),
+            &[std::path::PathBuf::from("skills")],
+        ));
+        skills.reload()?;
+        let store = WorkStore::open(&directory.path().join("work.db"))?;
+        let mut orchestrator =
+            Orchestrator::new(AutonomousSkillProvider, store).with_skill_registry(skills);
+        let lane = orchestrator.store.create_lane("修复崩溃")?;
+        let result = orchestrator
+            .execute_lane(&lane.id, "修复崩溃并补充回归测试", None, &mut |_| {})
+            .await?;
+        assert_eq!(result.0, "自主工程纪律已加载");
+        let items = orchestrator.store.lane_work_items(&lane.id)?;
+        assert_eq!(
+            orchestrator.store.work_item_skills(&items[0].id)?,
+            vec!["diagnosing-bugs", "tdd"]
+        );
         Ok(())
     }
 }

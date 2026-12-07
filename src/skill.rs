@@ -14,6 +14,7 @@ const MAX_SKILL_BYTES: u64 = 64 * 1024;
 pub struct SkillSummary {
     pub name: String,
     pub description: String,
+    pub model_invocable: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -61,6 +62,7 @@ impl SkillRegistry {
     pub fn catalog_prompt(&self) -> String {
         self.summaries()
             .into_iter()
+            .filter(|skill| skill.model_invocable)
             .map(|skill| format!("- {}：{}", skill.name, skill.description))
             .collect::<Vec<_>>()
             .join("\n")
@@ -73,6 +75,78 @@ impl SkillRegistry {
             .get(name)
             .cloned()
             .with_context(|| format!("未找到 Skill：{name}；请先通过 /skills 查看可用目录"))
+    }
+
+    pub fn load_for_model(&self, name: &str) -> anyhow::Result<SkillDocument> {
+        let skill = self.load(name)?;
+        if !skill.summary.model_invocable {
+            bail!("Skill {name} 被标记为用户专用，模型不能自动调用");
+        }
+        Ok(skill)
+    }
+
+    /// 根据当前任务自主组合工程纪律；只选择已注册且允许模型调用的 Skill。
+    pub fn automatic_for_task(&self, input: &str) -> anyhow::Result<Vec<SkillDocument>> {
+        let text = input.to_lowercase();
+        let summaries = self.summaries();
+        let mut selected = Vec::new();
+        let mut select = |name: &str| {
+            if !selected.iter().any(|selected_name| selected_name == name) {
+                selected.push(name.to_owned());
+            }
+        };
+        // 用户或目标明确点名时优先，不要求用户知道任何命令。
+        for skill in &summaries {
+            if skill.model_invocable && text.contains(&skill.name.to_lowercase()) {
+                select(&skill.name);
+            }
+        }
+        for (name, keywords) in [
+            (
+                "diagnosing-bugs",
+                &[
+                    "修复", "缺陷", "错误", "失败", "异常", "崩溃", "诊断", "排查", "bug", "debug",
+                ][..],
+            ),
+            (
+                "tdd",
+                &[
+                    "实现",
+                    "开发",
+                    "增加",
+                    "新增",
+                    "添加",
+                    "修改",
+                    "重构",
+                    "修复",
+                    "支持",
+                    "implement",
+                    "add ",
+                    "fix",
+                    "refactor",
+                ][..],
+            ),
+            (
+                "research",
+                &["调研", "研究", "调查", "查资料", "research", "investigate"][..],
+            ),
+            ("code-review", &["审查", "评审", "review"][..]),
+        ] {
+            if keywords.iter().any(|keyword| text.contains(keyword)) {
+                select(name);
+            }
+        }
+
+        selected
+            .into_iter()
+            .filter(|name| {
+                summaries
+                    .iter()
+                    .any(|skill| skill.model_invocable && skill.name == *name)
+            })
+            .take(4)
+            .map(|name| self.load_for_model(&name))
+            .collect()
     }
 
     fn discover(&self) -> anyhow::Result<BTreeMap<String, SkillDocument>> {
@@ -152,6 +226,8 @@ fn parse_skill_file(path: &Path) -> anyhow::Result<SkillDocument> {
 
     let mut name = None;
     let mut description = None;
+    let mut disable_model_invocation = false;
+    let mut invocation = None;
     for line in header.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -164,6 +240,12 @@ fn parse_skill_file(path: &Path) -> anyhow::Result<SkillDocument> {
         match key.trim() {
             "name" => name = Some(value),
             "description" => description = Some(value),
+            "disable-model-invocation" => {
+                disable_model_invocation = value
+                    .parse::<bool>()
+                    .context("disable-model-invocation 必须是 true 或 false")?;
+            }
+            "invocation" => invocation = Some(value),
             // 允许版本、作者等扩展元数据，不把未知字段当作指令。
             _ => {}
         }
@@ -175,8 +257,18 @@ fn parse_skill_file(path: &Path) -> anyhow::Result<SkillDocument> {
         bail!("Skill description 不能为空");
     }
 
+    let model_invocable = match invocation.as_deref() {
+        Some("user" | "user-invoked") => false,
+        Some("model" | "model-invoked" | "both") | None => true,
+        Some(other) => bail!("未知 Skill invocation：{other}"),
+    } && !disable_model_invocation;
+
     Ok(SkillDocument {
-        summary: SkillSummary { name, description },
+        summary: SkillSummary {
+            name,
+            description,
+            model_invocable,
+        },
         instructions,
         source: path.to_path_buf(),
     })
@@ -264,6 +356,33 @@ mod tests {
             "---\nname: different\ndescription: 不匹配\n---\n不匹配",
         )?;
         assert!(registry.reload().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn autonomous_selection_composes_engineering_disciplines_and_respects_policy()
+    -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        write_skill(directory.path(), "tdd", "测试驱动", "先写失败测试");
+        write_skill(directory.path(), "diagnosing-bugs", "缺陷诊断", "先复现");
+        let custom = directory.path().join("orchestrate");
+        fs::create_dir(&custom)?;
+        fs::write(
+            custom.join("SKILL.md"),
+            "---\nname: orchestrate\ndescription: 人工编排\ndisable-model-invocation: true\n---\n仅人工使用",
+        )?;
+        let registry = SkillRegistry::new(directory.path(), &[PathBuf::from(".")]);
+        registry.reload()?;
+
+        let selected = registry.automatic_for_task("修复这个崩溃")?;
+        let names = selected
+            .iter()
+            .map(|skill| skill.summary.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(names, vec!["diagnosing-bugs", "tdd"]);
+        assert!(!registry.catalog_prompt().contains("orchestrate"));
+        assert!(registry.load_for_model("orchestrate").is_err());
+        assert!(registry.automatic_for_task("只做编排")?.is_empty());
         Ok(())
     }
 }
