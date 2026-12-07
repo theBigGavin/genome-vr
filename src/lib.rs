@@ -12,6 +12,7 @@ pub mod lane;
 pub mod logging;
 pub mod model;
 pub mod orchestrator;
+pub mod project;
 pub mod skill;
 pub mod terminal;
 pub mod tool;

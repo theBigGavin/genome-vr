@@ -52,6 +52,7 @@ pub struct BackgroundManager<P: ModelProvider + Clone + Send + 'static> {
     tools: Arc<ToolRegistry>,
     limits: AgentLimits,
     skills: Option<Arc<SkillRegistry>>,
+    project_root: Option<PathBuf>,
     lane_locks: LaneExecutionLocks,
     sender: UnboundedSender<BackgroundEvent>,
     receiver: Option<UnboundedReceiver<BackgroundEvent>>,
@@ -75,6 +76,7 @@ impl<P: ModelProvider + Clone + Send + 'static> BackgroundManager<P> {
             tools,
             limits: AgentLimits::default(),
             skills: None,
+            project_root: None,
             lane_locks: LaneExecutionLocks::default(),
             sender,
             receiver: Some(receiver),
@@ -89,6 +91,11 @@ impl<P: ModelProvider + Clone + Send + 'static> BackgroundManager<P> {
 
     pub fn with_skills(mut self, skills: Arc<SkillRegistry>) -> Self {
         self.skills = Some(skills);
+        self
+    }
+
+    pub fn with_project_root(mut self, root: PathBuf) -> Self {
+        self.project_root = Some(root);
         self
     }
 
@@ -108,6 +115,7 @@ impl<P: ModelProvider + Clone + Send + 'static> BackgroundManager<P> {
         let tools = Arc::clone(&self.tools);
         let limits = self.limits;
         let skills = self.skills.clone();
+        let project_root = self.project_root.clone();
         let lane_locks = self.lane_locks.clone();
         let sender = self.sender.clone();
         let session_path = work_db.clone();
@@ -146,6 +154,9 @@ impl<P: ModelProvider + Clone + Send + 'static> BackgroundManager<P> {
                             orchestrator = orchestrator.with_skill_registry(skills);
                         }
                         orchestrator = orchestrator.with_lane_locks(lane_locks);
+                        if let Some(root) = project_root {
+                            orchestrator = orchestrator.with_project_root(root);
+                        }
                         let progress_sender = sender.clone();
                         let progress_session = session_path.clone();
                         orchestrator

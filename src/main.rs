@@ -210,7 +210,7 @@ async fn main() -> anyhow::Result<()> {
     }
     let tools = ToolRegistry::new();
     let mut builtin = BuiltinToolProvider::new(
-        project_root,
+        project_root.clone(),
         Arc::new(CliWriteApprover { ui: ui.clone() }),
         Arc::new(CliCommandApprover { ui: ui.clone() }),
         tools_config,
@@ -259,7 +259,8 @@ async fn main() -> anyhow::Result<()> {
     info!(?recovery, "启动中断恢复检查完成");
     let tool_count = tools.len();
     let limits = provider.agent_limits();
-    let mut orchestrator = Orchestrator::with_limits(provider, work_store, tools, limits);
+    let mut orchestrator = Orchestrator::with_limits(provider, work_store, tools, limits)
+        .with_project_root(project_root);
     if skills_config.enabled {
         orchestrator = orchestrator.with_skill_registry(Arc::clone(&skills));
     }

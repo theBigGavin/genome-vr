@@ -1,5 +1,6 @@
 use std::{
     collections::HashSet,
+    path::PathBuf,
     sync::{Arc, atomic::AtomicUsize},
 };
 
@@ -14,6 +15,7 @@ use crate::{
     discussion::{ProposalAction, ProposalRecord, ProposalTarget},
     lane::LaneExecutionLocks,
     model::{ExecutionStage, Message, ModelProvider, StreamEvent},
+    project::ProjectModel,
     skill::SkillRegistry,
     tool::{ToolContext, ToolRegistry},
     work::{LaneTurnCommit, NewEvidence, WorkItem, WorkStatus, WorkStore},
@@ -59,6 +61,7 @@ pub struct Orchestrator<P: ModelProvider> {
     tools: Arc<ToolRegistry>,
     limits: AgentLimits,
     skills: Option<Arc<SkillRegistry>>,
+    project_root: Option<PathBuf>,
     lane_locks: LaneExecutionLocks,
     background: Option<Box<dyn BackgroundRunner>>,
 }
@@ -75,6 +78,7 @@ impl<P: ModelProvider> Orchestrator<P> {
             tools,
             limits: AgentLimits::default(),
             skills: None,
+            project_root: None,
             lane_locks: LaneExecutionLocks::default(),
             background: None,
         }
@@ -93,6 +97,11 @@ impl<P: ModelProvider> Orchestrator<P> {
 
     pub fn with_skill_registry(mut self, skills: Arc<SkillRegistry>) -> Self {
         self.skills = Some(skills);
+        self
+    }
+
+    pub fn with_project_root(mut self, root: PathBuf) -> Self {
+        self.project_root = Some(root);
         self
     }
 
@@ -124,6 +133,9 @@ impl<P: ModelProvider> Orchestrator<P> {
                 .with_lane_locks(self.lane_locks.clone());
         if let Some(skills) = &self.skills {
             manager = manager.with_skills(Arc::clone(skills));
+        }
+        if let Some(root) = &self.project_root {
+            manager = manager.with_project_root(root.clone());
         }
         let receiver = manager.take_receiver();
         self.background = Some(Box::new(manager));
@@ -761,12 +773,19 @@ impl<P: ModelProvider> Orchestrator<P> {
                 )
             })
             .unwrap_or_else(|| "当前没有显式目标版本。".to_owned());
+        let project_prompt = self
+            .project_root
+            .as_ref()
+            .map(|root| ProjectModel::discover(root).map(|model| model.prompt()))
+            .transpose()?
+            .unwrap_or_else(|| "未提供项目根目录；需要项目事实时使用受控工具读取。".to_owned());
         let system_prompt = format!(
             "你是 Genome 在任务 Lane 中的执行智能体。当前 Lane 原始目标：{objective}。\
              {target_line}围绕该目标工作，回答必须区分实际完成与推测。\
              可用 Skill 目录（这里只有元数据，没有完整指令）：\n{catalog}\n\
              任务与某个 Skill 匹配时，必须先通过 load_skill 加载完整指令并遵循；\
-             不匹配时不要加载，不得臆造不存在的 Skill 或指令。"
+             不匹配时不要加载，不得臆造不存在的 Skill 或指令。\n\
+             项目实时工程模型（按项目文件即时生成）：\n{project_prompt}"
         );
 
         // 每次注入目标和最新目录，修复前已丢失历史的失败 Lane 也能按原目标恢复。
@@ -1334,6 +1353,26 @@ mod tests {
                 }));
             }
             self.replies.pop_front().context("缺少目标测试响应")
+        }
+    }
+
+    struct ProjectCheckingProvider;
+
+    impl ModelProvider for ProjectCheckingProvider {
+        async fn complete(
+            &mut self,
+            messages: &[Message],
+            _tools: &[ToolDefinition],
+        ) -> anyhow::Result<AssistantMessage> {
+            assert!(messages.iter().any(|message| {
+                message.role == "system"
+                    && message.content.as_deref().is_some_and(|content| {
+                        content.contains("项目实时工程模型")
+                            && content.contains("cargo test")
+                            && content.contains("必须保留现有行为")
+                    })
+            }));
+            Ok(text_message("项目模型已注入"))
         }
     }
 
@@ -2112,6 +2151,25 @@ mod tests {
             .lane_work_items(result.lane_id.as_deref().expect("应创建 Lane"))?;
         assert_eq!(items[0].input["target_version"], 2);
         assert_eq!(items[0].input["target_hash"], target.content_hash.as_str());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn lane_receives_fresh_project_model_from_real_files() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        std::fs::write(
+            directory.path().join("Cargo.toml"),
+            "[package]\nname='demo'",
+        )?;
+        std::fs::write(directory.path().join("AGENTS.md"), "必须保留现有行为")?;
+        let store = WorkStore::open(&directory.path().join("work.db"))?;
+        let mut orchestrator = Orchestrator::new(ProjectCheckingProvider, store)
+            .with_project_root(directory.path().to_path_buf());
+        let lane = orchestrator.store.create_lane("使用项目模型")?;
+        let result = orchestrator
+            .execute_lane(&lane.id, "实现功能", None, &mut |_| {})
+            .await?;
+        assert_eq!(result.0, "项目模型已注入");
         Ok(())
     }
 }
