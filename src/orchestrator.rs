@@ -16,7 +16,7 @@ use crate::{
     model::{ExecutionStage, Message, ModelProvider, StreamEvent},
     skill::SkillRegistry,
     tool::{ToolContext, ToolRegistry},
-    work::{WorkItem, WorkStatus, WorkStore},
+    work::{LaneTurnCommit, NewEvidence, WorkItem, WorkStatus, WorkStore},
 };
 
 /// 主 Agent 的内部路由选择，不要求用户理解或管理 Lane。
@@ -733,6 +733,9 @@ impl<P: ModelProvider> Orchestrator<P> {
         on_event: &mut dyn FnMut(StreamEvent),
     ) -> anyhow::Result<(String, WorkItem)> {
         let _execution = self.lane_locks.lock(lane_id).await;
+        let _lease = self
+            .store
+            .acquire_lane_lease(lane_id, std::time::Duration::from_secs(300))?;
         let objective = self
             .store
             .list_lanes()?
@@ -765,7 +768,6 @@ impl<P: ModelProvider> Orchestrator<P> {
         }
 
         let checkpoint = messages.len();
-        let persisted_checkpoint = checkpoint - usize::from(system_injected);
         let user = Message::text("user", input);
         self.store.append_lane_message(lane_id, &user)?;
         messages.push(user);
@@ -794,12 +796,6 @@ impl<P: ModelProvider> Orchestrator<P> {
         )
         .await;
         let skills_used = tool_context.skills_used();
-        if let Err(record_error) = self
-            .store
-            .record_work_item_skills(&work_item.id, &skills_used)
-        {
-            warn!(work_item_id = %work_item.id, error = %format!("{record_error:#}"), "工作单 Skill 使用记录失败");
-        }
 
         let answer = match result {
             Ok(answer) => answer,
@@ -810,6 +806,12 @@ impl<P: ModelProvider> Orchestrator<P> {
                     work_item.version,
                     WorkStatus::Failed,
                 )?;
+                if let Err(record_error) = self
+                    .store
+                    .record_work_item_skills(&work_item.id, &skills_used)
+                {
+                    warn!(work_item_id = %work_item.id, error = %format!("{record_error:#}"), "失败工作单 Skill 记录失败");
+                }
 
                 repair_unanswered_tool_calls(&mut messages, &failure_text);
                 messages.push(Message::text(
@@ -834,36 +836,26 @@ impl<P: ModelProvider> Orchestrator<P> {
             }
         };
 
-        let finalized = (|| -> anyhow::Result<()> {
-            // 先保存完整工具链，再登记指向这些消息的证据。
-            for message in &messages[checkpoint + 1..] {
-                self.store.append_lane_message(lane_id, message)?;
-            }
-
-            record_turn_evidence(
-                &self.store,
-                &work_item,
+        let finalized = (|| -> anyhow::Result<WorkItem> {
+            let evidence = turn_evidence(lane_id, &messages[checkpoint + 1..])?;
+            self.store.commit_lane_turn(LaneTurnCommit {
                 lane_id,
-                &messages[checkpoint + 1..],
-            )?;
-
-            self.store.complete_work_item(
-                &work_item.id,
-                work_item.version,
-                serde_json::json!({"answer": answer, "skills_used": skills_used}),
-            )?;
-            Ok(())
+                work_item_id: &work_item.id,
+                expected_version: work_item.version,
+                messages: &messages[checkpoint + 1..],
+                evidence: &evidence,
+                skills: &skills_used,
+                result: serde_json::json!({"answer": answer, "skills_used": skills_used}),
+            })
         })();
 
         if let Err(error) = finalized {
-            self.store.delete_evidence_for_work_item(&work_item.id)?;
+            // commit_lane_turn 要么全部成功，要么完全回滚，不做破坏性二次清理。
             let _ = self.store.transition_work_item(
                 &work_item.id,
                 work_item.version,
                 WorkStatus::Failed,
             );
-            self.store
-                .truncate_lane_messages(lane_id, persisted_checkpoint)?;
             return Err(error);
         }
 
@@ -1037,12 +1029,8 @@ fn start_work_item(store: &mut WorkStore, lane_id: &str, input: &str) -> anyhow:
 }
 
 /// 从已经完成的合法消息链中提取工具结果，避免采用模型自述作为证据。
-fn record_turn_evidence(
-    store: &WorkStore,
-    work_item: &WorkItem,
-    lane_id: &str,
-    messages: &[Message],
-) -> anyhow::Result<()> {
+fn turn_evidence(lane_id: &str, messages: &[Message]) -> anyhow::Result<Vec<NewEvidence>> {
+    let mut records = Vec::new();
     for (index, message) in messages.iter().enumerate() {
         let Some(calls) = &message.tool_calls else {
             continue;
@@ -1059,22 +1047,21 @@ fn record_turn_evidence(
                 .with_context(|| format!("工具调用缺少结果：{}", call.id))?;
 
             let digest = Sha256::digest(output.as_bytes());
-            store.add_evidence(
-                &work_item.id,
-                "tool_result",
-                &format!("lane://{lane_id}/tool/{}", call.id),
-                &format!("sha256:{}", hex::encode(digest)),
-                &format!(
+            records.push(NewEvidence {
+                kind: "tool_result".to_owned(),
+                artifact_location: format!("lane://{lane_id}/tool/{}", call.id),
+                content_hash: format!("sha256:{}", hex::encode(digest)),
+                description: format!(
                     "工具 {} 返回 {} 字节；参数：{}",
                     call.function.name,
                     output.len(),
                     call.function.arguments
                 ),
-            )?;
+            });
         }
     }
 
-    Ok(())
+    Ok(records)
 }
 
 fn parse_confirmation_decision(content: &str) -> anyhow::Result<ConfirmationDecision> {

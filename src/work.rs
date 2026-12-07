@@ -1,5 +1,10 @@
 use std::{
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::JoinHandle,
     time::Duration,
 };
 
@@ -125,6 +130,24 @@ pub struct WorkItem {
     pub updated_at: DateTime<Utc>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewEvidence {
+    pub kind: String,
+    pub artifact_location: String,
+    pub content_hash: String,
+    pub description: String,
+}
+
+pub struct LaneTurnCommit<'a> {
+    pub lane_id: &'a str,
+    pub work_item_id: &'a str,
+    pub expected_version: u64,
+    pub messages: &'a [Message],
+    pub evidence: &'a [NewEvidence],
+    pub skills: &'a [String],
+    pub result: Value,
+}
+
 #[derive(Clone, Debug)]
 pub struct EvidenceRecord {
     pub id: String,
@@ -136,10 +159,27 @@ pub struct EvidenceRecord {
     pub created_at: DateTime<Utc>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RecoveryReport {
+    pub failed_work_items: usize,
+    pub cancelled_work_items: usize,
+    pub reopened_proposals: usize,
+    pub expired_proposals: usize,
+}
+
 pub struct StoredExecutionReport {
     pub id: i64,
     pub created_at: DateTime<Utc>,
     pub report: ExecutionReport,
+}
+
+pub struct LaneLease {
+    lane_id: String,
+    owner: String,
+    path: PathBuf,
+    lease: Duration,
+    active: Arc<AtomicBool>,
+    heartbeat: Option<JoinHandle<()>>,
 }
 
 /// SQLite 工作存储：结构化状态是唯一事实来源，JSONL 只保留对话与审计导出。
@@ -161,7 +201,9 @@ impl WorkStore {
 
         let connection = Connection::open(path)
             .with_context(|| format!("无法打开工作数据库：{}", path.display()))?;
-        connection.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;")?;
+        connection.execute_batch(
+            "PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;",
+        )?;
         connection.execute_batch(
             "CREATE TABLE IF NOT EXISTS lanes (
                 id TEXT PRIMARY KEY,
@@ -216,6 +258,11 @@ impl WorkStore {
                 skill_name TEXT NOT NULL,
                 created_at TEXT NOT NULL,
                 PRIMARY KEY (work_item_id, skill_name)
+            );
+            CREATE TABLE IF NOT EXISTS lane_execution_leases (
+                lane_id TEXT PRIMARY KEY REFERENCES lanes(id) ON DELETE CASCADE,
+                owner TEXT NOT NULL,
+                expires_at TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS execution_reports (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -435,6 +482,62 @@ impl WorkStore {
         Ok(item)
     }
 
+    pub fn acquire_lane_lease(
+        &mut self,
+        lane_id: &str,
+        lease: Duration,
+    ) -> anyhow::Result<LaneLease> {
+        self.acquire_lane_lease_with_heartbeat(lane_id, lease, true)
+    }
+
+    fn acquire_lane_lease_with_heartbeat(
+        &mut self,
+        lane_id: &str,
+        lease: Duration,
+        heartbeat: bool,
+    ) -> anyhow::Result<LaneLease> {
+        let lease = lease.max(Duration::from_millis(100));
+        let owner = Uuid::new_v4().to_string();
+        let now = Utc::now();
+        let expires = now + lease;
+        let transaction = self.transaction_with_immediate()?;
+        let existing = transaction
+            .query_row(
+                "SELECT expires_at FROM lane_execution_leases WHERE lane_id = ?1",
+                [lane_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        if let Some(existing) = existing {
+            let existing = DateTime::parse_from_rfc3339(&existing)?.with_timezone(&Utc);
+            if existing > now {
+                bail!("Lane 正在其他进程执行：{lane_id}");
+            }
+            transaction.execute(
+                "DELETE FROM lane_execution_leases WHERE lane_id = ?1",
+                [lane_id],
+            )?;
+        }
+        transaction.execute(
+            "INSERT INTO lane_execution_leases (lane_id, owner, expires_at)
+             VALUES (?1, ?2, ?3)",
+            params![lane_id, owner, expires.to_rfc3339()],
+        )?;
+        transaction.commit()?;
+        let mut guard = LaneLease {
+            lane_id: lane_id.to_owned(),
+            owner,
+            path: self.path.clone(),
+            lease,
+            active: Arc::new(AtomicBool::new(true)),
+            heartbeat: None,
+        };
+        if heartbeat {
+            guard.start_heartbeat()?;
+        }
+        Ok(guard)
+    }
+
     pub fn complete_work_item(
         &self,
         id: &str,
@@ -464,6 +567,63 @@ impl WorkStore {
         }
 
         self.work_item(id)
+    }
+
+    /// 在一个立即事务中提交 Lane 消息、证据、Skill 和工作单成功终态。
+    pub fn commit_lane_turn(&mut self, commit: LaneTurnCommit<'_>) -> anyhow::Result<WorkItem> {
+        let transaction = self.transaction_with_immediate()?;
+        let now = Utc::now().to_rfc3339();
+        for message in commit.messages {
+            transaction.execute(
+                "INSERT INTO lane_messages (lane_id, message_json, created_at)
+                 VALUES (?1, ?2, ?3)",
+                params![commit.lane_id, serde_json::to_string(message)?, now],
+            )?;
+        }
+        for evidence in commit.evidence {
+            transaction.execute(
+                "INSERT INTO evidence
+                 (id, work_item_id, kind, artifact_location, content_hash, description, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    Uuid::new_v4().to_string(),
+                    commit.work_item_id,
+                    evidence.kind,
+                    evidence.artifact_location,
+                    evidence.content_hash,
+                    evidence.description,
+                    now
+                ],
+            )?;
+        }
+        transaction.execute(
+            "DELETE FROM work_item_skills WHERE work_item_id = ?1",
+            [commit.work_item_id],
+        )?;
+        for skill in commit.skills {
+            transaction.execute(
+                "INSERT INTO work_item_skills (work_item_id, skill_name, created_at)
+                 VALUES (?1, ?2, ?3)",
+                params![commit.work_item_id, skill, now],
+            )?;
+        }
+        let changed = transaction.execute(
+            "UPDATE work_items
+             SET status = 'succeeded', result_json = ?3, lease_expires_at = NULL,
+                 assigned_worker = NULL, version = version + 1, updated_at = ?4
+             WHERE id = ?1 AND version = ?2 AND status = 'running'",
+            params![
+                commit.work_item_id,
+                commit.expected_version,
+                commit.result.to_string(),
+                now
+            ],
+        )?;
+        if changed != 1 {
+            bail!("Lane 提交时工作单版本冲突或状态不是 Running");
+        }
+        transaction.commit()?;
+        self.work_item(commit.work_item_id)
     }
 
     pub fn record_work_item_skills(
@@ -508,6 +668,129 @@ impl WorkStore {
             params![now.to_rfc3339()],
         )?;
         Ok(count)
+    }
+
+    /// 进程重启后的显式恢复：不自动重放工具，把中断状态交还给用户确认。
+    pub fn recover_interrupted_work(
+        &mut self,
+        now: DateTime<Utc>,
+    ) -> anyhow::Result<RecoveryReport> {
+        let mut report = RecoveryReport::default();
+        let transaction = self.transaction_with_immediate()?;
+        let timestamp = now.to_rfc3339();
+        transaction.execute(
+            "DELETE FROM lane_execution_leases
+             WHERE julianday(expires_at) <= julianday(?1)",
+            [&timestamp],
+        )?;
+        report.failed_work_items = transaction.execute(
+            "UPDATE work_items
+             SET status = 'failed', result_json = ?2, assigned_worker = NULL,
+                 lease_expires_at = NULL, version = version + 1, updated_at = ?3
+             WHERE status IN ('ready', 'running')
+               AND NOT EXISTS (
+                   SELECT 1 FROM lane_execution_leases l
+                   WHERE l.lane_id = work_items.lane_id
+                     AND julianday(l.expires_at) > julianday(?3)
+               )",
+            params![
+                timestamp,
+                serde_json::json!({
+                    "error": "进程在任务完成前中断，已保留现场供恢复",
+                    "recoverable": true
+                })
+                .to_string(),
+                timestamp
+            ],
+        )?;
+        report.cancelled_work_items = transaction.execute(
+            "UPDATE work_items
+             SET status = 'cancelled', result_json = ?2,
+                 version = version + 1, updated_at = ?3
+             WHERE status = 'pending'
+               AND NOT EXISTS (
+                   SELECT 1 FROM lane_execution_leases l
+                   WHERE l.lane_id = work_items.lane_id
+                     AND julianday(l.expires_at) > julianday(?3)
+               )",
+            params![
+                timestamp,
+                serde_json::json!({"error": "进程在工作单就绪前中断"}).to_string(),
+                timestamp
+            ],
+        )?;
+
+        let accepted = {
+            let mut statement = transaction.prepare(
+                "SELECT p.id, p.discussion_id, d.topic, p.action, p.target_lane_id
+                 FROM proposals p
+                 JOIN discussions d ON d.id = p.discussion_id
+                 WHERE p.status = 'accepted' AND d.status != 'archived'",
+            )?;
+            statement
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for (proposal_id, discussion_id, topic, action, target_lane_id) in accepted {
+            let matching_lanes = {
+                let mut statement =
+                    transaction.prepare("SELECT id FROM lanes WHERE objective = ?1")?;
+                statement
+                    .query_map([&topic], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            if matching_lanes.len() > 1 {
+                transaction.execute(
+                    "UPDATE proposals SET status = 'expired', expires_at = ?2 WHERE id = ?1",
+                    params![proposal_id, timestamp],
+                )?;
+                report.expired_proposals += 1;
+                continue;
+            }
+            let target = matching_lanes.first().cloned().or(target_lane_id);
+            let latest_status = if let Some(lane_id) = &target {
+                transaction
+                    .query_row(
+                        "SELECT status FROM work_items WHERE lane_id = ?1
+                     ORDER BY updated_at DESC LIMIT 1",
+                        [lane_id],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional()?
+            } else {
+                None
+            };
+            if matches!(latest_status.as_deref(), Some("succeeded" | "running")) {
+                continue;
+            }
+            let next_action = if target.is_some() {
+                "continue_lane"
+            } else {
+                action.as_str()
+            };
+            let expires = now + chrono::Duration::minutes(10);
+            transaction.execute(
+                "UPDATE proposals
+                 SET status = 'pending', action = ?2, target_lane_id = ?3, expires_at = ?4
+                 WHERE id = ?1",
+                params![proposal_id, next_action, target, expires.to_rfc3339()],
+            )?;
+            transaction.execute(
+                "UPDATE discussions SET status = 'awaiting_confirmation', updated_at = ?2 WHERE id = ?1",
+                params![discussion_id, timestamp],
+            )?;
+            report.reopened_proposals += 1;
+        }
+        transaction.commit()?;
+        Ok(report)
     }
 
     pub fn add_evidence(
@@ -909,6 +1192,76 @@ impl WorkStore {
         Ok(self
             .connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?)
+    }
+}
+
+impl LaneLease {
+    fn start_heartbeat(&mut self) -> anyhow::Result<()> {
+        let lane_id = self.lane_id.clone();
+        let owner = self.owner.clone();
+        let path = self.path.clone();
+        let lease = self.lease;
+        let active = Arc::clone(&self.active);
+        let interval = Duration::from_millis((lease.as_millis() / 3).clamp(50, 30_000) as u64);
+        let handle = std::thread::Builder::new()
+            .name(format!("lane-lease-{}", self.lane_id))
+            .spawn(move || {
+                while active.load(Ordering::SeqCst) {
+                    std::thread::park_timeout(interval);
+                    if !active.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let renewed = (|| -> anyhow::Result<bool> {
+                        let connection = Connection::open(&path)?;
+                        let expires = Utc::now() + lease;
+                        let changed = connection.execute(
+                            "UPDATE lane_execution_leases SET expires_at = ?3
+                             WHERE lane_id = ?1 AND owner = ?2",
+                            params![lane_id, owner, expires.to_rfc3339()],
+                        )?;
+                        Ok(changed == 1)
+                    })();
+                    match renewed {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            active.store(false, Ordering::SeqCst);
+                            break;
+                        }
+                        Err(error) => {
+                            tracing::warn!(error = %format!("{error:#}"), "Lane 租约续期失败");
+                            active.store(false, Ordering::SeqCst);
+                            break;
+                        }
+                    }
+                }
+            })?;
+        self.heartbeat = Some(handle);
+        Ok(())
+    }
+
+    fn release(&mut self) {
+        self.active.store(false, Ordering::SeqCst);
+        if let Some(handle) = self.heartbeat.take() {
+            handle.thread().unpark();
+            let _ = handle.join();
+        }
+        match Connection::open(&self.path).and_then(|connection| {
+            connection.execute(
+                "DELETE FROM lane_execution_leases WHERE lane_id = ?1 AND owner = ?2",
+                params![self.lane_id, self.owner],
+            )
+        }) {
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(lane_id = %self.lane_id, error = %error, "Lane 租约释放失败");
+            }
+        }
+    }
+}
+
+impl Drop for LaneLease {
+    fn drop(&mut self) {
+        self.release();
     }
 }
 
@@ -1342,6 +1695,128 @@ mod tests {
         let status = store.derived_summary_status(&lane.id)?.unwrap();
         assert_eq!(status.covered_messages, 3);
         assert_ne!(status.source_hash, old_hash);
+        Ok(())
+    }
+
+    #[test]
+    fn lane_turn_commit_rolls_back_every_artifact_on_version_conflict() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut store = WorkStore::open(&directory.path().join("work.db"))?;
+        let lane = store.create_lane("事务提交")?;
+        let item =
+            store.create_work_item(&lane.id, "agent_turn", serde_json::json!({"input": "提交"}))?;
+        let ready = store.transition_work_item(&item.id, item.version, WorkStatus::Ready)?;
+        let running = store.claim_work_item(
+            &ready.id,
+            ready.version,
+            "worker-a",
+            Duration::from_secs(30),
+        )?;
+        let messages = [Message::text("assistant", "完成")];
+        let evidence = [NewEvidence {
+            kind: "tool_result".to_owned(),
+            artifact_location: "lane://test".to_owned(),
+            content_hash: "sha256:test".to_owned(),
+            description: "测试证据".to_owned(),
+        }];
+        let skills = vec!["code-review".to_owned()];
+        let conflict = store.commit_lane_turn(LaneTurnCommit {
+            lane_id: &lane.id,
+            work_item_id: &running.id,
+            expected_version: running.version + 1,
+            messages: &messages,
+            evidence: &evidence,
+            skills: &skills,
+            result: serde_json::json!({"answer": "完成"}),
+        });
+        assert!(conflict.is_err());
+        assert!(store.lane_messages(&lane.id)?.is_empty());
+        assert!(store.evidence_for_work_item(&running.id)?.is_empty());
+        assert!(store.work_item_skills(&running.id)?.is_empty());
+        assert_eq!(store.work_item(&running.id)?.status, WorkStatus::Running);
+
+        let completed = store.commit_lane_turn(LaneTurnCommit {
+            lane_id: &lane.id,
+            work_item_id: &running.id,
+            expected_version: running.version,
+            messages: &messages,
+            evidence: &evidence,
+            skills: &skills,
+            result: serde_json::json!({"answer": "完成"}),
+        })?;
+        assert_eq!(completed.status, WorkStatus::Succeeded);
+        assert_eq!(store.lane_messages(&lane.id)?.len(), 1);
+        assert_eq!(store.evidence_for_work_item(&running.id)?.len(), 1);
+        assert_eq!(store.work_item_skills(&running.id)?, skills);
+        Ok(())
+    }
+
+    #[test]
+    fn startup_recovery_marks_interrupted_work_and_reopens_accepted_proposal() -> anyhow::Result<()>
+    {
+        let directory = tempfile::tempdir()?;
+        let mut store = WorkStore::open(&directory.path().join("work.db"))?;
+        let lane = store.create_lane("崩溃恢复目标")?;
+        let discussion = store.create_discussion(&lane.objective)?;
+        let proposal = store.create_proposal(
+            &discussion.id,
+            crate::discussion::ProposalAction::NewLane,
+            None,
+            "unspecified",
+            None,
+        )?;
+        store.confirm_proposal(&proposal.id, &proposal.content_hash)?;
+        let item =
+            store.create_work_item(&lane.id, "agent_turn", serde_json::json!({"input": "执行"}))?;
+        let ready = store.transition_work_item(&item.id, item.version, WorkStatus::Ready)?;
+        store.claim_work_item(
+            &ready.id,
+            ready.version,
+            "worker-a",
+            Duration::from_secs(30),
+        )?;
+
+        let recovery = store.recover_interrupted_work(Utc::now())?;
+        assert_eq!(recovery.failed_work_items, 1);
+        assert_eq!(recovery.reopened_proposals, 1);
+        assert_eq!(store.work_item(&item.id)?.status, WorkStatus::Failed);
+        let pending = store.pending_proposals()?;
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].target_lane_id.as_deref(), Some(lane.id.as_str()));
+        assert!(matches!(
+            pending[0].action,
+            crate::discussion::ProposalAction::ContinueLane
+        ));
+
+        let second = store.recover_interrupted_work(Utc::now())?;
+        assert_eq!(second, RecoveryReport::default());
+        Ok(())
+    }
+
+    #[test]
+    fn lane_lease_excludes_another_connection_until_release_or_expiry() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("work.db");
+        let mut first = WorkStore::open(&path)?;
+        let mut second = WorkStore::open(&path)?;
+        let lane = first.create_lane("跨进程互斥")?;
+
+        let lease = first.acquire_lane_lease(&lane.id, Duration::from_secs(30))?;
+        assert!(
+            second
+                .acquire_lane_lease(&lane.id, Duration::from_secs(30))
+                .is_err()
+        );
+        drop(lease);
+        let second_lease = second.acquire_lane_lease(&lane.id, Duration::from_secs(30))?;
+        drop(second_lease);
+
+        let expired =
+            first.acquire_lane_lease_with_heartbeat(&lane.id, Duration::from_millis(100), false)?;
+        std::thread::sleep(Duration::from_millis(150));
+        let recovered = second.acquire_lane_lease(&lane.id, Duration::from_secs(30))?;
+        drop(recovered);
+        drop(expired);
         Ok(())
     }
 }

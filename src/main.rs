@@ -254,7 +254,9 @@ async fn main() -> anyhow::Result<()> {
     let default_path = session_path(DEFAULT_SESSION)?;
 
     let mut session = Session::load_or_create(&default_path, SYSTEM_PROMPT)?;
-    let work_store = work_store_for(&session)?;
+    let mut work_store = work_store_for(&session)?;
+    let recovery = work_store.recover_interrupted_work(Utc::now())?;
+    info!(?recovery, "启动中断恢复检查完成");
     let tool_count = tools.len();
     let limits = provider.agent_limits();
     let mut orchestrator = Orchestrator::with_limits(provider, work_store, tools, limits);
@@ -738,7 +740,9 @@ fn activate_session(
     terminal: &mut Tui,
 ) -> anyhow::Result<()> {
     // 先成功打开对应工作库，再同时切换，避免 Session 与 Lane 存储错配。
-    let store = work_store_for(&loaded)?;
+    let mut store = work_store_for(&loaded)?;
+    let recovery = store.recover_interrupted_work(Utc::now())?;
+    info!(?recovery, "Session 切换中断恢复检查完成");
     let report = store.latest_execution_report()?;
     let session_path = loaded.path().to_path_buf();
     let id = session_id(&loaded);
