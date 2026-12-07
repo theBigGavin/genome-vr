@@ -14,6 +14,7 @@ pub mod model;
 pub mod orchestrator;
 pub mod project;
 pub mod skill;
+pub mod slice;
 pub mod terminal;
 pub mod tool;
 pub mod tui;

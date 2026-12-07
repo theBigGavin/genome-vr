@@ -53,6 +53,7 @@ pub struct BackgroundManager<P: ModelProvider + Clone + Send + 'static> {
     limits: AgentLimits,
     skills: Option<Arc<SkillRegistry>>,
     project_root: Option<PathBuf>,
+    vertical_slicing: bool,
     lane_locks: LaneExecutionLocks,
     sender: UnboundedSender<BackgroundEvent>,
     receiver: Option<UnboundedReceiver<BackgroundEvent>>,
@@ -77,6 +78,7 @@ impl<P: ModelProvider + Clone + Send + 'static> BackgroundManager<P> {
             limits: AgentLimits::default(),
             skills: None,
             project_root: None,
+            vertical_slicing: false,
             lane_locks: LaneExecutionLocks::default(),
             sender,
             receiver: Some(receiver),
@@ -99,6 +101,11 @@ impl<P: ModelProvider + Clone + Send + 'static> BackgroundManager<P> {
         self
     }
 
+    pub fn with_vertical_slicing(mut self, enabled: bool) -> Self {
+        self.vertical_slicing = enabled;
+        self
+    }
+
     pub fn with_lane_locks(mut self, locks: LaneExecutionLocks) -> Self {
         self.lane_locks = locks;
         self
@@ -116,6 +123,7 @@ impl<P: ModelProvider + Clone + Send + 'static> BackgroundManager<P> {
         let limits = self.limits;
         let skills = self.skills.clone();
         let project_root = self.project_root.clone();
+        let vertical_slicing = self.vertical_slicing;
         let lane_locks = self.lane_locks.clone();
         let sender = self.sender.clone();
         let session_path = work_db.clone();
@@ -157,6 +165,7 @@ impl<P: ModelProvider + Clone + Send + 'static> BackgroundManager<P> {
                         if let Some(root) = project_root {
                             orchestrator = orchestrator.with_project_root(root);
                         }
+                        orchestrator = orchestrator.with_vertical_slicing(vertical_slicing);
                         let progress_sender = sender.clone();
                         let progress_session = session_path.clone();
                         orchestrator

@@ -134,6 +134,7 @@ pub enum ExecutionStage {
     Confirming,
     Discussing,
     Responding,
+    Planning,
     Working,
     Verifying,
     Model,

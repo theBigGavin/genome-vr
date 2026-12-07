@@ -16,7 +16,10 @@ use sha2::{Digest, Sha256};
 use tracing::debug;
 use uuid::Uuid;
 
-use crate::model::{ExecutionReport, Message};
+use crate::{
+    model::{ExecutionReport, Message},
+    slice::SliceContract,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LaneStatus {
@@ -264,6 +267,11 @@ impl WorkStore {
                 owner TEXT NOT NULL,
                 expires_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS work_item_dependencies (
+                work_item_id TEXT NOT NULL REFERENCES work_items(id) ON DELETE CASCADE,
+                depends_on TEXT NOT NULL REFERENCES work_items(id) ON DELETE CASCADE,
+                PRIMARY KEY (work_item_id, depends_on)
+            );
             CREATE TABLE IF NOT EXISTS execution_reports (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 report_json TEXT NOT NULL,
@@ -342,6 +350,102 @@ impl WorkStore {
         )?;
 
         Ok(item)
+    }
+
+    pub fn create_vertical_slice(
+        &self,
+        plan_id: &str,
+        lane_id: &str,
+        contract: &SliceContract,
+    ) -> anyhow::Result<WorkItem> {
+        self.create_work_item(
+            lane_id,
+            "vertical_slice",
+            serde_json::json!({
+                "plan_id": plan_id,
+                "contract": contract,
+            }),
+        )
+    }
+
+    pub fn add_work_item_dependency(
+        &self,
+        work_item_id: &str,
+        depends_on: &str,
+    ) -> anyhow::Result<()> {
+        self.connection.execute(
+            "INSERT INTO work_item_dependencies (work_item_id, depends_on) VALUES (?1, ?2)",
+            [work_item_id, depends_on],
+        )?;
+        Ok(())
+    }
+
+    pub fn start_work_item_by_id(&mut self, id: &str) -> anyhow::Result<WorkItem> {
+        let item = self.work_item(id)?;
+        let ready = match item.status {
+            WorkStatus::Pending => {
+                self.transition_work_item(&item.id, item.version, WorkStatus::Ready)?
+            }
+            WorkStatus::Ready => item,
+            _ => bail!("只有 Pending 或 Ready 切片可以开始执行"),
+        };
+        self.claim_work_item(
+            &ready.id,
+            ready.version,
+            "lane-executor",
+            Duration::from_secs(300),
+        )
+    }
+
+    /// 当前计划中所有依赖均已成功的待执行切片。
+    pub fn vertical_slice_frontier(&self, plan_id: &str) -> anyhow::Result<Vec<WorkItem>> {
+        self.vertical_slice_ids(plan_id, true)
+    }
+
+    pub fn vertical_slice_items(&self, plan_id: &str) -> anyhow::Result<Vec<WorkItem>> {
+        self.vertical_slice_ids(plan_id, false)
+    }
+
+    fn vertical_slice_ids(
+        &self,
+        plan_id: &str,
+        frontier_only: bool,
+    ) -> anyhow::Result<Vec<WorkItem>> {
+        let frontier = if frontier_only {
+            "AND w.status IN ('pending', 'ready')
+             AND NOT EXISTS (
+                 SELECT 1 FROM work_item_dependencies d
+                 JOIN work_items parent ON parent.id = d.depends_on
+                 WHERE d.work_item_id = w.id AND parent.status != 'succeeded'
+             )"
+        } else {
+            ""
+        };
+        let sql = format!(
+            "SELECT w.id FROM work_items w
+             WHERE w.kind = 'vertical_slice' AND json_extract(w.input_json, '$.plan_id') = ?1
+             {frontier} ORDER BY w.created_at"
+        );
+        let ids = self
+            .connection
+            .prepare(&sql)?
+            .query_map([plan_id], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        ids.into_iter().map(|id| self.work_item(&id)).collect()
+    }
+
+    pub fn retry_vertical_slice(&self, id: &str) -> anyhow::Result<WorkItem> {
+        let changed = self.connection.execute(
+            "UPDATE work_items
+             SET status = 'ready', assigned_worker = NULL, lease_expires_at = NULL,
+                 version = version + 1, updated_at = ?2
+             WHERE id = ?1 AND status IN ('failed', 'cancelled')",
+            params![id, Utc::now().to_rfc3339()],
+        )?;
+        if changed != 1 {
+            bail!("只有失败或取消的切片可以恢复");
+        }
+        self.work_item(id)
     }
 
     pub fn transition_work_item(
@@ -1817,6 +1921,47 @@ mod tests {
         let recovered = second.acquire_lane_lease(&lane.id, Duration::from_secs(30))?;
         drop(recovered);
         drop(expired);
+        Ok(())
+    }
+
+    #[test]
+    fn vertical_slice_frontier_respects_dependencies_and_failure_recovery() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut store = WorkStore::open(&directory.path().join("work.db"))?;
+        let contract = |id: &str| SliceContract {
+            id: id.to_owned(),
+            title: format!("切片 {id}"),
+            value: "端到端价值".to_owned(),
+            execution_input: "实现并验证".to_owned(),
+            acceptance_criteria: vec!["测试通过".to_owned()],
+            test_seam: None,
+            dependencies: Vec::new(),
+        };
+        let lane_a = store.create_lane("A")?;
+        let lane_b = store.create_lane("B")?;
+        let a = store.create_vertical_slice("plan", &lane_a.id, &contract("a"))?;
+        let b = store.create_vertical_slice("plan", &lane_b.id, &contract("b"))?;
+        store.add_work_item_dependency(&b.id, &a.id)?;
+
+        let initial = store.vertical_slice_frontier("plan")?;
+        assert_eq!(initial.len(), 1);
+        assert_eq!(initial[0].id, a.id);
+        let running = store.start_work_item_by_id(&a.id)?;
+        store.complete_work_item(
+            &running.id,
+            running.version,
+            serde_json::json!({"answer": "A 完成"}),
+        )?;
+        let next = store.vertical_slice_frontier("plan")?;
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].id, b.id);
+
+        let running_b = store.start_work_item_by_id(&b.id)?;
+        store.transition_work_item(&running_b.id, running_b.version, WorkStatus::Failed)?;
+        assert!(store.vertical_slice_frontier("plan")?.is_empty());
+        let recovered = store.retry_vertical_slice(&b.id)?;
+        assert_eq!(recovered.status, WorkStatus::Ready);
+        assert_eq!(store.vertical_slice_frontier("plan")?[0].id, b.id);
         Ok(())
     }
 }

@@ -260,7 +260,8 @@ async fn main() -> anyhow::Result<()> {
     let tool_count = tools.len();
     let limits = provider.agent_limits();
     let mut orchestrator = Orchestrator::with_limits(provider, work_store, tools, limits)
-        .with_project_root(project_root);
+        .with_project_root(project_root)
+        .with_vertical_slicing(true);
     if skills_config.enabled {
         orchestrator = orchestrator.with_skill_registry(Arc::clone(&skills));
     }

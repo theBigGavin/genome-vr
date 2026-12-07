@@ -17,6 +17,7 @@ use crate::{
     model::{ExecutionStage, Message, ModelProvider, StreamEvent},
     project::ProjectModel,
     skill::SkillRegistry,
+    slice::{SliceContract, SlicePlan, parse_slice_plan},
     tool::{ToolContext, ToolRegistry},
     work::{LaneTurnCommit, NewEvidence, WorkItem, WorkStatus, WorkStore},
 };
@@ -62,6 +63,7 @@ pub struct Orchestrator<P: ModelProvider> {
     limits: AgentLimits,
     skills: Option<Arc<SkillRegistry>>,
     project_root: Option<PathBuf>,
+    vertical_slicing: bool,
     lane_locks: LaneExecutionLocks,
     background: Option<Box<dyn BackgroundRunner>>,
 }
@@ -79,6 +81,7 @@ impl<P: ModelProvider> Orchestrator<P> {
             limits: AgentLimits::default(),
             skills: None,
             project_root: None,
+            vertical_slicing: false,
             lane_locks: LaneExecutionLocks::default(),
             background: None,
         }
@@ -102,6 +105,11 @@ impl<P: ModelProvider> Orchestrator<P> {
 
     pub fn with_project_root(mut self, root: PathBuf) -> Self {
         self.project_root = Some(root);
+        self
+    }
+
+    pub fn with_vertical_slicing(mut self, enabled: bool) -> Self {
+        self.vertical_slicing = enabled;
         self
     }
 
@@ -130,6 +138,7 @@ impl<P: ModelProvider> Orchestrator<P> {
         let mut manager =
             BackgroundManager::new(self.provider.clone(), &self.store, Arc::clone(&self.tools))
                 .with_limits(self.limits)
+                .with_vertical_slicing(self.vertical_slicing)
                 .with_lane_locks(self.lane_locks.clone());
         if let Some(skills) = &self.skills {
             manager = manager.with_skills(Arc::clone(skills));
@@ -563,6 +572,154 @@ impl<P: ModelProvider> Orchestrator<P> {
         Ok(decision)
     }
 
+    async fn plan_vertical_slices(
+        &mut self,
+        target: &ProposalTarget,
+        on_event: &mut dyn FnMut(StreamEvent),
+    ) -> anyhow::Result<SlicePlan> {
+        on_event(StreamEvent::Stage(ExecutionStage::Planning));
+        let project_prompt = self
+            .project_root
+            .as_ref()
+            .map(|root| ProjectModel::discover(root).map(|model| model.prompt()))
+            .transpose()?
+            .unwrap_or_default();
+        let messages = vec![
+            Message::text(
+                "system",
+                "你是 Genome 的垂直切片规划器。只输出 JSON，不输出 Markdown：\
+                 {\"slices\":[{\"id\":\"slice-1\",\"title\":\"...\",\"value\":\"...\",\
+                 \"execution_input\":\"...\",\"acceptance_criteria\":[\"...\"],\
+                 \"test_seam\":\"...\",\"dependencies\":[\"slice-1\"]}]}。\
+                 每个切片必须交付可独立运行和验证的端到端行为，不得按数据库、实现、测试等水平技术层拆分。\
+                 小任务只生成一个切片；复杂功能先给最薄但完整的切片，再逐步扩展。\
+                 依赖必须使用切片 id，未知依赖和环都不允许。",
+            ),
+            runtime_time_message(),
+            Message::text(
+                "user",
+                serde_json::json!({
+                    "objective": target.objective,
+                    "execution_input": target.execution_input,
+                    "target_version": target.version,
+                    "project_model": project_prompt,
+                })
+                .to_string(),
+            ),
+        ];
+        let reply = self
+            .provider
+            .complete_streaming(&messages, &[], &mut |event| {
+                if !matches!(&event, StreamEvent::Text(_) | StreamEvent::Finished) {
+                    on_event(event);
+                }
+            })
+            .await?;
+        let content = reply.content.context("垂直切片规划没有返回内容")?;
+        match parse_slice_plan(&content) {
+            Ok(plan) => {
+                debug!(slice_count = plan.slices().len(), "垂直切片规划完成");
+                Ok(plan)
+            }
+            Err(error) => {
+                // 规划协议失败时仍交付完整功能，不让格式问题阻塞工程执行。
+                warn!(error = %format!("{error:#}"), "切片规划无效，降级为单个完整切片");
+                Ok(SlicePlan::single(
+                    &target.objective,
+                    &target.execution_input,
+                ))
+            }
+        }
+    }
+
+    async fn execute_vertical_plan(
+        &mut self,
+        proposal: &ProposalRecord,
+        target: &ProposalTarget,
+        plan: SlicePlan,
+        on_event: &mut dyn FnMut(StreamEvent),
+    ) -> anyhow::Result<(String, WorkItem)> {
+        let mut work_item_by_slice = std::collections::BTreeMap::new();
+        let mut lane_by_work_item = std::collections::BTreeMap::new();
+        for contract in plan.slices() {
+            let lane = self
+                .store
+                .create_lane(&format!("{} / {}", target.objective, contract.title))?;
+            let item = self
+                .store
+                .create_vertical_slice(&proposal.id, &lane.id, contract)?;
+            work_item_by_slice.insert(contract.id.clone(), item.id.clone());
+            lane_by_work_item.insert(item.id.clone(), lane.id);
+        }
+        for contract in plan.slices() {
+            let item_id = work_item_by_slice[&contract.id].clone();
+            for dependency in &contract.dependencies {
+                self.store
+                    .add_work_item_dependency(&item_id, &work_item_by_slice[dependency])?;
+            }
+        }
+
+        let mut answers = Vec::new();
+        let mut last_work_item = None;
+        loop {
+            let items = self.store.vertical_slice_items(&proposal.id)?;
+            if items
+                .iter()
+                .all(|item| item.status == WorkStatus::Succeeded)
+            {
+                break;
+            }
+            if let Some(failed) = items.iter().find(|item| item.status == WorkStatus::Failed) {
+                bail!("垂直切片 {} 执行失败；可从失败切片恢复", failed.id);
+            }
+            let frontier = self.store.vertical_slice_frontier(&proposal.id)?;
+            if frontier.is_empty() {
+                bail!("切片 DAG 没有可执行 frontier，但仍有未完成切片");
+            }
+            debug!(parallel_candidates = frontier.len(), "推进切片 frontier");
+            for running in frontier {
+                let lane_id = lane_by_work_item[&running.id].clone();
+                let contract: SliceContract =
+                    serde_json::from_value(running.input["contract"].clone())?;
+                let running = self.store.start_work_item_by_id(&running.id)?;
+                let execution = self
+                    .execute_lane(
+                        &lane_id,
+                        &contract.execution_prompt(&target.objective),
+                        Some(target),
+                        on_event,
+                    )
+                    .await;
+                match execution {
+                    Ok((answer, agent_work_item)) => {
+                        self.store.complete_work_item(
+                            &running.id,
+                            running.version,
+                            serde_json::json!({
+                                "answer": answer,
+                                "agent_turn_id": agent_work_item.id,
+                                "slice_id": contract.id,
+                            }),
+                        )?;
+                        answers.push(format!("{}：{}", contract.title, answer));
+                        last_work_item = Some(agent_work_item);
+                    }
+                    Err(error) => {
+                        let _ = self.store.transition_work_item(
+                            &running.id,
+                            running.version,
+                            WorkStatus::Failed,
+                        );
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        let answer = answers.join("\n");
+        let work_item = last_work_item.context("切片计划没有实际执行记录")?;
+        Ok((answer, work_item))
+    }
+
     pub async fn dispatch_proposal(
         &mut self,
         proposal: &ProposalRecord,
@@ -575,11 +732,19 @@ impl<P: ModelProvider> Orchestrator<P> {
 
         let (lane_id, answer, work_item) = match proposal.action {
             ProposalAction::NewLane => {
-                let lane = self.store.create_lane(&discussion.topic)?;
-                let (answer, work_item) = self
-                    .execute_lane(&lane.id, &input, Some(&target), on_event)
-                    .await?;
-                (lane.id, answer, work_item)
+                if self.vertical_slicing {
+                    let plan = self.plan_vertical_slices(&target, on_event).await?;
+                    let (answer, work_item) = self
+                        .execute_vertical_plan(proposal, &target, plan, on_event)
+                        .await?;
+                    (work_item.lane_id.clone(), answer, work_item)
+                } else {
+                    let lane = self.store.create_lane(&discussion.topic)?;
+                    let (answer, work_item) = self
+                        .execute_lane(&lane.id, &input, Some(&target), on_event)
+                        .await?;
+                    (lane.id, answer, work_item)
+                }
             }
             ProposalAction::ContinueLane => {
                 let lane_id = proposal
@@ -1360,6 +1525,42 @@ mod tests {
                     Ok(text_message("已按 Skill 完成审查"))
                 }
                 _ => panic!("Skill 测试不应产生额外模型请求"),
+            }
+        }
+    }
+
+    struct SlicePlanningProvider {
+        calls: usize,
+        executed: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl ModelProvider for SlicePlanningProvider {
+        async fn complete(
+            &mut self,
+            messages: &[Message],
+            _tools: &[ToolDefinition],
+        ) -> anyhow::Result<AssistantMessage> {
+            self.calls += 1;
+            if let Some(content) = messages
+                .last()
+                .and_then(|message| message.content.as_deref())
+                && let Some(title) = content.strip_prefix("当前垂直切片：")
+            {
+                self.executed
+                    .lock()
+                    .expect("记录锁不可用")
+                    .push(title.lines().next().unwrap_or_default().to_owned());
+            }
+            match self.calls {
+                1 => Ok(text_message(
+                    r#"{"action":"new","objective":"实现完整功能"}"#,
+                )),
+                2 => Ok(text_message(
+                    r#"{"slices":[{"id":"a","title":"第一片","value":"最小可用行为","execution_input":"实现第一片","acceptance_criteria":["第一片验证通过"],"dependencies":[]},{"id":"b","title":"第二片","value":"扩展行为","execution_input":"实现第二片","acceptance_criteria":["第二片验证通过"],"dependencies":["a"]}]}"#,
+                )),
+                3 => Ok(text_message("第一片完成")),
+                4 => Ok(text_message("第二片完成")),
+                _ => Err(anyhow::anyhow!("切片测试不应产生额外模型请求")),
             }
         }
     }
@@ -2266,6 +2467,37 @@ mod tests {
         assert_eq!(
             orchestrator.store.work_item_skills(&items[0].id)?,
             vec!["diagnosing-bugs", "tdd"]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn autonomous_vertical_plan_executes_dependency_graph() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = WorkStore::open(&directory.path().join("work.db"))?;
+        let executed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let provider = SlicePlanningProvider {
+            calls: 0,
+            executed: Arc::clone(&executed),
+        };
+        let mut orchestrator = Orchestrator::new(provider, store).with_vertical_slicing(true);
+        orchestrator.handle("实现一个完整功能").await?;
+        let proposal = orchestrator.pending_proposal()?.expect("应创建提案");
+        let result = orchestrator
+            .resolve_pending_proposal(true, &mut |_| {})
+            .await?;
+        assert!(result.answer.contains("第一片完成"));
+        assert!(result.answer.contains("第二片完成"));
+        assert_eq!(
+            executed.lock().expect("记录锁不可用").as_slice(),
+            ["第一片", "第二片"]
+        );
+        let items = orchestrator.store.vertical_slice_items(&proposal.id)?;
+        assert_eq!(items.len(), 2);
+        assert!(
+            items
+                .iter()
+                .all(|item| item.status == WorkStatus::Succeeded)
         );
         Ok(())
     }

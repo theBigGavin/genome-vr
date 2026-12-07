@@ -2241,6 +2241,7 @@ fn stage_label(stage: ExecutionStage) -> &'static str {
         ExecutionStage::Confirming => "确认意图中",
         ExecutionStage::Discussing => "讨论中",
         ExecutionStage::Responding => "准备回答",
+        ExecutionStage::Planning => "垂直切片规划中",
         ExecutionStage::Working => "Lane 执行中",
         ExecutionStage::Verifying => "验收中",
         ExecutionStage::Model => "模型推理中",
