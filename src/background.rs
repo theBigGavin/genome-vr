@@ -367,7 +367,7 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let store = WorkStore::open(&directory.path().join("work.db"))?;
         let mut registry = ToolRegistry::new();
-        registry.register(ReadFileTool)?;
+        registry.register(ReadFileTool::new(std::env::current_dir()?))?;
         let mut orchestrator = Orchestrator::with_tools(
             SlowProvider {
                 replies: Arc::new(Mutex::new(VecDeque::from([
@@ -501,7 +501,7 @@ mod tests {
             ]))),
         };
         let mut registry = ToolRegistry::new();
-        registry.register(ReadFileTool)?;
+        registry.register(ReadFileTool::new(std::env::current_dir()?))?;
         let mut manager =
             BackgroundManager::new(provider, &store, Arc::new(registry)).with_limits(AgentLimits {
                 max_tool_calls: 1,

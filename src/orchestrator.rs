@@ -2025,7 +2025,7 @@ mod tests {
             continue_lane: None,
         };
         let mut registry = ToolRegistry::new();
-        registry.register(ReadFileTool)?;
+        registry.register(ReadFileTool::new(std::env::current_dir()?))?;
         let mut orchestrator = Orchestrator::with_tools(provider, store, Arc::new(registry));
 
         let result = propose_and_confirm(&mut orchestrator, "读取 Cargo.toml 并总结").await?;
@@ -2294,7 +2294,7 @@ mod tests {
             ]),
         };
         let mut registry = ToolRegistry::new();
-        registry.register(ReadFileTool)?;
+        registry.register(ReadFileTool::new(std::env::current_dir()?))?;
         let mut orchestrator = Orchestrator::with_tools(provider, store, Arc::new(registry));
         let mut output = String::new();
 
@@ -2433,7 +2433,7 @@ mod tests {
             ]),
         };
         let mut registry = ToolRegistry::new();
-        registry.register(ReadFileTool)?;
+        registry.register(ReadFileTool::new(std::env::current_dir()?))?;
         let limits = AgentLimits {
             max_tool_calls: 1,
             ..AgentLimits::default()

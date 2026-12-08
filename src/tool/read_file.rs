@@ -1,4 +1,7 @@
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context, bail};
 use serde::Deserialize;
@@ -12,7 +15,15 @@ struct ReadFileArgs {
     path: String,
 }
 
-pub struct ReadFileTool;
+pub struct ReadFileTool {
+    root: PathBuf,
+}
+
+impl ReadFileTool {
+    pub fn new(root: PathBuf) -> Self {
+        Self { root }
+    }
+}
 
 impl Tool for ReadFileTool {
     fn name(&self) -> &'static str {
@@ -38,17 +49,8 @@ impl Tool for ReadFileTool {
     }
 
     fn execute(&self, arguments: &str) -> anyhow::Result<String> {
-        execute_read_file(arguments)
+        execute_read_file_at(&self.root, arguments)
     }
-}
-
-/// 从进程当前目录执行 read_file。
-///
-/// 智能体运行期间不修改当前目录，避免影响其他并发任务。
-fn execute_read_file(arguments: &str) -> anyhow::Result<String> {
-    let root = std::env::current_dir().context("无法获取当前目录")?;
-
-    execute_read_file_at(&root, arguments)
 }
 
 /// 在指定根目录下执行 read_file。
@@ -96,7 +98,8 @@ mod tests {
         let directory = tempfile::tempdir()?;
         fs::write(directory.path().join("note.txt"), "hello rust")?;
 
-        let content = execute_read_file_at(directory.path(), r#"{"path":"note.txt"}"#)?;
+        let tool = ReadFileTool::new(directory.path().to_path_buf());
+        let content = tool.execute(r#"{"path":"note.txt"}"#)?;
 
         assert_eq!(content, "hello rust");
         Ok(())

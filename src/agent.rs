@@ -501,7 +501,7 @@ mod tests {
             Message::text("user", "请读取 Cargo.toml"),
         ];
         let mut registry = ToolRegistry::new();
-        registry.register(ReadFileTool)?;
+        registry.register(ReadFileTool::new(std::env::current_dir()?))?;
         let tools = Arc::new(registry);
 
         let answer = run_agent(&mut provider, &mut messages, &tools).await?;
@@ -567,7 +567,7 @@ mod tests {
             Message::text("user", "请读取 Cargo.toml"),
         ];
         let mut registry = ToolRegistry::new();
-        registry.register(ReadFileTool)?;
+        registry.register(ReadFileTool::new(std::env::current_dir()?))?;
         let tools = Arc::new(registry);
         let mut events = Vec::new();
 

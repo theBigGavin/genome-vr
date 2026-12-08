@@ -24,13 +24,15 @@ struct SearchTextArgs {
 /// 使用系统 ripgrep 的受控文本搜索工具。
 pub struct SearchTextTool {
     program: PathBuf,
+    root: PathBuf,
 }
 
 impl SearchTextTool {
     /// 探测 rg 是否存在且能正常运行；调用方决定缺失时是否禁用工具。
-    pub fn detect() -> anyhow::Result<Self> {
+    pub fn detect(root: PathBuf) -> anyhow::Result<Self> {
         let tool = Self {
             program: PathBuf::from("rg"),
+            root,
         };
 
         let mut command = Command::new(&tool.program);
@@ -105,8 +107,7 @@ impl Tool for SearchTextTool {
 
         let max_results = args.max_results.unwrap_or(100).clamp(1, MAX_RESULTS);
         let requested_path = args.path.as_deref().unwrap_or(".");
-        let root = std::env::current_dir().context("无法获取当前目录")?;
-        let path = resolve_existing(&root, requested_path)?;
+        let path = resolve_existing(&self.root, requested_path)?;
 
         debug!(
             query_chars = args.query.chars().count(),
@@ -178,6 +179,7 @@ mod tests {
     fn rejects_empty_query_before_starting_a_process() {
         let tool = SearchTextTool {
             program: PathBuf::from("rg"),
+            root: PathBuf::from("."),
         };
 
         let error = tool.execute(r#"{"query":""}"#).unwrap_err();
@@ -189,6 +191,7 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let tool = SearchTextTool {
             program: directory.path().join("definitely-missing-rg"),
+            root: directory.path().to_path_buf(),
         };
 
         let error = tool

@@ -1,4 +1,7 @@
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context, bail};
 use serde::Deserialize;
@@ -14,7 +17,15 @@ struct ListDirArgs {
 }
 
 /// 有界、只读的目录列举工具。
-pub struct ListDirTool;
+pub struct ListDirTool {
+    root: PathBuf,
+}
+
+impl ListDirTool {
+    pub fn new(root: PathBuf) -> Self {
+        Self { root }
+    }
+}
 
 impl Tool for ListDirTool {
     fn name(&self) -> &'static str {
@@ -40,9 +51,7 @@ impl Tool for ListDirTool {
     }
 
     fn execute(&self, arguments: &str) -> anyhow::Result<String> {
-        let root = std::env::current_dir().context("无法获取当前目录")?;
-
-        execute_list_dir_at(&root, arguments)
+        execute_list_dir_at(&self.root, arguments)
     }
 }
 
@@ -132,7 +141,8 @@ mod tests {
         fs::write(directory.path().join("a.txt"), "a")?;
         fs::create_dir(directory.path().join("src"))?;
 
-        let output = execute_list_dir_at(directory.path(), r#"{"path":"."}"#)?;
+        let tool = ListDirTool::new(directory.path().to_path_buf());
+        let output = tool.execute(r#"{"path":"."}"#)?;
 
         let lines: Vec<&str> = output.lines().collect();
 

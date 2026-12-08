@@ -52,8 +52,12 @@ impl ToolProvider for BuiltinToolProvider {
         let mut loaded = Vec::new();
         for name in &self.config.builtin {
             match name.as_str() {
-                "read_file" => loaded.push(LoadedTool::new(ReadFileTool)),
-                "list_dir" => loaded.push(LoadedTool::new(ListDirTool)),
+                "read_file" => loaded.push(LoadedTool::new(ReadFileTool::new(
+                    self.project_root.clone(),
+                ))),
+                "list_dir" => {
+                    loaded.push(LoadedTool::new(ListDirTool::new(self.project_root.clone())))
+                }
                 "write_file" => loaded.push(LoadedTool::new(WriteFileTool::new(
                     self.project_root.clone(),
                     Arc::clone(&self.write_approver),
@@ -66,7 +70,7 @@ impl ToolProvider for BuiltinToolProvider {
                     self.project_root.clone(),
                     Arc::clone(&self.command_approver),
                 ))),
-                "search_text" => match SearchTextTool::detect() {
+                "search_text" => match SearchTextTool::detect(self.project_root.clone()) {
                     Ok(search) => loaded.push(LoadedTool::new(search)),
                     Err(error) => {
                         warn!(error = %format!("{error:#}"), "rg 不可用，search_text 未加载");

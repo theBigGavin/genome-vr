@@ -395,11 +395,14 @@ mod tests {
     #[tokio::test]
     async fn provider_loading_is_atomic_on_duplicate_names() -> anyhow::Result<()> {
         let mut registry = ToolRegistry::new();
-        registry.register(ReadFileTool)?;
+        registry.register(ReadFileTool::new(std::env::current_dir()?))?;
 
         let mut provider = StaticProvider::new(
             "test",
-            vec![LoadedTool::new(ReadFileTool), LoadedTool::new(ListDirTool)],
+            vec![
+                LoadedTool::new(ReadFileTool::new(std::env::current_dir()?)),
+                LoadedTool::new(ListDirTool::new(std::env::current_dir()?)),
+            ],
         );
         let error = registry.load_from(&mut provider).await.unwrap_err();
         assert!(error.to_string().contains("重复工具"));
@@ -414,13 +417,13 @@ mod tests {
         registry
             .load_from(&mut StaticProvider::new(
                 "alpha",
-                vec![LoadedTool::new(ReadFileTool)],
+                vec![LoadedTool::new(ReadFileTool::new(std::env::current_dir()?))],
             ))
             .await?;
         registry
             .load_from(&mut StaticProvider::new(
                 "beta",
-                vec![LoadedTool::new(ListDirTool)],
+                vec![LoadedTool::new(ListDirTool::new(std::env::current_dir()?))],
             ))
             .await?;
 
@@ -440,7 +443,7 @@ mod tests {
         let error = registry
             .reload_from(&mut StaticProvider::new(
                 "alpha",
-                vec![LoadedTool::new(ListDirTool)],
+                vec![LoadedTool::new(ListDirTool::new(std::env::current_dir()?))],
             ))
             .await
             .unwrap_err();
