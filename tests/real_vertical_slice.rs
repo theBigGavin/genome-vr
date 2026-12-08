@@ -113,7 +113,181 @@ mod tests {
     );
 
     let messages = orchestrator.store().lane_messages(&lane_id)?;
-    let has_real_test_success = messages.iter().enumerate().any(|(index, message)| {
+    anyhow::ensure!(
+        has_real_test_success(&messages),
+        "Lane 中没有真实测试成功证据"
+    );
+
+    let source = fs::read_to_string(root.join("src/lib.rs"))?;
+    anyhow::ensure!(source.contains("left + right"), "add 实现没有被正确修复");
+    anyhow::ensure!(
+        source.contains("assert_eq!(add(2, 3), 5);"),
+        "原有验收测试被改动"
+    );
+    let final_test = Command::new("cargo")
+        .arg("test")
+        .current_dir(&root)
+        .output()?;
+    anyhow::ensure!(final_test.status.success(), "宿主独立复验仍然失败");
+
+    println!("真实垂直切片验收通过：\n{}", result.answer);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "需要 config.toml 中的真实模型服务，并会产生多轮 API 调用"]
+async fn real_failure_resumes_same_slice_after_restart() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    fs::create_dir(root.join("src"))?;
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"real-recovery-fixture\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )?;
+    fs::write(
+        root.join("src/lib.rs"),
+        r#"pub fn add(left: i64, right: i64) -> i64 {
+    left - right
+}
+
+#[cfg(test)]
+mod tests {
+    use super::add;
+
+    #[test]
+    fn adds_two_numbers() {
+        assert_eq!(add(2, 3), 5);
+    }
+}
+"#,
+    )?;
+
+    let config = Config::load("config.toml")?;
+    let approval = Arc::new(FixtureApproval { root: root.clone() });
+    let tools = Arc::new(ToolRegistry::new());
+    let mut builtin = BuiltinToolProvider::new(
+        root.clone(),
+        approval.clone(),
+        approval,
+        config.tools.clone(),
+    );
+    tools.load_from(&mut builtin).await?;
+
+    let mut failure_config = config.clone();
+    failure_config.max_steps = 1;
+    let failure_provider = HttpProvider::new(
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(60))
+            .build()?,
+        failure_config,
+    );
+    let failure_limits = failure_provider.agent_limits();
+    let failure_store = WorkStore::open(&root.join("work.db"))?;
+    let mut failing = Orchestrator::with_limits(
+        failure_provider,
+        failure_store,
+        Arc::clone(&tools),
+        failure_limits,
+    )
+    .with_project_root(root.clone())
+    .with_vertical_slicing(true);
+    failing
+        .handle(
+            "修复 src/lib.rs 中 add 的实现缺陷。先读取文件并运行 cargo test 复现，\
+             只做最小修复，保留原测试，最后重新运行 cargo test 验证。",
+        )
+        .await?;
+    let original = failing
+        .pending_proposal()?
+        .context("失败演练没有创建原提案")?;
+    let error = failing
+        .resolve_pending_proposal(true, &mut |_| {})
+        .await
+        .expect_err("max_steps=1 应让切片真实失败");
+    println!("第一轮按预期失败：{error:#}");
+
+    let original_slices = failing.store().vertical_slice_items(&original.id)?;
+    anyhow::ensure!(original_slices.len() == 1, "失败演练应只有一个切片");
+    anyhow::ensure!(original_slices[0].status == WorkStatus::Failed);
+    let original_slice_id = original_slices[0].id.clone();
+    let lane_id = original_slices[0].lane_id.clone();
+    let history_before = failing.store().lane_messages(&lane_id)?.len();
+    let failed_turns = failing
+        .store()
+        .lane_work_items(&lane_id)?
+        .into_iter()
+        .filter(|item| item.kind == "agent_turn" && item.status == WorkStatus::Failed)
+        .count();
+    anyhow::ensure!(failed_turns == 2, "有界修复应留下两次失败工作单");
+    drop(failing);
+
+    // 模拟进程重启：重新打开同一数据库，并把执行限额恢复正常。
+    let mut restored_store = WorkStore::open(&root.join("work.db"))?;
+    let recovery = restored_store.recover_interrupted_work(chrono::Utc::now())?;
+    anyhow::ensure!(recovery.reopened_proposals == 1, "启动恢复没有重开原提案");
+    let provider = HttpProvider::new(
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(60))
+            .build()?,
+        config,
+    );
+    let limits = provider.agent_limits();
+    let mut restored = Orchestrator::with_limits(provider, restored_store, tools, limits)
+        .with_project_root(root.clone())
+        .with_vertical_slicing(true);
+    let continuation = restored
+        .pending_proposal()?
+        .context("启动后没有待确认恢复提案")?;
+    anyhow::ensure!(continuation.id == original.id, "恢复时不应创建新计划");
+    anyhow::ensure!(
+        continuation.target_lane_id.as_deref() == Some(lane_id.as_str()),
+        "恢复提案没有指向原 Lane"
+    );
+    let result = restored
+        .resolve_pending_proposal(true, &mut |_| {})
+        .await
+        .context("真实模型未能从失败切片恢复")?;
+
+    anyhow::ensure!(result.lane_id.as_deref() == Some(lane_id.as_str()));
+    anyhow::ensure!(
+        restored.store().list_lanes()?.len() == 1,
+        "恢复创建了新 Lane"
+    );
+    let recovered = restored.store().vertical_slice_items(&original.id)?;
+    anyhow::ensure!(recovered.len() == 1 && recovered[0].id == original_slice_id);
+    anyhow::ensure!(recovered[0].status == WorkStatus::Succeeded);
+    anyhow::ensure!(recovered[0].attempt == 2, "没有在原工作单上增加尝试次数");
+    let messages = restored.store().lane_messages(&lane_id)?;
+    anyhow::ensure!(messages.len() > history_before, "恢复没有续写原 Lane 历史");
+    anyhow::ensure!(
+        messages.iter().any(|message| {
+            message
+                .content
+                .as_deref()
+                .is_some_and(|content| content.contains("宿主失败记录"))
+        }),
+        "原失败现场没有保留"
+    );
+    anyhow::ensure!(
+        has_real_test_success(&messages),
+        "恢复后没有真实测试成功证据"
+    );
+
+    let source = fs::read_to_string(root.join("src/lib.rs"))?;
+    anyhow::ensure!(source.contains("left + right"), "恢复后仍未正确修复 add");
+    anyhow::ensure!(source.contains("assert_eq!(add(2, 3), 5);"), "原测试被改动");
+    let final_test = Command::new("cargo")
+        .arg("test")
+        .current_dir(&root)
+        .output()?;
+    anyhow::ensure!(final_test.status.success(), "宿主独立复验仍然失败");
+
+    println!("真实失败恢复验收通过：\n{}", result.answer);
+    Ok(())
+}
+
+fn has_real_test_success(messages: &[genome_vr::model::Message]) -> bool {
+    messages.iter().enumerate().any(|(index, message)| {
         message.tool_calls.as_ref().is_some_and(|calls| {
             calls.iter().any(|call| {
                 if call.function.name != "run_command"
@@ -131,21 +305,5 @@ mod tests {
                 })
             })
         })
-    });
-    anyhow::ensure!(has_real_test_success, "Lane 中没有真实测试成功证据");
-
-    let source = fs::read_to_string(root.join("src/lib.rs"))?;
-    anyhow::ensure!(source.contains("left + right"), "add 实现没有被正确修复");
-    anyhow::ensure!(
-        source.contains("assert_eq!(add(2, 3), 5);"),
-        "原有验收测试被改动"
-    );
-    let final_test = Command::new("cargo")
-        .arg("test")
-        .current_dir(&root)
-        .output()?;
-    anyhow::ensure!(final_test.status.success(), "宿主独立复验仍然失败");
-
-    println!("真实垂直切片验收通过：\n{}", result.answer);
-    Ok(())
+    })
 }
