@@ -729,7 +729,6 @@ impl<P: ModelProvider> Orchestrator<P> {
         on_event: &mut dyn FnMut(StreamEvent),
     ) -> anyhow::Result<(String, WorkItem)> {
         let mut work_item_by_slice = std::collections::BTreeMap::new();
-        let mut lane_by_work_item = std::collections::BTreeMap::new();
         for contract in plan.slices() {
             let lane = self
                 .store
@@ -738,7 +737,6 @@ impl<P: ModelProvider> Orchestrator<P> {
                 .store
                 .create_vertical_slice(&proposal.id, &lane.id, contract)?;
             work_item_by_slice.insert(contract.id.clone(), item.id.clone());
-            lane_by_work_item.insert(item.id.clone(), lane.id);
         }
         for contract in plan.slices() {
             let item_id = work_item_by_slice[&contract.id].clone();
@@ -748,10 +746,79 @@ impl<P: ModelProvider> Orchestrator<P> {
             }
         }
 
+        self.run_vertical_plan(&proposal.id, target, &[], on_event)
+            .await
+    }
+
+    async fn resume_vertical_plan(
+        &mut self,
+        continuation_target: &ProposalTarget,
+        lane_id: &str,
+        on_event: &mut dyn FnMut(StreamEvent),
+    ) -> anyhow::Result<Option<(String, WorkItem)>> {
+        let Some((plan_id, recovered_slice_ids)) =
+            self.store.retry_vertical_plan_for_lane(lane_id)?
+        else {
+            return Ok(None);
+        };
+        let original_target = self.store.proposal_target(&plan_id)?;
+        let target = ProposalTarget {
+            proposal_id: continuation_target.proposal_id.clone(),
+            version: continuation_target.version,
+            objective: original_target.objective,
+            execution_input: format!(
+                "{}\n\n恢复时用户补充：\n{}",
+                original_target.execution_input, continuation_target.execution_input
+            ),
+            content_hash: continuation_target.content_hash.clone(),
+            updated_at: continuation_target.updated_at,
+        };
+        let result = self
+            .run_vertical_plan(&plan_id, &target, &recovered_slice_ids, on_event)
+            .await?;
+        Ok(Some(result))
+    }
+
+    fn slice_contract_for_execution(
+        item: &WorkItem,
+        recovered_slice_ids: &[String],
+    ) -> anyhow::Result<SliceContract> {
+        let mut contract: SliceContract = serde_json::from_value(item.input["contract"].clone())?;
+        if recovered_slice_ids.contains(&item.id) {
+            contract.execution_input = format!(
+                "{}\n这是从失败工作单恢复的执行。请利用当前 Lane 已有对话、工具结果和证据，\
+                 先诊断上次失败原因，不要重复已经成功的步骤，也不要另开任务。",
+                contract.execution_input
+            );
+        }
+        Ok(contract)
+    }
+
+    async fn run_vertical_plan(
+        &mut self,
+        plan_id: &str,
+        target: &ProposalTarget,
+        recovered_slice_ids: &[String],
+        on_event: &mut dyn FnMut(StreamEvent),
+    ) -> anyhow::Result<(String, WorkItem)> {
+        let existing = self.store.vertical_slice_items(plan_id)?;
         let mut answers = Vec::new();
+        for item in existing
+            .iter()
+            .filter(|item| item.status == WorkStatus::Succeeded)
+        {
+            let contract = Self::slice_contract_for_execution(item, &[])?;
+            if let Some(answer) = item
+                .result
+                .as_ref()
+                .and_then(|result| result["answer"].as_str())
+            {
+                answers.push(format!("{}：{}", contract.title, answer));
+            }
+        }
         let mut last_work_item = None;
         loop {
-            let items = self.store.vertical_slice_items(&proposal.id)?;
+            let items = self.store.vertical_slice_items(plan_id)?;
             if items
                 .iter()
                 .all(|item| item.status == WorkStatus::Succeeded)
@@ -761,7 +828,7 @@ impl<P: ModelProvider> Orchestrator<P> {
             if let Some(failed) = items.iter().find(|item| item.status == WorkStatus::Failed) {
                 bail!("垂直切片 {} 执行失败；可从失败切片恢复", failed.id);
             }
-            let frontier = self.store.vertical_slice_frontier(&proposal.id)?;
+            let frontier = self.store.vertical_slice_frontier(plan_id)?;
             if frontier.is_empty() {
                 bail!("切片 DAG 没有可执行 frontier，但仍有未完成切片");
             }
@@ -771,15 +838,15 @@ impl<P: ModelProvider> Orchestrator<P> {
             {
                 let mut batch = Vec::new();
                 for pending in frontier {
-                    let contract: SliceContract =
-                        serde_json::from_value(pending.input["contract"].clone())?;
+                    let contract =
+                        Self::slice_contract_for_execution(&pending, recovered_slice_ids)?;
                     let running = self.store.start_work_item_by_id(&pending.id)?;
                     batch.push((contract, running));
                 }
                 let requests = batch
                     .iter()
                     .map(|(contract, running)| ParallelLaneRequest {
-                        lane_id: lane_by_work_item[&running.id].clone(),
+                        lane_id: running.lane_id.clone(),
                         contract: contract.clone(),
                         target: target.clone(),
                     })
@@ -819,9 +886,8 @@ impl<P: ModelProvider> Orchestrator<P> {
                 continue;
             }
             for running in frontier {
-                let lane_id = lane_by_work_item[&running.id].clone();
-                let contract: SliceContract =
-                    serde_json::from_value(running.input["contract"].clone())?;
+                let lane_id = running.lane_id.clone();
+                let contract = Self::slice_contract_for_execution(&running, recovered_slice_ids)?;
                 let running = self.store.start_work_item_by_id(&running.id)?;
                 let execution = self
                     .execute_slice_with_repair(&lane_id, &contract, Some(target), on_event)
@@ -887,10 +953,18 @@ impl<P: ModelProvider> Orchestrator<P> {
                     .target_lane_id
                     .clone()
                     .context("继续提案缺少目标 Lane")?;
-                let (answer, work_item) = self
-                    .execute_lane(&lane_id, &input, Some(&target), on_event)
-                    .await?;
-                (lane_id, answer, work_item)
+                if let Some((answer, work_item)) = self
+                    .resume_vertical_plan(&target, &lane_id, on_event)
+                    .await?
+                {
+                    let result_lane_id = work_item.lane_id.clone();
+                    (result_lane_id, answer, work_item)
+                } else {
+                    let (answer, work_item) = self
+                        .execute_lane(&lane_id, &input, Some(&target), on_event)
+                        .await?;
+                    (lane_id, answer, work_item)
+                }
             }
         };
 
@@ -1749,6 +1823,77 @@ mod tests {
                 }
                 _ => Err(anyhow::anyhow!("并行测试不应产生额外模型请求")),
             }
+        }
+    }
+
+    #[derive(Default)]
+    struct ParallelRecoveryState {
+        second_calls: usize,
+        executed: Vec<String>,
+    }
+
+    #[derive(Clone)]
+    struct ParallelRecoveryProvider {
+        state: Arc<std::sync::Mutex<ParallelRecoveryState>>,
+        worker_calls: Arc<AtomicUsize>,
+        barrier: Arc<std::sync::Barrier>,
+    }
+
+    impl ModelProvider for ParallelRecoveryProvider {
+        async fn complete(
+            &mut self,
+            messages: &[Message],
+            _tools: &[ToolDefinition],
+        ) -> anyhow::Result<AssistantMessage> {
+            let system = messages
+                .first()
+                .and_then(|message| message.content.as_deref())
+                .unwrap_or_default();
+            if system.contains("内部路由器") {
+                return Ok(text_message(
+                    r#"{"action":"new","objective":"并行恢复功能"}"#,
+                ));
+            }
+            if system.contains("垂直切片规划器") {
+                return Ok(text_message(
+                    r#"{"slices":[{"id":"a","title":"并行成功片","value":"独立行为 A","execution_input":"实现 A","acceptance_criteria":["功能可用"],"dependencies":[]},{"id":"b","title":"并行失败片","value":"独立行为 B","execution_input":"实现 B","acceptance_criteria":["功能可用"],"dependencies":[]}]}"#,
+                ));
+            }
+
+            let content = messages
+                .last()
+                .and_then(|message| message.content.as_deref())
+                .unwrap_or_default();
+            let second = content.contains("并行失败片");
+            let second_call = {
+                let mut state = self.state.lock().expect("恢复测试状态锁不可用");
+                state.executed.push(if second {
+                    "第二片".to_owned()
+                } else {
+                    "第一片".to_owned()
+                });
+                if second {
+                    state.second_calls += 1;
+                    Some(state.second_calls)
+                } else {
+                    None
+                }
+            };
+            let worker_call = self
+                .worker_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            if worker_call <= 2 {
+                self.barrier.wait();
+            }
+            if let Some(second_call) = second_call {
+                if second_call <= 2 {
+                    return Err(anyhow::anyhow!("并行第二片第 {second_call} 次失败"));
+                }
+                assert!(content.contains("从失败工作单恢复"));
+                return Ok(text_message("并行第二片恢复完成"));
+            }
+            Ok(text_message("并行第一片完成"))
         }
     }
 
@@ -2702,6 +2847,99 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_vertical_plan_resumes_original_dag_without_new_lanes() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = WorkStore::open(&directory.path().join("work.db"))?;
+        let provider = FallibleProvider {
+            replies: VecDeque::from([
+                Ok(text_message(
+                    r#"{"action":"new","objective":"实现完整功能"}"#,
+                )),
+                Ok(text_message(
+                    r#"{"slices":[{"id":"a","title":"第一片","value":"最小行为","execution_input":"实现第一片","acceptance_criteria":["功能可用"],"dependencies":[]},{"id":"b","title":"第二片","value":"恢复行为","execution_input":"实现第二片","acceptance_criteria":["功能可用"],"dependencies":["a"]},{"id":"c","title":"第三片","value":"后续行为","execution_input":"实现第三片","acceptance_criteria":["功能可用"],"dependencies":["b"]}]}"#,
+                )),
+                Ok(text_message("第一片完成")),
+                Err(anyhow::anyhow!("第二片第一次失败")),
+                Err(anyhow::anyhow!("第二片第二次失败")),
+                Ok(text_message("第二片从失败处恢复")),
+                Ok(text_message("第三片按依赖继续完成")),
+            ]),
+        };
+        let mut orchestrator = Orchestrator::new(provider, store).with_vertical_slicing(true);
+        orchestrator.handle("实现完整功能").await?;
+        let original = orchestrator.pending_proposal()?.expect("应创建原提案");
+        let error = orchestrator
+            .resolve_pending_proposal(true, &mut |_| {})
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("第二片第二次失败"));
+
+        let lanes_before = orchestrator.store.list_lanes()?;
+        let items_before = orchestrator.store.vertical_slice_items(&original.id)?;
+        assert_eq!(lanes_before.len(), 3);
+        assert_eq!(items_before[0].status, WorkStatus::Succeeded);
+        assert_eq!(items_before[1].status, WorkStatus::Failed);
+        assert_eq!(items_before[2].status, WorkStatus::Pending);
+        let original_ids = items_before
+            .iter()
+            .map(|item| item.id.clone())
+            .collect::<Vec<_>>();
+
+        let recovery = orchestrator
+            .store
+            .recover_interrupted_work(chrono::Utc::now())?;
+        assert_eq!(recovery.reopened_proposals, 1);
+        assert_eq!(
+            recovery.cancelled_work_items, 1,
+            "未开始切片应保留为可恢复取消状态"
+        );
+        let continuation = orchestrator
+            .pending_proposal()?
+            .expect("启动恢复应重开原提案");
+        assert_eq!(continuation.id, original.id, "不应创建新的计划提案");
+        assert!(matches!(continuation.action, ProposalAction::ContinueLane));
+        assert_eq!(
+            continuation.target_lane_id.as_deref(),
+            Some(items_before[1].lane_id.as_str())
+        );
+        let result = orchestrator
+            .resolve_pending_proposal(true, &mut |_| {})
+            .await?;
+        assert!(result.answer.contains("第一片完成"));
+        assert!(result.answer.contains("第二片从失败处恢复"));
+        assert!(result.answer.contains("第三片按依赖继续完成"));
+
+        assert_eq!(orchestrator.store.list_lanes()?.len(), 3);
+        let recovered = orchestrator.store.vertical_slice_items(&original.id)?;
+        assert_eq!(
+            recovered
+                .iter()
+                .map(|item| item.id.clone())
+                .collect::<Vec<_>>(),
+            original_ids
+        );
+        assert!(
+            recovered
+                .iter()
+                .all(|item| item.status == WorkStatus::Succeeded)
+        );
+        assert_eq!(recovered[0].attempt, 1, "成功前置切片不应重跑");
+        assert_eq!(recovered[1].attempt, 2, "失败切片应在原工作单上重试");
+        assert_eq!(recovered[2].attempt, 1);
+        let recovered_turns = orchestrator.store.lane_work_items(&recovered[1].lane_id)?;
+        let latest_turn = recovered_turns
+            .iter()
+            .rfind(|item| item.kind == "agent_turn")
+            .expect("应有恢复执行记录");
+        assert!(
+            latest_turn.input["input"]
+                .as_str()
+                .is_some_and(|input| input.contains("从失败工作单恢复"))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn independent_frontier_slices_execute_in_parallel() -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
         let store = WorkStore::open(&directory.path().join("work.db"))?;
@@ -2730,6 +2968,89 @@ mod tests {
             items
                 .iter()
                 .all(|item| item.status == WorkStatus::Succeeded)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn parallel_partial_failure_resumes_only_the_original_failed_slice() -> anyhow::Result<()>
+    {
+        let directory = tempfile::tempdir()?;
+        let store = WorkStore::open(&directory.path().join("work.db"))?;
+        let state = Arc::new(std::sync::Mutex::new(ParallelRecoveryState::default()));
+        let provider = ParallelRecoveryProvider {
+            state: Arc::clone(&state),
+            worker_calls: Arc::new(AtomicUsize::new(0)),
+            barrier: Arc::new(std::sync::Barrier::new(2)),
+        };
+        let mut orchestrator = Orchestrator::new(provider, store).with_vertical_slicing(true);
+        let _events = orchestrator.enable_background();
+        orchestrator.handle("实现并行恢复功能").await?;
+        let original = orchestrator.pending_proposal()?.expect("应创建并行提案");
+        orchestrator
+            .store
+            .confirm_proposal(&original.id, &original.content_hash)?;
+        let error = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            orchestrator.dispatch_proposal(&original, &mut |_| {}),
+        )
+        .await
+        .context("并行恢复测试超时")?
+        .unwrap_err();
+        assert!(error.to_string().contains("并行第二片第 2 次失败"));
+
+        let before = orchestrator.store.vertical_slice_items(&original.id)?;
+        assert_eq!(before[0].status, WorkStatus::Succeeded);
+        assert_eq!(before[1].status, WorkStatus::Failed);
+        let original_ids = before
+            .iter()
+            .map(|item| item.id.clone())
+            .collect::<Vec<_>>();
+        orchestrator.handle("继续").await?;
+        let continuation = orchestrator
+            .pending_proposal()?
+            .expect("应创建并行恢复提案");
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            orchestrator.dispatch_proposal(&continuation, &mut |_| {}),
+        )
+        .await
+        .context("并行失败切片恢复超时")??;
+        assert!(result.answer.contains("并行第一片完成"));
+        assert!(result.answer.contains("并行第二片恢复完成"));
+
+        let recovered = orchestrator.store.vertical_slice_items(&original.id)?;
+        assert_eq!(
+            recovered
+                .iter()
+                .map(|item| item.id.clone())
+                .collect::<Vec<_>>(),
+            original_ids
+        );
+        assert!(
+            recovered
+                .iter()
+                .all(|item| item.status == WorkStatus::Succeeded)
+        );
+        assert_eq!(recovered[0].attempt, 1);
+        assert_eq!(recovered[1].attempt, 2);
+        assert_eq!(orchestrator.store.list_lanes()?.len(), 2);
+        let state = state.lock().expect("恢复测试状态锁不可用");
+        assert_eq!(
+            state
+                .executed
+                .iter()
+                .filter(|title| *title == "第一片")
+                .count(),
+            1
+        );
+        assert_eq!(
+            state
+                .executed
+                .iter()
+                .filter(|title| *title == "第二片")
+                .count(),
+            3
         );
         Ok(())
     }

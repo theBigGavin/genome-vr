@@ -448,6 +448,75 @@ impl WorkStore {
         self.work_item(id)
     }
 
+    /// 按 Lane 找到未完成的原计划，并原子重开其中失败或取消的切片。
+    ///
+    /// 返回计划 ID 和实际重开的工作单 ID；Ready/Pending 切片保持原状，
+    /// 因而进程在重开后崩溃也可以继续同一 DAG。
+    pub fn retry_vertical_plan_for_lane(
+        &mut self,
+        lane_id: &str,
+    ) -> anyhow::Result<Option<(String, Vec<String>)>> {
+        let transaction = self.transaction_with_immediate()?;
+        let plan_id = transaction
+            .query_row(
+                "SELECT json_extract(input_json, '$.plan_id') FROM work_items
+                 WHERE lane_id = ?1 AND kind = 'vertical_slice'
+                   AND status IN ('pending', 'ready', 'failed', 'cancelled')
+                 ORDER BY updated_at DESC LIMIT 1",
+                [lane_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        let Some(plan_id) = plan_id else {
+            return Ok(None);
+        };
+
+        let ids = transaction
+            .prepare(
+                "SELECT id FROM work_items
+                 WHERE kind = 'vertical_slice' AND json_extract(input_json, '$.plan_id') = ?1
+                 ORDER BY created_at",
+            )?
+            .query_map([&plan_id], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut items = Vec::with_capacity(ids.len());
+        for id in &ids {
+            let item = query_work_item(&transaction, id)?
+                .with_context(|| format!("原计划工作单不存在：{id}"))?;
+            items.push(item);
+        }
+        if items
+            .iter()
+            .any(|item| item.kind == "vertical_slice" && item.status == WorkStatus::Running)
+        {
+            bail!("原计划仍有运行中的切片，不能并发恢复");
+        }
+        let retry_ids = items
+            .iter()
+            .filter(|item| matches!(item.status, WorkStatus::Failed | WorkStatus::Cancelled))
+            .map(|item| item.id.clone())
+            .collect::<Vec<_>>();
+        let changed = transaction.execute(
+            "UPDATE work_items
+             SET status = 'ready', assigned_worker = NULL, lease_expires_at = NULL,
+                 version = version + 1, updated_at = ?2
+             WHERE kind = 'vertical_slice' AND json_extract(input_json, '$.plan_id') = ?1
+               AND status IN ('failed', 'cancelled')",
+            params![plan_id, Utc::now().to_rfc3339()],
+        )?;
+        if changed != retry_ids.len() {
+            bail!("原计划切片恢复数量发生变化，请重新读取状态");
+        }
+        transaction.commit()?;
+        debug!(
+            plan_id,
+            lane_id,
+            retry_count = retry_ids.len(),
+            "原垂直切片 DAG 已恢复"
+        );
+        Ok(Some((plan_id, retry_ids)))
+    }
+
     pub fn transition_work_item(
         &self,
         id: &str,
@@ -844,6 +913,20 @@ impl WorkStore {
                 .collect::<rusqlite::Result<Vec<_>>>()?
         };
         for (proposal_id, discussion_id, topic, action, target_lane_id) in accepted {
+            // 垂直切片 Lane 的 objective 带有切片标题，不能靠讨论主题反查。
+            // plan_id 就是原提案 ID，是重启后恢复原 DAG 的稳定关联。
+            let vertical_lane = transaction
+                .query_row(
+                    "SELECT lane_id FROM work_items
+                     WHERE kind = 'vertical_slice' AND json_extract(input_json, '$.plan_id') = ?1
+                     ORDER BY CASE status
+                         WHEN 'failed' THEN 0 WHEN 'cancelled' THEN 1
+                         WHEN 'ready' THEN 2 WHEN 'pending' THEN 3 ELSE 4 END,
+                         updated_at DESC LIMIT 1",
+                    [&proposal_id],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?;
             let matching_lanes = {
                 let mut statement =
                     transaction.prepare("SELECT id FROM lanes WHERE objective = ?1")?;
@@ -851,7 +934,7 @@ impl WorkStore {
                     .query_map([&topic], |row| row.get::<_, String>(0))?
                     .collect::<rusqlite::Result<Vec<_>>>()?
             };
-            if matching_lanes.len() > 1 {
+            if vertical_lane.is_none() && matching_lanes.len() > 1 {
                 transaction.execute(
                     "UPDATE proposals SET status = 'expired', expires_at = ?2 WHERE id = ?1",
                     params![proposal_id, timestamp],
@@ -859,7 +942,9 @@ impl WorkStore {
                 report.expired_proposals += 1;
                 continue;
             }
-            let target = matching_lanes.first().cloned().or(target_lane_id);
+            let target = vertical_lane
+                .or_else(|| matching_lanes.first().cloned())
+                .or(target_lane_id);
             let latest_status = if let Some(lane_id) = &target {
                 transaction
                     .query_row(
