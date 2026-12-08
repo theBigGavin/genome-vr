@@ -16,6 +16,7 @@ use crate::{
     model::{ExecutionReport, ModelProvider, StreamEvent},
     orchestrator::{Orchestrator, OrchestratorResult},
     skill::SkillRegistry,
+    slice::SliceContract,
     tool::ToolRegistry,
     work::{WorkItem, WorkStore},
 };
@@ -36,7 +37,7 @@ pub enum BackgroundEvent {
 
 pub struct ParallelLaneRequest {
     pub lane_id: String,
-    pub input: String,
+    pub contract: SliceContract,
     pub target: ProposalTarget,
 }
 
@@ -163,9 +164,9 @@ impl<P: ModelProvider + Clone + Send + 'static> BackgroundManager<P> {
                                 orchestrator = orchestrator.with_project_root(root);
                             }
                             orchestrator
-                                .execute_lane(
+                                .execute_slice_with_repair(
                                     &request.lane_id,
-                                    &request.input,
+                                    &request.contract,
                                     Some(&request.target),
                                     &mut |_| {},
                                 )

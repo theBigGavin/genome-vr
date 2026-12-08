@@ -632,6 +632,95 @@ impl<P: ModelProvider> Orchestrator<P> {
         }
     }
 
+    fn slice_validation_failure(
+        &self,
+        contract: &SliceContract,
+        work_item: &WorkItem,
+    ) -> anyhow::Result<Option<String>> {
+        let requires_test = contract.test_seam.is_some()
+            || contract
+                .acceptance_criteria
+                .iter()
+                .any(|criterion| criterion.contains("测试"));
+        if !requires_test {
+            return Ok(None);
+        }
+        let messages = self.store.lane_messages(&work_item.lane_id)?;
+        for (index, message) in messages.iter().enumerate() {
+            let Some(calls) = &message.tool_calls else {
+                continue;
+            };
+            for call in calls {
+                if call.function.name != "run_command"
+                    || !call.function.arguments.to_lowercase().contains("\"test\"")
+                {
+                    continue;
+                }
+                let succeeded = messages[index + 1..]
+                    .iter()
+                    .find(|candidate| {
+                        candidate.role == "tool"
+                            && candidate.tool_call_id.as_deref() == Some(call.id.as_str())
+                    })
+                    .and_then(|message| message.content.as_deref())
+                    .is_some_and(|output| output.contains("exit status: 0"));
+                if succeeded {
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(Some(format!(
+            "切片 {} 缺少真实测试成功证据；请运行声明的测试并修复失败，不得仅声称已经验证",
+            contract.title
+        )))
+    }
+
+    pub(crate) async fn execute_slice_with_repair(
+        &mut self,
+        lane_id: &str,
+        contract: &SliceContract,
+        target: Option<&ProposalTarget>,
+        on_event: &mut dyn FnMut(StreamEvent),
+    ) -> anyhow::Result<(String, WorkItem)> {
+        const MAX_ATTEMPTS: usize = 2;
+        let mut feedback = None;
+        for attempt in 1..=MAX_ATTEMPTS {
+            let input = if let Some(feedback) = &feedback {
+                format!(
+                    "{}\n上一轮验收或执行未通过：{}\n请诊断根因、最小修复并重新验证。",
+                    contract.execution_prompt(
+                        target
+                            .map(|target| target.objective.as_str())
+                            .unwrap_or("当前工程目标")
+                    ),
+                    feedback
+                )
+            } else {
+                contract.execution_prompt(
+                    target
+                        .map(|target| target.objective.as_str())
+                        .unwrap_or("当前工程目标"),
+                )
+            };
+            let execution = self.execute_lane(lane_id, &input, target, on_event).await;
+            match execution {
+                Ok((answer, work_item)) => {
+                    let failure = self.slice_validation_failure(contract, &work_item)?;
+                    match failure {
+                        None => return Ok((answer, work_item)),
+                        Some(failure) if attempt < MAX_ATTEMPTS => feedback = Some(failure),
+                        Some(failure) => return Err(anyhow::anyhow!(failure)),
+                    }
+                }
+                Err(error) if attempt < MAX_ATTEMPTS => {
+                    feedback = Some(format!("{error:#}"));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        unreachable!("切片修复循环最多执行 MAX_ATTEMPTS 次")
+    }
+
     async fn execute_vertical_plan(
         &mut self,
         proposal: &ProposalRecord,
@@ -691,7 +780,7 @@ impl<P: ModelProvider> Orchestrator<P> {
                     .iter()
                     .map(|(contract, running)| ParallelLaneRequest {
                         lane_id: lane_by_work_item[&running.id].clone(),
-                        input: contract.execution_prompt(&target.objective),
+                        contract: contract.clone(),
                         target: target.clone(),
                     })
                     .collect::<Vec<_>>();
@@ -735,12 +824,7 @@ impl<P: ModelProvider> Orchestrator<P> {
                     serde_json::from_value(running.input["contract"].clone())?;
                 let running = self.store.start_work_item_by_id(&running.id)?;
                 let execution = self
-                    .execute_lane(
-                        &lane_id,
-                        &contract.execution_prompt(&target.objective),
-                        Some(target),
-                        on_event,
-                    )
+                    .execute_slice_with_repair(&lane_id, &contract, Some(target), on_event)
                     .await;
                 match execution {
                     Ok((answer, agent_work_item)) => {
@@ -1438,11 +1522,24 @@ mod tests {
 
     use crate::{
         model::{AssistantMessage, FunctionCall, ToolCall, ToolDefinition},
-        tool::{LoadSkillTool, ReadFileTool},
+        tool::{CommandApprover, LoadSkillTool, ReadFileTool, RunCommandTool},
         work::WorkStatus,
     };
 
     use super::*;
+
+    struct AllowCommands;
+
+    impl CommandApprover for AllowCommands {
+        fn approve(
+            &self,
+            _program: &str,
+            _args: &[String],
+            _working_dir: &std::path::Path,
+        ) -> bool {
+            true
+        }
+    }
 
     struct ScriptedProvider {
         replies: VecDeque<AssistantMessage>,
@@ -1769,6 +1866,18 @@ mod tests {
         AssistantMessage {
             content: Some(text.to_owned()),
             tool_calls: None,
+        }
+    }
+
+    fn gate_contract() -> SliceContract {
+        SliceContract {
+            id: "gate".to_owned(),
+            title: "真实功能".to_owned(),
+            value: "可验证功能".to_owned(),
+            execution_input: "实现并测试".to_owned(),
+            acceptance_criteria: vec!["测试通过".to_owned()],
+            test_seam: Some("cargo test".to_owned()),
+            dependencies: Vec::new(),
         }
     }
 
@@ -2622,6 +2731,80 @@ mod tests {
                 .iter()
                 .all(|item| item.status == WorkStatus::Succeeded)
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn slice_gate_repairs_until_real_test_evidence_exists() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        std::fs::create_dir(directory.path().join("src"))?;
+        std::fs::write(
+            directory.path().join("Cargo.toml"),
+            "[package]\nname = \"gate-fixture\"\nversion = \"0.1.0\"\nedition = \"2024\"",
+        )?;
+        std::fs::write(
+            directory.path().join("src/lib.rs"),
+            "#[cfg(test)] mod tests { #[test] fn passes() {} }",
+        )?;
+        let provider = FallibleProvider {
+            replies: VecDeque::from([
+                Ok(text_message("实现完成但未验证")),
+                Ok(AssistantMessage {
+                    content: None,
+                    tool_calls: Some(vec![ToolCall {
+                        id: "call_gate_test".to_owned(),
+                        function: FunctionCall {
+                            name: "run_command".to_owned(),
+                            arguments: r#"{"program":"cargo","args":["test"]}"#.to_owned(),
+                        },
+                    }]),
+                }),
+                Ok(text_message("修复后真实测试通过")),
+                Ok(text_message("修复后真实测试通过")),
+            ]),
+        };
+        let store = WorkStore::open(&directory.path().join("work.db"))?;
+        let mut registry = ToolRegistry::new();
+        registry.register(RunCommandTool::new(
+            directory.path().to_path_buf(),
+            Arc::new(AllowCommands),
+        ))?;
+        let mut orchestrator = Orchestrator::with_tools(provider, store, Arc::new(registry));
+        let lane = orchestrator.store.create_lane("验收门禁")?;
+        let result = orchestrator
+            .execute_slice_with_repair(&lane.id, &gate_contract(), None, &mut |_| {})
+            .await?;
+        assert_eq!(result.0, "修复后真实测试通过");
+        let items = orchestrator.store.lane_work_items(&lane.id)?;
+        assert_eq!(items.len(), 2);
+        assert!(
+            orchestrator
+                .store
+                .evidence_for_work_item(&items[1].id)?
+                .iter()
+                .any(|record| record.description.contains("run_command"))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn slice_gate_rejects_claims_after_bounded_attempts() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let provider = FallibleProvider {
+            replies: VecDeque::from([
+                Ok(text_message("第一次声称通过")),
+                Ok(text_message("第二次仍只声称通过")),
+            ]),
+        };
+        let store = WorkStore::open(&directory.path().join("work.db"))?;
+        let mut orchestrator = Orchestrator::new(provider, store);
+        let lane = orchestrator.store.create_lane("不能伪造验收")?;
+        let error = orchestrator
+            .execute_slice_with_repair(&lane.id, &gate_contract(), None, &mut |_| {})
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("缺少真实测试成功证据"));
+        assert_eq!(orchestrator.store.lane_work_items(&lane.id)?.len(), 2);
         Ok(())
     }
 }
