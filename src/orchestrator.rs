@@ -11,7 +11,7 @@ use tracing::{debug, warn};
 
 use crate::{
     agent::{AgentLimits, run_agent_with_context_and_stream_events, runtime_time_message},
-    background::{BackgroundEvent, BackgroundManager, BackgroundRunner},
+    background::{BackgroundEvent, BackgroundManager, BackgroundRunner, ParallelLaneRequest},
     discussion::{ProposalAction, ProposalRecord, ProposalTarget},
     lane::LaneExecutionLocks,
     model::{ExecutionStage, Message, ModelProvider, StreamEvent},
@@ -677,6 +677,58 @@ impl<P: ModelProvider> Orchestrator<P> {
                 bail!("切片 DAG 没有可执行 frontier，但仍有未完成切片");
             }
             debug!(parallel_candidates = frontier.len(), "推进切片 frontier");
+            if frontier.len() > 1
+                && let Some(background) = self.background.as_ref()
+            {
+                let mut batch = Vec::new();
+                for pending in frontier {
+                    let contract: SliceContract =
+                        serde_json::from_value(pending.input["contract"].clone())?;
+                    let running = self.store.start_work_item_by_id(&pending.id)?;
+                    batch.push((contract, running));
+                }
+                let requests = batch
+                    .iter()
+                    .map(|(contract, running)| ParallelLaneRequest {
+                        lane_id: lane_by_work_item[&running.id].clone(),
+                        input: contract.execution_prompt(&target.objective),
+                        target: target.clone(),
+                    })
+                    .collect::<Vec<_>>();
+                let results = background.execute_parallel(requests);
+                let mut first_error = None;
+                for ((contract, running), result) in batch.into_iter().zip(results) {
+                    match result.result {
+                        Ok((answer, agent_work_item)) => {
+                            self.store.complete_work_item(
+                                &running.id,
+                                running.version,
+                                serde_json::json!({
+                                    "answer": answer,
+                                    "agent_turn_id": agent_work_item.id,
+                                    "slice_id": contract.id,
+                                }),
+                            )?;
+                            answers.push(format!("{}：{}", contract.title, answer));
+                            last_work_item = Some(agent_work_item);
+                        }
+                        Err(error) => {
+                            let _ = self.store.transition_work_item(
+                                &running.id,
+                                running.version,
+                                WorkStatus::Failed,
+                            );
+                            if first_error.is_none() {
+                                first_error = Some(error);
+                            }
+                        }
+                    }
+                }
+                if let Some(error) = first_error {
+                    return Err(anyhow::anyhow!(error));
+                }
+                continue;
+            }
             for running in frontier {
                 let lane_id = lane_by_work_item[&running.id].clone();
                 let contract: SliceContract =
@@ -905,7 +957,7 @@ impl<P: ModelProvider> Orchestrator<P> {
         reply.content.context("主 Agent 没有返回文本")
     }
 
-    async fn execute_lane(
+    pub(crate) async fn execute_lane(
         &mut self,
         lane_id: &str,
         input: &str,
@@ -1561,6 +1613,44 @@ mod tests {
                 3 => Ok(text_message("第一片完成")),
                 4 => Ok(text_message("第二片完成")),
                 _ => Err(anyhow::anyhow!("切片测试不应产生额外模型请求")),
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    struct ParallelProvider {
+        barrier: Arc<std::sync::Barrier>,
+        started: Arc<AtomicUsize>,
+    }
+
+    impl ModelProvider for ParallelProvider {
+        async fn complete(
+            &mut self,
+            messages: &[Message],
+            _tools: &[ToolDefinition],
+        ) -> anyhow::Result<AssistantMessage> {
+            let call = self
+                .started
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            match call {
+                1 => Ok(text_message(r#"{"action":"new","objective":"并行功能"}"#)),
+                2 => Ok(text_message(
+                    r#"{"slices":[{"id":"a","title":"并行第一片","value":"独立行为 A","execution_input":"实现 A","acceptance_criteria":["A 验证通过"],"dependencies":[]},{"id":"b","title":"并行第二片","value":"独立行为 B","execution_input":"实现 B","acceptance_criteria":["B 验证通过"],"dependencies":[]}]}"#,
+                )),
+                3 | 4 => {
+                    self.barrier.wait();
+                    let content = messages
+                        .last()
+                        .and_then(|message| message.content.as_deref())
+                        .unwrap_or_default();
+                    if content.contains("并行第二片") {
+                        Ok(text_message("第二片并行完成"))
+                    } else {
+                        Ok(text_message("第一片并行完成"))
+                    }
+                }
+                _ => Err(anyhow::anyhow!("并行测试不应产生额外模型请求")),
             }
         }
     }
@@ -2494,6 +2584,39 @@ mod tests {
         );
         let items = orchestrator.store.vertical_slice_items(&proposal.id)?;
         assert_eq!(items.len(), 2);
+        assert!(
+            items
+                .iter()
+                .all(|item| item.status == WorkStatus::Succeeded)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn independent_frontier_slices_execute_in_parallel() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = WorkStore::open(&directory.path().join("work.db"))?;
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let started = Arc::new(AtomicUsize::new(0));
+        let provider = ParallelProvider {
+            barrier: Arc::clone(&barrier),
+            started: Arc::clone(&started),
+        };
+        let mut orchestrator = Orchestrator::new(provider, store).with_vertical_slicing(true);
+        let _events = orchestrator.enable_background();
+        orchestrator.handle("实现两个可并行功能").await?;
+        let proposal = orchestrator.pending_proposal()?.expect("应创建提案");
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            orchestrator.dispatch_proposal(&proposal, &mut |_| {}),
+        )
+        .await
+        .context("两个独立切片没有并行进入执行")??;
+        assert!(result.answer.contains("第一片并行完成"));
+        assert!(result.answer.contains("第二片并行完成"));
+        assert_eq!(started.load(std::sync::atomic::Ordering::SeqCst), 4);
+        let items = orchestrator.store.vertical_slice_items(&proposal.id)?;
         assert!(
             items
                 .iter()

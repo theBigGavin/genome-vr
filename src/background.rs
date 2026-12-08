@@ -11,13 +11,13 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 use crate::{
     agent::AgentLimits,
-    discussion::ProposalRecord,
+    discussion::{ProposalRecord, ProposalTarget},
     lane::LaneExecutionLocks,
     model::{ExecutionReport, ModelProvider, StreamEvent},
     orchestrator::{Orchestrator, OrchestratorResult},
     skill::SkillRegistry,
     tool::ToolRegistry,
-    work::WorkStore,
+    work::{WorkItem, WorkStore},
 };
 
 /// 后台任务完成事件。结果先落 WorkStore，再通知主循环。
@@ -34,9 +34,22 @@ pub enum BackgroundEvent {
     Finished(BackgroundResult),
 }
 
+pub struct ParallelLaneRequest {
+    pub lane_id: String,
+    pub input: String,
+    pub target: ProposalTarget,
+}
+
+pub struct ParallelLaneResult {
+    pub lane_id: String,
+    pub result: Result<(String, WorkItem), String>,
+}
+
 /// 后台执行器接口，便于 Orchestrator 按需启用后台 Lane。
 pub trait BackgroundRunner: Send {
     fn spawn(&self, proposal: ProposalRecord) -> anyhow::Result<OrchestratorResult>;
+
+    fn execute_parallel(&self, requests: Vec<ParallelLaneRequest>) -> Vec<ParallelLaneResult>;
 
     fn set_work_db(&mut self, path: PathBuf);
 
@@ -113,6 +126,66 @@ impl<P: ModelProvider + Clone + Send + 'static> BackgroundManager<P> {
 
     pub fn take_receiver(&mut self) -> Option<UnboundedReceiver<BackgroundEvent>> {
         self.receiver.take()
+    }
+
+    /// 在当前 frontier 内并行执行多个切片；每个线程使用独立连接和运行时。
+    pub fn execute_parallel(&self, requests: Vec<ParallelLaneRequest>) -> Vec<ParallelLaneResult> {
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for request in requests {
+                let provider = self.provider.clone();
+                let work_db = self.work_db.clone();
+                let tools = Arc::clone(&self.tools);
+                let limits = self.limits;
+                let skills = self.skills.clone();
+                let project_root = self.project_root.clone();
+                let vertical_slicing = self.vertical_slicing;
+                let lane_locks = self.lane_locks.clone();
+                handles.push(scope.spawn(move || {
+                    let lane_id = request.lane_id.clone();
+                    let result = (|| -> Result<(String, WorkItem), String> {
+                        let runtime = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .map_err(|error| format!("无法创建并行 Lane 运行时：{error}"))?;
+                        runtime.block_on(async move {
+                            let store = WorkStore::open(&work_db)
+                                .map_err(|error| format!("无法打开并行工作库：{error:#}"))?;
+                            let mut orchestrator =
+                                Orchestrator::with_limits(provider, store, tools, limits);
+                            if let Some(skills) = skills {
+                                orchestrator = orchestrator.with_skill_registry(skills);
+                            }
+                            orchestrator = orchestrator
+                                .with_lane_locks(lane_locks)
+                                .with_vertical_slicing(vertical_slicing);
+                            if let Some(root) = project_root {
+                                orchestrator = orchestrator.with_project_root(root);
+                            }
+                            orchestrator
+                                .execute_lane(
+                                    &request.lane_id,
+                                    &request.input,
+                                    Some(&request.target),
+                                    &mut |_| {},
+                                )
+                                .await
+                                .map_err(|error| format!("并行 Lane 执行失败：{error:#}"))
+                        })
+                    })();
+                    ParallelLaneResult { lane_id, result }
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle.join().unwrap_or_else(|_| ParallelLaneResult {
+                        lane_id: String::new(),
+                        result: Err("并行 Lane 线程异常退出".to_owned()),
+                    })
+                })
+                .collect()
+        })
     }
 
     /// 立即返回，不把 Lane 执行时间占用到主 Agent 的输入循环中。
@@ -231,6 +304,10 @@ impl<P: ModelProvider + Clone + Send + 'static> BackgroundManager<P> {
 }
 
 impl<P: ModelProvider + Clone + Send + 'static> BackgroundRunner for BackgroundManager<P> {
+    fn execute_parallel(&self, requests: Vec<ParallelLaneRequest>) -> Vec<ParallelLaneResult> {
+        BackgroundManager::execute_parallel(self, requests)
+    }
+
     fn set_work_db(&mut self, path: PathBuf) {
         self.work_db = path;
     }
