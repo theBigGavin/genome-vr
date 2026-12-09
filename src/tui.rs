@@ -645,7 +645,7 @@ struct ModelMetrics {
 /// 真实 TTY 的全屏呈现层，非 TTY 自动复用原有 Terminal。
 pub struct Tui {
     plain: Terminal<io::Stdout>,
-    ratatui_terminal: ratatui::Terminal<CrosstermBackend<io::Stdout>>,
+    ratatui_terminal: Option<ratatui::Terminal<CrosstermBackend<io::Stdout>>>,
     handle: TuiHandle,
     model: String,
     session: String,
@@ -694,8 +694,14 @@ impl Tui {
         }
 
         let history = input.entries();
-        let ratatui_terminal = ratatui::Terminal::new(CrosstermBackend::new(io::stdout()))
-            .context("无法创建 Ratatui 终端后端")?;
+        let ratatui_terminal = if handle.active {
+            Some(
+                ratatui::Terminal::new(CrosstermBackend::new(io::stdout()))
+                    .context("无法创建 Ratatui 终端后端")?,
+            )
+        } else {
+            None
+        };
         Ok(Self {
             plain: Terminal::stdout(),
             ratatui_terminal,
@@ -1915,7 +1921,10 @@ impl Tui {
         self.last_render_time = Some(Instant::now());
 
         if full_clear {
-            self.ratatui_terminal.clear()?;
+            self.ratatui_terminal
+                .as_mut()
+                .expect("全屏模式已初始化 Ratatui 终端后端")
+                .clear()?;
         }
         let text_width = width as usize;
         let max_input_rows = ((height as usize) / 3).clamp(1, 5);
@@ -1938,13 +1947,15 @@ impl Tui {
             )
         };
         let mut terminal = std::mem::replace(
-            &mut self.ratatui_terminal,
+            self.ratatui_terminal
+                .as_mut()
+                .expect("全屏模式已初始化 Ratatui 终端后端"),
             ratatui::Terminal::new(CrosstermBackend::new(io::stdout()))?,
         );
         let result = terminal
             .draw(|frame| self.render_frame(frame, start, max_offset))
             .map(|_| ());
-        self.ratatui_terminal = terminal;
+        self.ratatui_terminal = Some(terminal);
         result?;
         Ok(())
     }
@@ -2440,6 +2451,16 @@ fn input_view(chars: &[char], cursor: usize, width: usize) -> (String, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_tui_does_not_initialize_a_terminal_backend() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let input = Input::open(&directory.path().join("history.txt"))?;
+        let tui = Tui::new(input, TuiHandle::new(false))?;
+
+        assert!(tui.ratatui_terminal.is_none());
+        Ok(())
+    }
 
     #[test]
     fn edit_operations_preserve_unicode_boundaries() {

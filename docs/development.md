@@ -22,6 +22,8 @@ TMPDIR="$PWD/.agent/test-tmp/default" cargo test -- --test-threads=4
 
 默认测试不访问真实模型服务。文档测试显示 0 项只表示当前没有 Rust doc-test，不代表单元测试或集成测试没有运行。
 
+非全屏 TUI 只使用行式终端，不初始化 Ratatui 真实终端后端；只有全屏模式才访问 TTY。无 TTY 的 Linux 环境也必须能构造非全屏 TUI，并运行其状态、输入和布局测试。
+
 设计文档和唯一配置入口也有结构测试：
 
 ```bash
