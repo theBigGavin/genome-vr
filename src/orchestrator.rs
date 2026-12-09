@@ -645,32 +645,13 @@ impl<P: ModelProvider> Orchestrator<P> {
         if !requires_test {
             return Ok(None);
         }
-        let messages = self.store.lane_messages(&work_item.lane_id)?;
-        for (index, message) in messages.iter().enumerate() {
-            let Some(calls) = &message.tool_calls else {
-                continue;
-            };
-            for call in calls {
-                if call.function.name != "run_command"
-                    || !call.function.arguments.to_lowercase().contains("\"test\"")
-                {
-                    continue;
-                }
-                let succeeded = messages[index + 1..]
-                    .iter()
-                    .find(|candidate| {
-                        candidate.role == "tool"
-                            && candidate.tool_call_id.as_deref() == Some(call.id.as_str())
-                    })
-                    .and_then(|message| message.content.as_deref())
-                    .is_some_and(|output| output.contains("exit status: 0"));
-                if succeeded {
-                    return Ok(None);
-                }
-            }
+        let evidence = self.store.evidence_for_work_item(&work_item.id)?;
+        if evidence.iter().any(|record| record.kind == "test_success") {
+            return Ok(None);
         }
         Ok(Some(format!(
-            "切片 {} 缺少真实测试成功证据；请运行声明的测试并修复失败，不得仅声称已经验证",
+            "切片 {} 当前工作单缺少真实测试成功证据；请运行声明的测试并修复失败，\
+             不得复用历史工作单证据或仅声称已经验证",
             contract.title
         )))
     }
@@ -1502,7 +1483,8 @@ fn turn_evidence(lane_id: &str, messages: &[Message]) -> anyhow::Result<Vec<NewE
 
             let digest = Sha256::digest(output.as_bytes());
             records.push(NewEvidence {
-                kind: "tool_result".to_owned(),
+                kind: tool_evidence_kind(&call.function.name, &call.function.arguments, output)
+                    .to_owned(),
                 artifact_location: format!("lane://{lane_id}/tool/{}", call.id),
                 content_hash: format!("sha256:{}", hex::encode(digest)),
                 description: format!(
@@ -1516,6 +1498,29 @@ fn turn_evidence(lane_id: &str, messages: &[Message]) -> anyhow::Result<Vec<NewE
     }
 
     Ok(records)
+}
+
+/// 测试证据由宿主根据真实命令和进程首行退出状态分类，模型文本不能伪造。
+fn tool_evidence_kind(tool_name: &str, arguments: &str, output: &str) -> &'static str {
+    if tool_name != "run_command" {
+        return "tool_result";
+    }
+    let is_cargo_test = serde_json::from_str::<serde_json::Value>(arguments)
+        .ok()
+        .is_some_and(|arguments| arguments["program"] == "cargo" && arguments["args"][0] == "test");
+    if !is_cargo_test {
+        return "tool_result";
+    }
+    let succeeded = output
+        .lines()
+        .next()
+        .and_then(|line| line.strip_prefix("进程退出状态："))
+        .is_some_and(|status| status.trim() == "exit status: 0");
+    if succeeded {
+        "test_success"
+    } else {
+        "test_failure"
+    }
 }
 
 fn parse_confirmation_decision(content: &str) -> anyhow::Result<ConfirmationDecision> {
@@ -2080,6 +2085,40 @@ mod tests {
         assert!(orchestrator.pending_proposal()?.is_none());
         assert!(orchestrator.provider.replies.is_empty());
         Ok(())
+    }
+
+    #[test]
+    fn test_evidence_requires_a_real_successful_cargo_test_result() {
+        let cargo_test = r#"{"program":"cargo","args":["test"]}"#;
+        assert_eq!(
+            tool_evidence_kind(
+                "run_command",
+                cargo_test,
+                "进程退出状态：exit status: 0\n--- stdout ---\ntest result: ok"
+            ),
+            "test_success"
+        );
+        assert_eq!(
+            tool_evidence_kind(
+                "run_command",
+                cargo_test,
+                "进程退出状态：exit status: 101\n进程退出状态：exit status: 0"
+            ),
+            "test_failure",
+            "输出后文不能伪造首行真实退出状态"
+        );
+        assert_eq!(
+            tool_evidence_kind(
+                "run_command",
+                r#"{"program":"cargo","args":["check"]}"#,
+                "进程退出状态：exit status: 0"
+            ),
+            "tool_result"
+        );
+        assert_eq!(
+            tool_evidence_kind("read_file", "{}", "进程退出状态：exit status: 0"),
+            "tool_result"
+        );
     }
 
     #[test]
@@ -3105,6 +3144,79 @@ mod tests {
                 .iter()
                 .any(|record| record.description.contains("run_command"))
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn slice_gate_does_not_reuse_previous_work_item_test_evidence() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        std::fs::create_dir(directory.path().join("src"))?;
+        std::fs::write(
+            directory.path().join("Cargo.toml"),
+            "[package]\nname = \"stale-evidence-fixture\"\nversion = \"0.1.0\"\nedition = \"2024\"",
+        )?;
+        std::fs::write(
+            directory.path().join("src/lib.rs"),
+            "#[cfg(test)] mod tests { #[test] fn passes() {} }",
+        )?;
+        let provider = FallibleProvider {
+            replies: VecDeque::from([
+                Ok(AssistantMessage {
+                    content: None,
+                    tool_calls: Some(vec![ToolCall {
+                        id: "old_successful_test".to_owned(),
+                        function: FunctionCall {
+                            name: "run_command".to_owned(),
+                            arguments: r#"{"program":"cargo","args":["test"]}"#.to_owned(),
+                        },
+                    }]),
+                }),
+                Ok(text_message("历史工作单测试通过")),
+                Ok(text_message("历史工作单测试通过")),
+                Ok(text_message("新改动未运行测试")),
+                Ok(text_message("新改动仍未运行测试")),
+            ]),
+        };
+        let store = WorkStore::open(&directory.path().join("work.db"))?;
+        let mut registry = ToolRegistry::new();
+        registry.register(RunCommandTool::new(
+            directory.path().to_path_buf(),
+            Arc::new(AllowCommands),
+        ))?;
+        let mut orchestrator = Orchestrator::with_tools(provider, store, Arc::new(registry));
+        let lane = orchestrator.store.create_lane("隔离历史测试证据")?;
+        let (_, old_item) = orchestrator
+            .execute_lane(&lane.id, "先完成历史测试", None, &mut |_| {})
+            .await?;
+        assert!(
+            orchestrator
+                .store
+                .evidence_for_work_item(&old_item.id)?
+                .iter()
+                .any(|record| record.kind == "test_success")
+        );
+
+        let error = orchestrator
+            .execute_slice_with_repair(&lane.id, &gate_contract(), None, &mut |_| {})
+            .await
+            .expect_err("新工作单不能复用旧工作单的成功测试证据");
+        assert!(error.to_string().contains("当前工作单缺少真实测试成功证据"));
+        let turns = orchestrator
+            .store
+            .lane_work_items(&lane.id)?
+            .into_iter()
+            .filter(|item| item.kind == "agent_turn")
+            .collect::<Vec<_>>();
+        assert_eq!(turns.len(), 3, "旧工作单之后应有两次无证据尝试");
+        for item in turns.iter().filter(|item| item.id != old_item.id) {
+            assert!(
+                orchestrator
+                    .store
+                    .evidence_for_work_item(&item.id)?
+                    .iter()
+                    .all(|record| record.kind != "test_success")
+            );
+        }
         Ok(())
     }
 
