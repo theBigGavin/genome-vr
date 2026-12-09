@@ -174,7 +174,7 @@ python3 scripts/check_release.py
 `.github/workflows/ci.yml` 中的 `quality` 工作流在 push 和 pull request 时执行：
 
 1. `cargo fmt --check`；
-2. 按 `tool`、`orchestrator` 和其他库模块，以及二进制、MCP 和测试发现分别检查，便于直接定位失败目标；其余库测试按顶层模块循环执行，失败时通过 GitHub 注解报告模块名；
+2. 按 `tool`、`orchestrator` 和其他库模块，以及二进制、MCP 和测试发现分别检查，便于直接定位失败目标；其余库测试按顶层模块循环执行，失败时通过 GitHub 注解报告模块名和从真实测试输出中提取的失败用例名；
 3. `cargo clippy --all-targets -- -D warnings`；
 4. `cargo test --test documentation`；
 5. `python3 scripts/check_release.py`；

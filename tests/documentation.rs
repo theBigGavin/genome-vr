@@ -73,6 +73,7 @@ fn ci_workflow_covers_quality_gates_without_real_model_calls() {
         "cargo fmt --check",
         "cargo test --locked",
         "::error title=Remaining library tests failed::",
+        "failed_tests=$(",
         "cargo clippy --all-targets -- -D warnings",
         "cargo test --test documentation",
         "python3 scripts/check_release.py",

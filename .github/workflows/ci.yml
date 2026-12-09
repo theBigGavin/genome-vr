@@ -49,10 +49,14 @@ jobs:
         run: |
           for module in agent background config context discussion input lane logging model project role skill slice terminal tui work; do
             echo "== Library module: ${module} =="
-            if ! cargo test --locked --lib "${module}::" -- --test-threads=2; then
-              echo "::error title=Remaining library tests failed::Module ${module} failed"
-              exit 1
+            if output=$(cargo test --locked --lib "${module}::" -- --test-threads=2 2>&1); then
+              printf '%s\n' "$output"
+              continue
             fi
+            printf '%s\n' "$output"
+            failed_tests=$(printf '%s\n' "$output" | sed -n 's/^test \(.*\) \.\.\. FAILED$/\1/p' | paste -sd, -)
+            echo "::error title=Remaining library tests failed::Module ${module}; failed tests: ${failed_tests:-not reported}"
+            exit 1
           done
 
       - name: Run binary tests
