@@ -21,7 +21,7 @@ skills/
 README.md
 ```
 
-同时生成 `SHA256SUMS`。GitHub Actions 的 `release` 工作流在推送 `v*` 标签时分别构建 Apple Silicon 和 Intel 包，运行默认测试，汇总校验文件并创建 Release。
+同时生成 `SHA256SUMS`。GitHub Actions 的 `release` 工作流在推送 `v*` 标签时分别使用 `macos-15`（Apple Silicon）和 `macos-15-intel`（Intel）构建安装包，运行默认测试，汇总校验文件并创建 Release。
 
 配置仓库变量 `MACOS_SIGNING_ENABLED=true` 以及相应 Apple 证书、公证密钥后，工作流还会执行 codesign 和 notarytool。未配置签名凭据的包只有 SHA256 完整性校验，不能声称已经 Apple 签名或公证。
 
