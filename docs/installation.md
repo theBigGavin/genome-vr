@@ -25,6 +25,20 @@ README.md
 
 配置仓库变量 `MACOS_SIGNING_ENABLED=true` 以及相应 Apple 证书、公证密钥后，工作流还会执行 codesign 和 notarytool。未配置签名凭据的包只有 SHA256 完整性校验，不能声称已经 Apple 签名或公证。
 
+本机已安装 Developer ID 证书时，可直接使用同一脚本签名和公证：
+
+```bash
+# 先在钥匙串中保存公证凭证，不要把密码写入脚本或 Git。
+xcrun notarytool store-credentials "genome-notary" \
+  --apple-id "你的 Apple ID" --team-id "你的 Team ID" --password "你的 App 专用密码"
+
+CODESIGN_IDENTITY="Developer ID Application: 你的团队" \
+NOTARY_PROFILE="genome-notary" \
+scripts/package_release.sh v0.1.1
+```
+
+脚本先验证代码签名，再将相同内容打成临时 ZIP 提交公证，并用 `spctl` 验证。公证 ZIP 不会混入 Release 资产；最终下载包仍为 tar.gz。只设置 `CODESIGN_IDENTITY` 时会明确警告“已签名但未公证”。
+
 ## 2. 在线安装
 
 正式发布后，全新 Mac 可执行：

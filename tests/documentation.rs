@@ -82,6 +82,10 @@ fn release_lifecycle_assets_and_recovery_tests_exist() {
     for platform in ["darwin-arm64", "darwin-x86_64", "SHA256SUMS"] {
         assert!(release.contains(platform), "Release 工作流缺少：{platform}");
     }
+    let package = fs::read_to_string("scripts/package_release.sh").unwrap();
+    for expected in ["NOTARY_PROFILE", "notary.zip", "--keychain-profile", "spctl"] {
+        assert!(package.contains(expected), "签名公证流程缺少：{expected}");
+    }
     let recovery = fs::read_to_string("tests/lifecycle_e2e.rs").unwrap();
     for scenario in [
         "update_rollback",

@@ -40,6 +40,9 @@ jobs:
           MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
           MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
           KEYCHAIN_PASSWORD: ${{ secrets.MACOS_KEYCHAIN_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           security create-keychain -p "$KEYCHAIN_PASSWORD" genome.keychain
           security default-keychain -s genome.keychain
@@ -48,17 +51,11 @@ jobs:
           security import certificate.p12 -k genome.keychain -P "$MACOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
           security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASSWORD" genome.keychain
           echo "CODESIGN_IDENTITY=${{ secrets.MACOS_CERTIFICATE_NAME }}" >> "$GITHUB_ENV"
+          xcrun notarytool store-credentials "genome-ci" \
+            --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID"
+          echo "NOTARY_PROFILE=genome-ci" >> "$GITHUB_ENV"
       - name: Package release
         run: scripts/package_release.sh "${{ env.RELEASE_VERSION }}"
-      - name: Notarize package when configured
-        if: vars.MACOS_SIGNING_ENABLED == 'true'
-        env:
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        run: |
-          xcrun notarytool submit "dist/genome-${{ env.RELEASE_VERSION }}-${{ matrix.platform }}.tar.gz" \
-            --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.platform }}
