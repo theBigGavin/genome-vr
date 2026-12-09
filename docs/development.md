@@ -130,7 +130,8 @@ MCP Server 在 `config.extends.toml` 的 `[[mcp.servers]]` 中声明。`src/tool
 - 串行和并行 DAG 恢复；
 - 工作单 ID、Lane ID 和 attempt 保持；
 - 启动恢复不重新创建 DAG；
-- 真实模型端到端复验。
+- 真实模型端到端复验；
+- `cargo test`、npm `test` / `test:unit` / `test:integration`、`python -m pytest` / `pytest` 的命令白名单与 Evidence 分类必须共用 `src/tool/test_command.rs` 的判定，新增测试接缝时同步验证可执行性和证据有效性。
 
 同步更新 `docs/execution-and-evidence.md` 和 `docs/decisions.md`。
 

@@ -8,6 +8,7 @@ mod process;
 mod read_file;
 mod run_command;
 mod search_text;
+mod test_command;
 mod write_file;
 
 pub use builtin::BuiltinToolProvider;
@@ -18,6 +19,7 @@ pub use patch_file::PatchFileTool;
 pub use read_file::ReadFileTool;
 pub use run_command::{CommandApprover, RunCommandTool};
 pub use search_text::SearchTextTool;
+pub(crate) use test_command::is_project_test;
 pub use write_file::{WriteApprover, WriteFileTool};
 
 use std::{

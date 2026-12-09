@@ -548,33 +548,46 @@ async fn shortcut_rejection_cancels_without_another_model_request() -> anyhow::R
 }
 
 #[test]
-fn test_evidence_requires_a_real_successful_cargo_test_result() {
-    let cargo_test = r#"{"program":"cargo","args":["test"]}"#;
+fn test_evidence_requires_a_real_successful_project_test_result() {
+    for arguments in [
+        r#"{"program":"cargo","args":["test"]}"#,
+        r#"{"program":"npm","args":["test"]}"#,
+        r#"{"program":"npm","args":["run","test"]}"#,
+        r#"{"program":"pytest","args":["-q"]}"#,
+        r#"{"program":"python","args":["-m","pytest","-q"]}"#,
+        r#"{"program":"python3","args":["-m","pytest","-q"]}"#,
+    ] {
+        assert_eq!(
+            tool_evidence_kind(
+                "run_command",
+                arguments,
+                "进程退出状态：exit status: 0\n--- stdout ---\ntest result: ok"
+            ),
+            "test_success",
+            "有效项目测试应产生成功证据：{arguments}"
+        );
+    }
     assert_eq!(
         tool_evidence_kind(
             "run_command",
-            cargo_test,
-            "进程退出状态：exit status: 0\n--- stdout ---\ntest result: ok"
-        ),
-        "test_success"
-    );
-    assert_eq!(
-        tool_evidence_kind(
-            "run_command",
-            cargo_test,
+            r#"{"program":"cargo","args":["test"]}"#,
             "进程退出状态：exit status: 101\n进程退出状态：exit status: 0"
         ),
         "test_failure",
         "输出后文不能伪造首行真实退出状态"
     );
-    assert_eq!(
-        tool_evidence_kind(
-            "run_command",
-            r#"{"program":"cargo","args":["check"]}"#,
-            "进程退出状态：exit status: 0"
-        ),
-        "tool_result"
-    );
+    for arguments in [
+        r#"{"program":"cargo","args":["check"]}"#,
+        r#"{"program":"npm","args":["run","build"]}"#,
+        r#"{"program":"npm","args":["run","test:watch"]}"#,
+        r#"{"program":"python","args":["-m","http.server"]}"#,
+    ] {
+        assert_eq!(
+            tool_evidence_kind("run_command", arguments, "进程退出状态：exit status: 0"),
+            "tool_result",
+            "非测试命令不能产生测试证据：{arguments}"
+        );
+    }
     assert_eq!(
         tool_evidence_kind("read_file", "{}", "进程退出状态：exit status: 0"),
         "tool_result"

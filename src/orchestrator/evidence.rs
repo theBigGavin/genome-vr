@@ -67,7 +67,7 @@ pub(super) fn turn_evidence(
         .rposition(|(call, output)| is_successful_source_mutation(call, output));
     let last_test = tool_results
         .iter()
-        .rposition(|(call, _)| is_cargo_test(&call.function.name, &call.function.arguments));
+        .rposition(|(call, _)| is_project_test(&call.function.name, &call.function.arguments));
     let mut records = Vec::new();
     for (index, (call, output)) in tool_results.into_iter().enumerate() {
         let digest = Sha256::digest(output.as_bytes());
@@ -97,7 +97,7 @@ pub(super) fn turn_evidence(
 
 /// 测试证据由宿主根据真实命令和进程首行退出状态分类，模型文本不能伪造。
 pub(super) fn tool_evidence_kind(tool_name: &str, arguments: &str, output: &str) -> &'static str {
-    if !is_cargo_test(tool_name, arguments) {
+    if !is_project_test(tool_name, arguments) {
         return "tool_result";
     }
     if command_succeeded(output) {
@@ -125,13 +125,24 @@ fn ordered_tool_evidence_kind(
     if is_current { kind } else { "test_stale" }
 }
 
-fn is_cargo_test(tool_name: &str, arguments: &str) -> bool {
-    tool_name == "run_command"
-        && serde_json::from_str::<serde_json::Value>(arguments)
-            .ok()
-            .is_some_and(|arguments| {
-                arguments["program"] == "cargo" && arguments["args"][0] == "test"
-            })
+fn is_project_test(tool_name: &str, arguments: &str) -> bool {
+    if tool_name != "run_command" {
+        return false;
+    }
+    let Ok(arguments) = serde_json::from_str::<serde_json::Value>(arguments) else {
+        return false;
+    };
+    let Some(program) = arguments["program"].as_str() else {
+        return false;
+    };
+    let Some(args) = arguments["args"].as_array().map(|args| {
+        args.iter()
+            .filter_map(|argument| argument.as_str().map(str::to_owned))
+            .collect::<Vec<_>>()
+    }) else {
+        return false;
+    };
+    crate::tool::is_project_test(program, &args)
 }
 
 fn command_succeeded(output: &str) -> bool {

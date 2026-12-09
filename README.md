@@ -80,7 +80,7 @@ cargo test --test real_vertical_slice -- --ignored --nocapture --test-threads=1
 
 ## 当前边界
 
-- 结构化测试成功证据目前识别 `cargo test`，其他测试接缝仍需扩展；
+- 结构化测试成功证据目前支持 `cargo test`、`npm test` / `npm run test`（含 unit/integration 脚本）以及 `python -m pytest` / `pytest`，其他测试接缝仍需扩展；
 - 模型规划协议失败会降级为单个完整切片，避免阻塞交付，但不代表规划质量理想；
 - 当前是单宿主 SQLite 架构，不是分布式多机调度系统；
 - `config.extends.toml` 是本地明文配置，生产环境需要额外的密钥管理方式。

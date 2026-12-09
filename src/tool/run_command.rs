@@ -14,7 +14,7 @@ pub trait CommandApprover: Send + Sync {
     fn approve(&self, program: &str, args: &[String], working_dir: &std::path::Path) -> bool;
 }
 
-/// 只允许少量预定义 cargo/git 操作的受控命令工具。
+/// 只允许受控 Cargo/只读 Git 操作和 npm、pytest 项目测试的命令工具。
 pub struct RunCommandTool {
     root: PathBuf,
     approver: Arc<dyn CommandApprover>,
@@ -40,7 +40,7 @@ impl Tool for RunCommandTool {
     }
 
     fn description(&self) -> &'static str {
-        "经用户批准后运行受控项目命令；仅支持 cargo check/test/fmt/clippy 和只读 git status/diff/log"
+        "经用户批准后运行受控项目命令；支持 cargo check/test/fmt/clippy、npm test、pytest 和只读 git status/diff/log"
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -49,7 +49,7 @@ impl Tool for RunCommandTool {
             "properties": {
                 "program": {
                     "type": "string",
-                    "enum": ["cargo", "git"]
+                    "enum": ["cargo", "git", "npm", "pytest", "python", "python3"]
                 },
                 "args": {
                     "type": "array",
@@ -127,6 +127,7 @@ fn validate_command(program: &str, args: &[String]) -> anyhow::Result<()> {
     let allowed = match program {
         "cargo" => matches!(subcommand, "check" | "test" | "fmt" | "clippy"),
         "git" => matches!(subcommand, "status" | "diff" | "log"),
+        "npm" | "pytest" | "python" | "python3" => super::is_project_test(program, args),
         _ => bail!("不允许执行程序：{program}"),
     };
 
@@ -201,6 +202,28 @@ mod tests {
     }
 
     #[test]
+    fn allows_only_bounded_project_test_forms() {
+        for (program, args) in [
+            ("npm", vec!["test".into()]),
+            ("npm", vec!["run".into(), "test".into()]),
+            ("npm", vec!["run".into(), "test:unit".into()]),
+            ("npm", vec!["run".into(), "test:integration".into()]),
+            ("pytest", vec!["-q".into()]),
+            ("python", vec!["-m".into(), "pytest".into(), "-q".into()]),
+            ("python3", vec!["-m".into(), "pytest".into(), "-q".into()]),
+        ] {
+            assert!(
+                validate_command(program, &args).is_ok(),
+                "{program} {args:?}"
+            );
+        }
+        assert!(validate_command("npm", &["run".into(), "build".into()]).is_err());
+        assert!(validate_command("npm", &["run".into(), "test:watch".into()]).is_err());
+        assert!(validate_command("python", &["-m".into(), "http.server".into()]).is_err());
+        assert!(validate_command("python3", &["-c".into(), "print(1)".into()]).is_err());
+    }
+
+    #[test]
     fn denied_command_does_not_start() -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
         let tool = RunCommandTool::new(directory.path().to_path_buf(), Arc::new(Deny));
@@ -221,6 +244,26 @@ mod tests {
         let output = tool.execute(arguments)?;
         assert!(output.contains("exit status: 0"));
         assert!(output.contains("rustfmt"));
+        Ok(())
+    }
+
+    #[test]
+    fn approved_npm_test_runs_a_real_project_test() -> anyhow::Result<()> {
+        if std::process::Command::new("npm")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return Ok(());
+        }
+        let directory = tempfile::tempdir()?;
+        std::fs::write(
+            directory.path().join("package.json"),
+            r#"{"name":"command-fixture","private":true,"scripts":{"test":"node --test"}}"#,
+        )?;
+        let tool = RunCommandTool::new(directory.path().to_path_buf(), Arc::new(Allow));
+        let output = tool.execute(r#"{"program":"npm","args":["test"],"timeout_secs":30}"#)?;
+        assert!(output.contains("exit status: 0"));
         Ok(())
     }
 }
