@@ -1,5 +1,6 @@
 //! 安装后的目录、配置初始化与本地服务协议。
 
+pub mod config_wizard;
 pub mod daemon;
 pub mod doctor;
 pub mod service;
@@ -7,7 +8,6 @@ pub mod update;
 
 use std::{
     env, fs,
-    io::{self, Write},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -200,25 +200,19 @@ pub fn config_init(paths: &AppPaths, options: ConfigInitOptions) -> anyhow::Resu
         _ => prompt_secret("模型 API Key：")?,
     };
 
-    let mut model_table = toml::map::Map::new();
-    model_table.insert("base_url".to_owned(), toml::Value::String(base_url));
-    model_table.insert("model".to_owned(), toml::Value::String(model));
-    model_table.insert("api_key".to_owned(), toml::Value::String(api_key));
-    let mut document = toml::map::Map::new();
-    document.insert("model".to_owned(), toml::Value::Table(model_table));
-    let text = toml::to_string_pretty(&document).context("无法生成模型配置")?;
-    fs::write(&local, text).with_context(|| format!("无法写入配置：{}", local.display()))?;
-    set_private_permissions(&local)?;
-    Ok(local)
+    config_wizard::write_model_settings(
+        paths,
+        &config_wizard::ModelSettings {
+            base_url,
+            model,
+            api_key,
+            ..config_wizard::ModelSettings::current(paths)
+        },
+    )
 }
 
 fn prompt_secret(prompt: &str) -> anyhow::Result<String> {
-    print!("{prompt}");
-    io::stdout().flush().context("无法显示配置提示")?;
-    let mut value = String::new();
-    io::stdin()
-        .read_line(&mut value)
-        .context("无法读取 API Key")?;
+    let value = rpassword::prompt_password(prompt).context("无法隐藏读取 API Key")?;
     let value = value.trim().to_owned();
     if value.is_empty() {
         bail!("API Key 不能为空");

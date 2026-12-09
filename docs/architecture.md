@@ -62,6 +62,7 @@ Genome 解决的是长期协作问题，而不只是单次提示词补全：
 | `src/main.rs` | TUI、配置装配、审批实现、进程生命周期 | 任务路由和验收判断 |
 | `src/bin/genomed.rs` | 后台服务入口，复用主程序的完整宿主装配 | 独立实现另一套执行逻辑 |
 | `src/lifecycle.rs` | 安装／开发目录、配置初始化、本地服务协议 | 任务路由、模型验收 |
+| `src/lifecycle/config_wizard.rs` | 交互配置向导、脱敏摘要、原子编辑和密钥无回显读取 | 新增第四层配置或明文展示密钥 |
 | `src/lifecycle/daemon.rs` | Unix Socket、服务对话、后台结果写回和审批 broker | 默认批准、跨线程强行共享 SQLite |
 | `src/lifecycle/doctor.rs` | 目录、配置、权限、WorkStore 和服务健康检查 | 自动删除或改写用户数据 |
 | `src/lifecycle/service.rs` | launchd 注册、启停、状态、日志与卸载 | 任务调度与执行 |

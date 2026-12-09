@@ -24,6 +24,8 @@ curl -fsSL https://raw.githubusercontent.com/theBigGavin/genome-vr/master/script
 安装器会识别 macOS 架构、校验安装包、引导模型配置、运行 doctor、注册 `launchd` 并复验服务。安装后使用：
 
 ```bash
+genome config           # 交互式模型配置向导
+genome config show      # 查看脱敏后的生效配置
 genome doctor
 genome service status
 genome chat "你好"

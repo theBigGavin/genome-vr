@@ -83,6 +83,42 @@ fn config_init_inherits_base_model_defaults() -> anyhow::Result<()> {
 }
 
 #[test]
+fn config_edit_backups_are_atomic_and_summary_hides_keys() -> anyhow::Result<()> {
+    let (_directory, paths) = installed_fixture()?;
+    config_init(
+        &paths,
+        ConfigInitOptions {
+            api_key: Some("old-secret".to_owned()),
+            ..ConfigInitOptions::default()
+        },
+    )?;
+    config_wizard::write_model_settings(
+        &paths,
+        &config_wizard::ModelSettings {
+            base_url: "https://example.invalid/v1".to_owned(),
+            model: "edited-model".to_owned(),
+            api_key: "new-secret".to_owned(),
+            max_tokens: 8192,
+            max_steps: 20,
+            max_tool_calls: 48,
+        },
+    )?;
+    assert_eq!(fs::read_dir(paths.backups_dir())?.count(), 1);
+    assert!(!paths.local_config().with_extension("toml.tmp").exists());
+    let config = paths.load_config()?;
+    assert_eq!(config.model, "edited-model");
+    assert_eq!(config.max_tokens, 8192);
+    assert_eq!(config.max_steps, 20);
+    assert_eq!(config.max_tool_calls, 48);
+    let summary = config_wizard::config_summary(&paths)?;
+    assert!(summary.contains("edited-model"));
+    assert!(summary.contains("API Key：已配置（隐藏）"));
+    assert!(!summary.contains("old-secret"));
+    assert!(!summary.contains("new-secret"));
+    Ok(())
+}
+
+#[test]
 fn service_approval_requires_an_explicit_client_decision() {
     let hub = daemon::ApprovalHub::default();
     let waiting = hub.clone();

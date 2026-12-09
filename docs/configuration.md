@@ -35,7 +35,9 @@ api_key = "replace-with-your-api-key"
 
 如需更换 OpenAI 兼容服务，可在同一节覆盖 `base_url` 和 `model`。缺少模型字段时，错误信息会指向 `config.extends.toml`。`api_key` 不实现 `Debug` 输出，避免被意外打印。
 
-安装版可执行 `genome config init`，它会读取 base 的模型默认值、写入本地扩展并设置 `0600` 权限；已有本地扩展时拒绝覆盖。`--base-url`、`--model` 和 `--api-key` 可用于显式配置，密钥也可通过 `GENOME_API_KEY` 提供。
+安装版可执行 `genome config` 打开交互向导。向导支持默认服务、OpenAI 和自定义 OpenAI 兼容服务，依次配置地址、模型、API Key、`max_tokens`、`max_steps` 和 `max_tool_calls`，展示脱敏摘要后原子保存，并可立即检查模型连通性。`genome config edit` 保留现有值，留空 API Key 表示不修改；编辑前会在 `backups/` 创建备份。
+
+`genome config show` 查看三层合并后的生效值和配置路径，但隐藏 API Key 与 MCP 密钥。非交互环境可执行 `genome config init`，它读取 base 的模型默认值、写入本地扩展并设置 `0600` 权限；已有本地扩展时拒绝覆盖。`--base-url`、`--model` 和 `--api-key` 可用于显式配置，密钥也可通过 `GENOME_API_KEY` 提供。
 
 ## 4. 基础层
 

@@ -74,6 +74,7 @@ fn release_lifecycle_assets_and_recovery_tests_exist() {
         "scripts/package_release.sh",
         ".github/workflows/release.yml",
         "docs/installation.md",
+        "src/lifecycle/config_wizard.rs",
         "tests/lifecycle_e2e.rs",
     ] {
         assert!(Path::new(path).is_file(), "缺少生命周期资产：{path}");

@@ -110,7 +110,20 @@ Intel Mac 使用 `darwin-x86_64` 包。仅验证安装而不注册服务时设�
 
 安装运行仍固定按 `base → advance → extends` 合并配置。源码目录运行时保留仓库内配置，便于开发；设置 `GENOME_HOME` 会显式切换到安装目录模式。
 
-手动初始化模型配置：
+交互式配置向导：
+
+```bash
+genome config
+```
+
+向导依次引导服务类型、地址、模型、API Key 和限额，密钥无回显，保存前显示脱敏摘要，编辑已有配置前自动备份。可选立即执行模型连通性检查。常用配套命令：
+
+```bash
+genome config edit       # 修改现有配置，留空密钥表示保留
+genome config show       # 查看生效配置，隐藏密钥
+```
+
+非交互环境使用 `config init`：
 
 ```bash
 genome config init \
@@ -118,7 +131,7 @@ genome config init \
   --model "你的模型名"
 ```
 
-API Key 从交互输入或 `GENOME_API_KEY` 读取。配置文件会设置为 `0600`，当前仍是本地明文密钥，不要分享或提交。
+API Key 从无回显输入或 `GENOME_API_KEY` 读取。配置文件会设置为 `0600`，当前仍是本地明文密钥，不要分享或提交。
 
 ## 5. Doctor
 

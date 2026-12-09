@@ -627,7 +627,10 @@ async fn handle_lifecycle_command() -> anyhow::Result<bool> {
                 "Genome 长期工程智能体\n\n\
                  genome-vr                    启动交互 TUI\n\
                  genome-vr chat <文本>        通过常驻服务提交一轮请求\n\
-                 genome-vr config init       初始化模型配置\n\
+                 genome-vr config            交互式模型配置向导\n\
+                 genome-vr config edit       编辑现有模型配置\n\
+                 genome-vr config show       查看生效配置并隐藏密钥\n\
+                 genome-vr config init       非交互初始化模型配置\n\
                  genome-vr doctor [--fix]    检查安装、配置、数据与服务\n\
                  genome-vr service <install|start|stop|restart|status|logs|uninstall>\n\
                  genome-vr approvals         列出服务待审批请求\n\
@@ -635,22 +638,34 @@ async fn handle_lifecycle_command() -> anyhow::Result<bool> {
                  genome-vr update [--check|--rollback|--version <版本>|--archive <包> --checksums <文件>]"
             );
         }
-        "config" if arguments.get(1).map(String::as_str) == Some("init") => {
-            let mut options = genome_vr::lifecycle::ConfigInitOptions::default();
-            let mut index = 2;
-            while index < arguments.len() {
-                let (target, value) = match arguments[index].as_str() {
-                    "--api-key" => (&mut options.api_key, arguments.get(index + 1)),
-                    "--base-url" => (&mut options.base_url, arguments.get(index + 1)),
-                    "--model" => (&mut options.model, arguments.get(index + 1)),
-                    flag => bail!("未知 config init 参数：{flag}"),
-                };
-                *target = Some(value.context("配置参数缺少值")?.clone());
-                index += 2;
+        "config" => match arguments.get(1).map(String::as_str) {
+            None | Some("wizard" | "edit") => {
+                genome_vr::lifecycle::config_wizard::run(&paths).await?;
             }
-            let path = genome_vr::lifecycle::config_init(&paths, options)?;
-            println!("配置已创建：{}", path.display());
-        }
+            Some("show") => {
+                println!(
+                    "{}",
+                    genome_vr::lifecycle::config_wizard::config_summary(&paths)?
+                );
+            }
+            Some("init") => {
+                let mut options = genome_vr::lifecycle::ConfigInitOptions::default();
+                let mut index = 2;
+                while index < arguments.len() {
+                    let (target, value) = match arguments[index].as_str() {
+                        "--api-key" => (&mut options.api_key, arguments.get(index + 1)),
+                        "--base-url" => (&mut options.base_url, arguments.get(index + 1)),
+                        "--model" => (&mut options.model, arguments.get(index + 1)),
+                        flag => bail!("未知 config init 参数：{flag}"),
+                    };
+                    *target = Some(value.context("配置参数缺少值")?.clone());
+                    index += 2;
+                }
+                let path = genome_vr::lifecycle::config_init(&paths, options)?;
+                println!("配置已创建：{}", path.display());
+            }
+            _ => bail!("用法：genome-vr config [wizard|edit|show|init]"),
+        },
         "doctor" => {
             let mut options = genome_vr::lifecycle::doctor::DoctorOptions::default();
             for argument in &arguments[1..] {
