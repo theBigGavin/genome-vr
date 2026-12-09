@@ -291,7 +291,7 @@ fn has_real_test_success(messages: &[genome_vr::model::Message]) -> bool {
         message.tool_calls.as_ref().is_some_and(|calls| {
             calls.iter().any(|call| {
                 if call.function.name != "run_command"
-                    || !call.function.arguments.contains("\"test\"")
+                    || !call.function.arguments.to_lowercase().contains("test")
                 {
                     return false;
                 }
@@ -306,4 +306,133 @@ fn has_real_test_success(messages: &[genome_vr::model::Message]) -> bool {
             })
         })
     })
+}
+
+struct NodeFixtureApproval {
+    root: PathBuf,
+}
+
+impl WriteApprover for NodeFixtureApproval {
+    fn approve(&self, path: &Path, _existing: Option<&str>, _new_content: &str) -> bool {
+        path == self.root.join("src/math.js")
+    }
+}
+
+impl CommandApprover for NodeFixtureApproval {
+    fn approve(&self, program: &str, _args: &[String], working_dir: &Path) -> bool {
+        program == "npm" && working_dir == self.root
+    }
+}
+
+#[tokio::test]
+#[ignore = "需要 config.extends.toml 中的真实模型服务和本机 Node/npm，会产生 API 调用"]
+async fn real_node_slice_generates_npm_test_evidence() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    fs::create_dir_all(root.join("src"))?;
+    fs::create_dir_all(root.join("test"))?;
+    fs::write(
+        root.join("package.json"),
+        r#"{"name":"real-node-slice","private":true,"scripts":{"test":"node --test"}}"#,
+    )?;
+    fs::write(
+        root.join("src/math.js"),
+        "function add(left, right) {\n  return left - right;\n}\n\nmodule.exports = { add };\n",
+    )?;
+    fs::write(
+        root.join("test/math.test.js"),
+        r#"const test = require('node:test');
+const assert = require('node:assert/strict');
+const { add } = require('../src/math');
+
+test('adds two numbers', () => {
+  assert.equal(add(2, 3), 5);
+});
+"#,
+    )?;
+    let initial = Command::new("npm")
+        .arg("test")
+        .current_dir(&root)
+        .output()?;
+    anyhow::ensure!(!initial.status.success(), "Node 测试夹具一开始就应该失败");
+
+    let config = Config::load()?;
+    let approval = Arc::new(NodeFixtureApproval { root: root.clone() });
+    let tools = Arc::new(ToolRegistry::new());
+    let mut builtin = BuiltinToolProvider::new(
+        root.clone(),
+        approval.clone(),
+        approval,
+        config.tools.clone(),
+    );
+    tools.load_from(&mut builtin).await?;
+    let provider = HttpProvider::new(
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(60))
+            .build()?,
+        config,
+    );
+    let limits = provider.agent_limits();
+    let store = WorkStore::open(&root.join("work.db"))?;
+    let mut orchestrator = Orchestrator::with_limits(provider, store, tools, limits)
+        .with_project_root(root.clone())
+        .with_vertical_slicing(true);
+    orchestrator
+        .handle(
+            "修复 src/math.js 中 add 的实现缺陷。先运行 npm test 复现失败，\
+             只修改 src/math.js 做最小修复，保留 test/math.test.js 不变，\
+             最后重新运行 npm test 验证。不要安装依赖或修改 package.json。",
+        )
+        .await?;
+    let pending = orchestrator
+        .pending_proposal()?
+        .context("Node 工程测试没有创建任务提案")?;
+    let result = orchestrator
+        .resolve_pending_proposal(true, &mut |_| {})
+        .await
+        .context("真实模型未能完成 Node 垂直切片")?;
+    let lane_id = result.lane_id.context("Node 执行结果没有关联 Lane")?;
+    let slices = orchestrator.store().vertical_slice_items(&pending.id)?;
+    anyhow::ensure!(!slices.is_empty());
+    anyhow::ensure!(
+        slices
+            .iter()
+            .all(|item| item.status == WorkStatus::Succeeded),
+        "Node 切片未通过验收：{slices:?}"
+    );
+
+    let agent_turn = orchestrator
+        .store()
+        .lane_work_items(&lane_id)?
+        .into_iter()
+        .rfind(|item| item.kind == "agent_turn")
+        .context("Node 切片缺少 Agent 工作单")?;
+    let evidence = orchestrator
+        .store()
+        .evidence_for_work_item(&agent_turn.id)?;
+    anyhow::ensure!(
+        evidence.iter().any(|record| record.kind == "test_success"),
+        "当前 Node 工作单没有 test_success"
+    );
+    let messages = orchestrator.store().lane_messages(&lane_id)?;
+    anyhow::ensure!(
+        has_real_test_success(&messages),
+        "Lane 中没有 npm 测试成功输出"
+    );
+
+    let source = fs::read_to_string(root.join("src/math.js"))?;
+    anyhow::ensure!(source.contains("left + right"), "Node add 实现未正确修复");
+    let test_source = fs::read_to_string(root.join("test/math.test.js"))?;
+    anyhow::ensure!(
+        test_source.contains("assert.equal(add(2, 3), 5);"),
+        "Node 原测试被改动"
+    );
+    let final_test = Command::new("npm")
+        .arg("test")
+        .current_dir(&root)
+        .output()?;
+    anyhow::ensure!(final_test.status.success(), "宿主独立复验 Node 测试失败");
+
+    println!("真实 Node 垂直切片验收通过：\n{}", result.answer);
+    Ok(())
 }

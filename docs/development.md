@@ -44,6 +44,10 @@ cargo test --test real_vertical_slice \
 cargo test --test real_vertical_slice \
   real_failure_resumes_same_slice_after_restart \
   -- --ignored --nocapture --test-threads=1
+
+cargo test --test real_vertical_slice \
+  real_node_slice_generates_npm_test_evidence \
+  -- --ignored --nocapture --test-threads=1
 ```
 
 工程测试在独立临时项目中执行，并限制可写文件和命令工作目录。宿主会独立复验，不能只根据 Agent 的回答判断通过。
