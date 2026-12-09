@@ -650,8 +650,8 @@ impl<P: ModelProvider> Orchestrator<P> {
             return Ok(None);
         }
         Ok(Some(format!(
-            "切片 {} 当前工作单缺少真实测试成功证据；请运行声明的测试并修复失败，\
-             不得复用历史工作单证据或仅声称已经验证",
+            "切片 {} 当前工作单缺少真实测试成功证据；请在最后一次代码修改后重新运行声明的测试，\
+             历史工作单、最后修改前的测试或非最新失败结果均不能作为验收证据",
             contract.title
         )))
     }
@@ -1465,12 +1465,11 @@ fn start_work_item(
 
 /// 从已经完成的合法消息链中提取工具结果，避免采用模型自述作为证据。
 fn turn_evidence(lane_id: &str, messages: &[Message]) -> anyhow::Result<Vec<NewEvidence>> {
-    let mut records = Vec::new();
+    let mut tool_results = Vec::new();
     for (index, message) in messages.iter().enumerate() {
         let Some(calls) = &message.tool_calls else {
             continue;
         };
-
         for call in calls {
             let output = messages[index + 1..]
                 .iter()
@@ -1480,21 +1479,38 @@ fn turn_evidence(lane_id: &str, messages: &[Message]) -> anyhow::Result<Vec<NewE
                 })
                 .and_then(|message| message.content.as_deref())
                 .with_context(|| format!("工具调用缺少结果：{}", call.id))?;
-
-            let digest = Sha256::digest(output.as_bytes());
-            records.push(NewEvidence {
-                kind: tool_evidence_kind(&call.function.name, &call.function.arguments, output)
-                    .to_owned(),
-                artifact_location: format!("lane://{lane_id}/tool/{}", call.id),
-                content_hash: format!("sha256:{}", hex::encode(digest)),
-                description: format!(
-                    "工具 {} 返回 {} 字节；参数：{}",
-                    call.function.name,
-                    output.len(),
-                    call.function.arguments
-                ),
-            });
+            tool_results.push((call, output));
         }
+    }
+
+    let last_mutation = tool_results
+        .iter()
+        .rposition(|(call, output)| is_successful_source_mutation(call, output));
+    let last_test = tool_results
+        .iter()
+        .rposition(|(call, _)| is_cargo_test(&call.function.name, &call.function.arguments));
+    let mut records = Vec::new();
+    for (index, (call, output)) in tool_results.into_iter().enumerate() {
+        let digest = Sha256::digest(output.as_bytes());
+        records.push(NewEvidence {
+            kind: ordered_tool_evidence_kind(
+                &call.function.name,
+                &call.function.arguments,
+                output,
+                index,
+                last_mutation,
+                last_test,
+            )
+            .to_owned(),
+            artifact_location: format!("lane://{lane_id}/tool/{}", call.id),
+            content_hash: format!("sha256:{}", hex::encode(digest)),
+            description: format!(
+                "工具 {} 返回 {} 字节；参数：{}",
+                call.function.name,
+                output.len(),
+                call.function.arguments
+            ),
+        });
     }
 
     Ok(records)
@@ -1502,24 +1518,77 @@ fn turn_evidence(lane_id: &str, messages: &[Message]) -> anyhow::Result<Vec<NewE
 
 /// 测试证据由宿主根据真实命令和进程首行退出状态分类，模型文本不能伪造。
 fn tool_evidence_kind(tool_name: &str, arguments: &str, output: &str) -> &'static str {
-    if tool_name != "run_command" {
+    if !is_cargo_test(tool_name, arguments) {
         return "tool_result";
     }
-    let is_cargo_test = serde_json::from_str::<serde_json::Value>(arguments)
-        .ok()
-        .is_some_and(|arguments| arguments["program"] == "cargo" && arguments["args"][0] == "test");
-    if !is_cargo_test {
-        return "tool_result";
-    }
-    let succeeded = output
-        .lines()
-        .next()
-        .and_then(|line| line.strip_prefix("进程退出状态："))
-        .is_some_and(|status| status.trim() == "exit status: 0");
-    if succeeded {
+    if command_succeeded(output) {
         "test_success"
     } else {
         "test_failure"
+    }
+}
+
+/// 只有最后一次源码修改后的最后一次测试，才具有当前验收效力。
+fn ordered_tool_evidence_kind(
+    tool_name: &str,
+    arguments: &str,
+    output: &str,
+    index: usize,
+    last_mutation: Option<usize>,
+    last_test: Option<usize>,
+) -> &'static str {
+    let kind = tool_evidence_kind(tool_name, arguments, output);
+    if !matches!(kind, "test_success" | "test_failure") {
+        return kind;
+    }
+    let is_current =
+        last_test == Some(index) && last_mutation.is_none_or(|mutation| index > mutation);
+    if is_current { kind } else { "test_stale" }
+}
+
+fn is_cargo_test(tool_name: &str, arguments: &str) -> bool {
+    tool_name == "run_command"
+        && serde_json::from_str::<serde_json::Value>(arguments)
+            .ok()
+            .is_some_and(|arguments| {
+                arguments["program"] == "cargo" && arguments["args"][0] == "test"
+            })
+}
+
+fn command_succeeded(output: &str) -> bool {
+    output
+        .lines()
+        .next()
+        .and_then(|line| line.strip_prefix("进程退出状态："))
+        .is_some_and(|status| status.trim() == "exit status: 0")
+}
+
+fn is_successful_source_mutation(call: &crate::model::ToolCall, output: &str) -> bool {
+    if output.starts_with("工具执行失败：") || output.starts_with("内容未变化：") {
+        return false;
+    }
+    match call.function.name.as_str() {
+        "write_file" | "patch_file" => true,
+        "run_command" => {
+            if !command_succeeded(output) {
+                return false;
+            }
+            serde_json::from_str::<serde_json::Value>(&call.function.arguments)
+                .ok()
+                .is_some_and(|arguments| {
+                    if arguments["program"] != "cargo" {
+                        return false;
+                    }
+                    let empty = Vec::new();
+                    let args = arguments["args"].as_array().unwrap_or(&empty);
+                    match arguments["args"][0].as_str() {
+                        Some("fmt") => !args.iter().any(|argument| argument == "--check"),
+                        Some("clippy") => args.iter().any(|argument| argument == "--fix"),
+                        _ => false,
+                    }
+                })
+        }
+        _ => false,
     }
 }
 
@@ -1601,7 +1670,10 @@ mod tests {
 
     use crate::{
         model::{AssistantMessage, FunctionCall, ToolCall, ToolDefinition},
-        tool::{CommandApprover, LoadSkillTool, ReadFileTool, RunCommandTool},
+        tool::{
+            CommandApprover, LoadSkillTool, PatchFileTool, ReadFileTool, RunCommandTool,
+            WriteApprover,
+        },
         work::WorkStatus,
     };
 
@@ -1615,6 +1687,19 @@ mod tests {
             _program: &str,
             _args: &[String],
             _working_dir: &std::path::Path,
+        ) -> bool {
+            true
+        }
+    }
+
+    struct AllowWrites;
+
+    impl WriteApprover for AllowWrites {
+        fn approve(
+            &self,
+            _path: &std::path::Path,
+            _existing: Option<&str>,
+            _new_content: &str,
         ) -> bool {
             true
         }
@@ -3217,6 +3302,104 @@ mod tests {
                     .all(|record| record.kind != "test_success")
             );
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn slice_gate_rejects_test_success_before_later_code_edit() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        std::fs::create_dir(directory.path().join("src"))?;
+        std::fs::write(
+            directory.path().join("Cargo.toml"),
+            "[package]\nname = \"ordered-evidence-fixture\"\nversion = \"0.1.0\"\nedition = \"2024\"",
+        )?;
+        std::fs::write(
+            directory.path().join("src/lib.rs"),
+            "pub fn value() -> i64 { 1 }\n\
+             #[cfg(test)] mod tests { use super::value; \
+             #[test] fn original_behavior() { assert_eq!(value(), 1); } }",
+        )?;
+        let provider = FallibleProvider {
+            replies: VecDeque::from([
+                Ok(AssistantMessage {
+                    content: None,
+                    tool_calls: Some(vec![ToolCall {
+                        id: "test_before_edit".to_owned(),
+                        function: FunctionCall {
+                            name: "run_command".to_owned(),
+                            arguments: r#"{"program":"cargo","args":["test"]}"#.to_owned(),
+                        },
+                    }]),
+                }),
+                Ok(AssistantMessage {
+                    content: None,
+                    tool_calls: Some(vec![ToolCall {
+                        id: "edit_after_test".to_owned(),
+                        function: FunctionCall {
+                            name: "patch_file".to_owned(),
+                            arguments: r#"{"path":"src/lib.rs","old_string":"pub fn value() -> i64 { 1 }","new_string":"pub fn value() -> i64 { 2 }","expected_matches":1}"#.to_owned(),
+                        },
+                    }]),
+                }),
+                Ok(text_message("测试后修改了代码，没有重新验证")),
+                Ok(text_message("测试后修改了代码，没有重新验证")),
+                Ok(text_message("仍未重新运行测试")),
+            ]),
+        };
+        let store = WorkStore::open(&directory.path().join("work.db"))?;
+        let mut registry = ToolRegistry::new();
+        registry.register(RunCommandTool::new(
+            directory.path().to_path_buf(),
+            Arc::new(AllowCommands),
+        ))?;
+        registry.register(PatchFileTool::new(
+            directory.path().to_path_buf(),
+            Arc::new(AllowWrites),
+        ))?;
+        let mut orchestrator = Orchestrator::with_tools(provider, store, Arc::new(registry));
+        let lane = orchestrator.store.create_lane("测试后的修改必须重验")?;
+        let error = orchestrator
+            .execute_slice_with_repair(&lane.id, &gate_contract(), None, &mut |_| {})
+            .await
+            .expect_err("先测后改不能使用修改前的成功结果验收");
+        assert!(error.to_string().contains("当前工作单缺少真实测试成功证据"));
+        let turns = orchestrator.store.lane_work_items(&lane.id)?;
+        assert_eq!(turns.len(), 2);
+        let evidence = orchestrator.store.evidence_for_work_item(&turns[0].id)?;
+        assert_eq!(evidence[0].kind, "test_stale");
+        assert!(evidence.iter().all(|record| record.kind != "test_success"));
+        Ok(())
+    }
+
+    #[test]
+    fn latest_failed_test_supersedes_earlier_success() -> anyhow::Result<()> {
+        let call = |id: &str| ToolCall {
+            id: id.to_owned(),
+            function: FunctionCall {
+                name: "run_command".to_owned(),
+                arguments: r#"{"program":"cargo","args":["test"]}"#.to_owned(),
+            },
+        };
+        let messages = vec![
+            Message {
+                role: "assistant".to_owned(),
+                content: None,
+                tool_calls: Some(vec![call("early_success"), call("latest_failure")]),
+                tool_call_id: None,
+            },
+            Message::tool_result(
+                "early_success".to_owned(),
+                "进程退出状态：exit status: 0".to_owned(),
+            ),
+            Message::tool_result(
+                "latest_failure".to_owned(),
+                "进程退出状态：exit status: 101".to_owned(),
+            ),
+        ];
+        let evidence = turn_evidence("ordered-lane", &messages)?;
+        assert_eq!(evidence[0].kind, "test_stale");
+        assert_eq!(evidence[1].kind, "test_failure");
+        assert!(evidence.iter().all(|record| record.kind != "test_success"));
         Ok(())
     }
 
