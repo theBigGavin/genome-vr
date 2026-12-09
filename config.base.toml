@@ -1,11 +1,21 @@
-# Genome 基础能力层：稳定默认值，不包含模型密钥。
-
+# Genome 基础能力层：非秘密模型默认值和稳定工具配置，不包含模型密钥。
+[model]
+base_url = "https://www.yjmaas-api.10010.com/openapi/compatible-mode/v1"
+model = "deepseek-v4.1-flash"
 max_tokens = 4096
 max_steps = 16
 max_tool_calls = 32
 
 [tools]
-builtin = ["read_file", "list_dir", "write_file", "patch_file", "run_command", "search_text", "load_skill"]
+builtin = [
+    "read_file",
+    "list_dir",
+    "write_file",
+    "patch_file",
+    "run_command",
+    "search_text",
+    "load_skill",
+]
 
 [skills]
 enabled = true

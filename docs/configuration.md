@@ -26,20 +26,23 @@ config.base.toml → config.advance.toml → config.extends.toml
 
 ## 3. 最小本地配置
 
+base 已包含非秘密的默认模型服务、模型名和限额，本地通常只需提供密钥：
+
 ```toml
 [model]
-base_url = "https://your-openai-compatible-endpoint/v1"
 api_key = "replace-with-your-api-key"
-model = "your-model-name"
 ```
 
-缺少模型字段时，错误信息会指向 `config.extends.toml`。`api_key` 不实现 `Debug` 输出，避免被意外打印。
+如需更换 OpenAI 兼容服务，可在同一节覆盖 `base_url` 和 `model`。缺少模型字段时，错误信息会指向 `config.extends.toml`。`api_key` 不实现 `Debug` 输出，避免被意外打印。
 
 ## 4. 基础层
 
-`config.base.toml` 负责稳定默认值：
+`config.base.toml` 负责模型及工具的稳定默认值：
 
 ```toml
+[model]
+base_url = "https://your-openai-compatible-endpoint/v1"
+model = "your-model-name"
 max_tokens = 4096
 max_steps = 16
 max_tool_calls = 32
@@ -52,7 +55,7 @@ enabled = true
 paths = ["skills"]
 ```
 
-这些值可以由本地扩展覆盖。限额必须大于零。
+入库配置只包含非秘密端点和模型名，不包含 `api_key`。这些值都可以由本地扩展覆盖，限额必须大于零。
 
 ## 5. 高级编排层
 

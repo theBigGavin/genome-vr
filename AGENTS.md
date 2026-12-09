@@ -24,7 +24,7 @@
 ## 3. 配置与密钥
 
 - 配置只能按 `config.base.toml → config.advance.toml → config.extends.toml` 固定三层加载，不得新增并行入口或递归继承。
-- base 和 advance 入库，不得写入真实密钥、本地绝对路径或私人服务配置。
+- base 和 advance 入库，不得写入真实密钥、本地绝对路径或私人敏感信息；base 可以包含非秘密的默认模型端点、模型名和限额。
 - `config.extends.toml` 仅用于本地扩展和密钥，不得提交。
 - 自定义 Lane `prompt` 只替换角色开场；目标、Skill、项目模型和证据约束必须由宿主继续注入。
 - 不得把文档中的示例能力写成已实现能力，新增字段必须同步解析、校验、装配和测试。

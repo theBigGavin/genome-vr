@@ -21,16 +21,14 @@ Genome 是一个纯 Rust 编写的长期工程智能体。它面向“同一会�
 
 ### 配置本地模型
 
-在项目根目录创建 `config.extends.toml`：
+base 已提供默认模型服务、模型名和限额。你只需在项目根目录创建 `config.extends.toml` 并填写密钥：
 
 ```toml
 [model]
-base_url = "https://your-openai-compatible-endpoint/v1"
 api_key = "replace-with-your-api-key"
-model = "your-model-name"
 ```
 
-该文件包含本地扩展和密钥，已被 `.gitignore` 忽略。基础限额、工具和高级编排默认值已经由入库配置提供。
+如需使用其他 OpenAI 兼容服务，可在同一节覆盖 `base_url` 和 `model`。该文件包含本地扩展和密钥，已被 `.gitignore` 忽略；工具、Skill 和高级编排默认值由入库配置提供。
 
 ### 启动
 
@@ -46,7 +44,7 @@ cargo run
 
 | 顺序 | 文件 | 是否入库 | 职责 |
 |---|---|---|---|
-| 1 | `config.base.toml` | 是 | 基础限额、内置工具和 Skill 默认值 |
+| 1 | `config.base.toml` | 是 | 非秘密模型默认值、基础限额、内置工具和 Skill 默认值 |
 | 2 | `config.advance.toml` | 是 | 编排、内置 Lane 类型和能力模板 |
 | 3 | `config.extends.toml` | 否 | 本地模型、密钥、项目自定义 Lane、Skill 和 MCP |
 

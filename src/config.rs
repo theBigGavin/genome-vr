@@ -582,6 +582,23 @@ url = "http://localhost:8000/mcp"
     }
 
     #[test]
+    fn repository_base_contains_non_secret_model_defaults() {
+        let text = fs::read_to_string("config.base.toml").unwrap();
+        let base: toml::Value = toml::from_str(&text).unwrap();
+        let model = base["model"].as_table().expect("base 缺少 [model]");
+        assert!(
+            model["base_url"]
+                .as_str()
+                .is_some_and(|url| url.starts_with("https://"))
+        );
+        assert!(!model["model"].as_str().unwrap_or_default().is_empty());
+        assert_eq!(model["max_tokens"].as_integer(), Some(4096));
+        assert_eq!(model["max_steps"].as_integer(), Some(16));
+        assert_eq!(model["max_tool_calls"].as_integer(), Some(32));
+        assert!(!model.contains_key("api_key"), "入库 base 不得包含模型密钥");
+    }
+
+    #[test]
     fn removed_extend_directive_is_rejected() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("model.toml");
