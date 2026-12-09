@@ -46,7 +46,14 @@ jobs:
         run: "cargo test --locked --lib orchestrator:: -- --test-threads=2"
 
       - name: Run remaining library tests
-        run: "cargo test --locked --lib -- --skip tool:: --skip orchestrator:: --test-threads=2"
+        run: |
+          for module in agent background config context discussion input lane logging model project role skill slice terminal tui work; do
+            echo "== Library module: ${module} =="
+            if ! cargo test --locked --lib "${module}::" -- --test-threads=2; then
+              echo "::error title=Remaining library tests failed::Module ${module} failed"
+              exit 1
+            fi
+          done
 
       - name: Run binary tests
         run: cargo test --locked --bin genome-vr -- --test-threads=2
