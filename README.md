@@ -56,6 +56,7 @@ cargo run
 cargo fmt
 cargo test -- --test-threads=4
 cargo clippy --all-targets -- -D warnings
+python3 scripts/check_release.py
 git diff --check
 ```
 

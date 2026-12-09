@@ -26,7 +26,7 @@
 - [ ] Markdown 相对链接有效；
 - [ ] 角色提示词变化已同步快照；
 - [ ] 测试数量以本次实际输出为准，不在文档中写需要持续手工维护的总数；
-- [ ] 完整测试、Clippy、`cargo test --test documentation` 和 `git diff --check` 已运行；
+- [ ] 完整测试、Clippy、`cargo test --test documentation`、`python3 scripts/check_release.py` 和 `git diff --check` 已运行；
 - [ ] 提交说明同时覆盖行为、验证和文档变化。
 
 ## 4. 文档所有权

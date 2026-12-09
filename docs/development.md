@@ -152,3 +152,18 @@ MCP Server 在 `config.extends.toml` 的 `[[mcp.servers]]` 中声明。`src/tool
 3. 按[文档维护规则](maintenance.md)更新 README 和对应设计文档；
 4. 运行 `git diff --check`，检查工作区只包含本任务文件；
 5. 提交信息说明实际行为变化，提交后核对状态。
+
+
+## 11. 发布构建与测试隔离
+
+`src/**` 内的单元测试、Mock 和测试专用辅助逻辑必须位于 `#[cfg(test)]` 下；集成测试位于 `tests/**`。`cargo build` 和 `cargo build --release` 不会编译这些测试模块，只有 `cargo test` 才会包含它们。不要以“发布时剔除源码目录”替代正确的条件编译隔离。
+
+发布前运行：
+
+```bash
+python3 scripts/check_release.py
+```
+
+脚本会执行 `cargo build --release`，并检查二进制中是否出现已知测试专用符号。该检查用于发现测试隔离被意外破坏，不能替代完整测试和人工审查。
+
+`src/tool/test_command.rs` 等名称中带 test 的文件可能是生产代码，判断依据应是它是否被正常执行路径依赖，而不是文件名。

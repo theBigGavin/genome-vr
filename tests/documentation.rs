@@ -50,3 +50,18 @@ fn canonical_config_has_no_parallel_entrypoint() {
         );
     }
 }
+
+#[test]
+fn release_check_is_available_and_targets_test_only_symbols() {
+    let script = fs::read_to_string("scripts/check_release.py").expect("缺少发布检查脚本");
+    assert!(script.contains("cargo\", \"build\", \"--release"));
+    for symbol in [
+        "slice_gate_",
+        "approved_go_project_commands",
+        "real_failure_resumes",
+        "FallibleProvider",
+        "MockProvider",
+    ] {
+        assert!(script.contains(symbol), "发布检查遗漏测试符号：{symbol}");
+    }
+}
