@@ -14,7 +14,7 @@ pub trait CommandApprover: Send + Sync {
     fn approve(&self, program: &str, args: &[String], working_dir: &std::path::Path) -> bool;
 }
 
-/// 只允许受控 Cargo/只读 Git 操作和 Go、npm、pytest 项目测试的命令工具。
+/// 只允许受控 Cargo/只读 Git 操作、Go 构建检查和项目测试，以及只读 gofmt 的命令工具。
 pub struct RunCommandTool {
     root: PathBuf,
     approver: Arc<dyn CommandApprover>,
@@ -40,7 +40,7 @@ impl Tool for RunCommandTool {
     }
 
     fn description(&self) -> &'static str {
-        "经用户批准后运行受控项目命令；支持 cargo check/test/fmt/clippy、go test、npm test、pytest 和只读 git status/diff/log"
+        "经用户批准后运行受控项目命令；支持 cargo check/test/fmt/clippy、go build/test/vet/gofmt -l、npm test、pytest 和只读 git status/diff/log"
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -49,7 +49,7 @@ impl Tool for RunCommandTool {
             "properties": {
                 "program": {
                     "type": "string",
-                    "enum": ["cargo", "git", "go", "npm", "pytest", "python", "python3"]
+                    "enum": ["cargo", "git", "go", "gofmt", "npm", "pytest", "python", "python3"]
                 },
                 "args": {
                     "type": "array",
@@ -127,7 +127,9 @@ fn validate_command(program: &str, args: &[String]) -> anyhow::Result<()> {
     let allowed = match program {
         "cargo" => matches!(subcommand, "check" | "test" | "fmt" | "clippy"),
         "git" => matches!(subcommand, "status" | "diff" | "log"),
-        "go" | "npm" | "pytest" | "python" | "python3" => super::is_project_test(program, args),
+        "go" => matches!(subcommand, "build" | "test" | "vet"),
+        "gofmt" => subcommand == "-l",
+        "npm" | "pytest" | "python" | "python3" => super::is_project_test(program, args),
         _ => bail!("不允许执行程序：{program}"),
     };
 
@@ -202,9 +204,12 @@ mod tests {
     }
 
     #[test]
-    fn allows_only_bounded_project_test_forms() {
+    fn allows_only_bounded_project_commands() {
         for (program, args) in [
+            ("go", vec!["build".into(), "./...".into()]),
             ("go", vec!["test".into(), "./...".into()]),
+            ("go", vec!["vet".into(), "./...".into()]),
+            ("gofmt", vec!["-l".into(), ".".into()]),
             ("npm", vec!["test".into()]),
             ("npm", vec!["run".into(), "test".into()]),
             ("npm", vec!["run".into(), "test:unit".into()]),
@@ -218,7 +223,8 @@ mod tests {
                 "{program} {args:?}"
             );
         }
-        assert!(validate_command("go", &["build".into(), "./...".into()]).is_err());
+        assert!(validate_command("go", &["run".into(), "main.go".into()]).is_err());
+        assert!(validate_command("gofmt", &["-w".into(), "math.go".into()]).is_err());
         assert!(validate_command("npm", &["run".into(), "build".into()]).is_err());
         assert!(validate_command("npm", &["run".into(), "test:watch".into()]).is_err());
         assert!(validate_command("python", &["-m".into(), "http.server".into()]).is_err());
@@ -265,6 +271,41 @@ mod tests {
         )?;
         let tool = RunCommandTool::new(directory.path().to_path_buf(), Arc::new(Allow));
         let output = tool.execute(r#"{"program":"npm","args":["test"],"timeout_secs":30}"#)?;
+        assert!(output.contains("exit status: 0"));
+        Ok(())
+    }
+
+    #[test]
+    fn approved_go_project_commands_run_real_checks() -> anyhow::Result<()> {
+        if std::process::Command::new("go")
+            .arg("version")
+            .output()
+            .is_err()
+        {
+            return Ok(());
+        }
+        let directory = tempfile::tempdir()?;
+        std::fs::write(
+            directory.path().join("go.mod"),
+            "module command-fixture\n\ngo 1.22\n",
+        )?;
+        std::fs::write(
+            directory.path().join("math.go"),
+            "package math\n\nfunc Add(left, right int) int { return left + right }\n",
+        )?;
+        std::fs::write(
+            directory.path().join("math_test.go"),
+            "package math\n\nimport \"testing\"\n\nfunc TestAdd(t *testing.T) {\n\tif Add(2, 3) != 5 {\n\t\tt.Fatal(\"add returned the wrong result\")\n\t}\n}\n",
+        )?;
+        let tool = RunCommandTool::new(directory.path().to_path_buf(), Arc::new(Allow));
+        for subcommand in ["test", "vet", "build"] {
+            let arguments = format!(
+                "{{\"program\":\"go\",\"args\":[\"{subcommand}\",\"./...\"],\"timeout_secs\":60}}"
+            );
+            let output = tool.execute(&arguments)?;
+            assert!(output.contains("exit status: 0"), "go {subcommand} 失败");
+        }
+        let output = tool.execute(r#"{"program":"gofmt","args":["-l","."],"timeout_secs":30}"#)?;
         assert!(output.contains("exit status: 0"));
         Ok(())
     }

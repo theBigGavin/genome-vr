@@ -436,3 +436,117 @@ test('adds two numbers', () => {
     println!("真实 Node 垂直切片验收通过：\n{}", result.answer);
     Ok(())
 }
+
+struct GoFixtureApproval {
+    root: PathBuf,
+}
+
+impl WriteApprover for GoFixtureApproval {
+    fn approve(&self, path: &Path, _existing: Option<&str>, _new_content: &str) -> bool {
+        path == self.root.join("math.go")
+    }
+}
+
+impl CommandApprover for GoFixtureApproval {
+    fn approve(&self, program: &str, _args: &[String], working_dir: &Path) -> bool {
+        matches!(program, "go" | "gofmt") && working_dir == self.root
+    }
+}
+
+#[tokio::test]
+#[ignore = "需要 config.extends.toml 中的真实模型服务和本机 Go，会产生 API 调用"]
+async fn real_go_slice_generates_go_test_evidence() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    fs::write(root.join("go.mod"), "module real-go-slice\n\ngo 1.22\n")?;
+    fs::write(
+        root.join("math.go"),
+        "package math\n\nfunc Add(left, right int) int {\n\treturn left - right\n}\n",
+    )?;
+    fs::write(
+        root.join("math_test.go"),
+        "package math\n\nimport \"testing\"\n\nfunc TestAdd(t *testing.T) {\n\tif Add(2, 3) != 5 {\n\t\tt.Fatalf(\"Add(2, 3) = %d, want 5\", Add(2, 3))\n\t}\n}\n",
+    )?;
+    let initial = Command::new("go")
+        .args(["test", "./..."])
+        .current_dir(&root)
+        .output()?;
+    anyhow::ensure!(!initial.status.success(), "Go 测试夹具一开始就应该失败");
+
+    let config = Config::load()?;
+    let approval = Arc::new(GoFixtureApproval { root: root.clone() });
+    let tools = Arc::new(ToolRegistry::new());
+    let mut builtin = BuiltinToolProvider::new(
+        root.clone(),
+        approval.clone(),
+        approval,
+        config.tools.clone(),
+    );
+    tools.load_from(&mut builtin).await?;
+    let provider = HttpProvider::new(
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(60))
+            .build()?,
+        config,
+    );
+    let limits = provider.agent_limits();
+    let store = WorkStore::open(&root.join("work.db"))?;
+    let mut orchestrator = Orchestrator::with_limits(provider, store, tools, limits)
+        .with_project_root(root.clone())
+        .with_vertical_slicing(true);
+    orchestrator
+        .handle(
+            "修复 math.go 中 Add 的实现缺陷。先运行 go test ./... 复现失败，\
+             只修改 math.go 做最小修复，保留 math_test.go 不变，\
+             最后重新运行 go test ./... 验证。不要新增依赖或修改 go.mod。",
+        )
+        .await?;
+    let pending = orchestrator
+        .pending_proposal()?
+        .context("Go 工程测试没有创建任务提案")?;
+    let result = orchestrator
+        .resolve_pending_proposal(true, &mut |_| {})
+        .await
+        .context("真实模型未能完成 Go 垂直切片")?;
+    let lane_id = result.lane_id.context("Go 执行结果没有关联 Lane")?;
+    let slices = orchestrator.store().vertical_slice_items(&pending.id)?;
+    anyhow::ensure!(!slices.is_empty());
+    anyhow::ensure!(
+        slices
+            .iter()
+            .all(|item| item.status == WorkStatus::Succeeded),
+        "Go 切片未通过验收：{slices:?}"
+    );
+
+    let agent_turn = orchestrator
+        .store()
+        .lane_work_items(&lane_id)?
+        .into_iter()
+        .rfind(|item| item.kind == "agent_turn")
+        .context("Go 切片缺少 Agent 工作单")?;
+    let evidence = orchestrator
+        .store()
+        .evidence_for_work_item(&agent_turn.id)?;
+    anyhow::ensure!(
+        evidence.iter().any(|record| record.kind == "test_success"),
+        "当前 Go 工作单没有 test_success"
+    );
+    let messages = orchestrator.store().lane_messages(&lane_id)?;
+    anyhow::ensure!(
+        has_real_test_success(&messages),
+        "Lane 中没有 Go 测试成功输出"
+    );
+
+    let source = fs::read_to_string(root.join("math.go"))?;
+    anyhow::ensure!(source.contains("left + right"), "Go Add 实现未正确修复");
+    let test_source = fs::read_to_string(root.join("math_test.go"))?;
+    anyhow::ensure!(test_source.contains("if Add(2, 3) != 5"), "Go 原测试被改动");
+    let final_test = Command::new("go")
+        .args(["test", "./..."])
+        .current_dir(&root)
+        .output()?;
+    anyhow::ensure!(final_test.status.success(), "宿主独立复验 Go 测试失败");
+
+    println!("真实 Go 垂直切片验收通过：\n{}", result.answer);
+    Ok(())
+}

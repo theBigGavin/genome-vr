@@ -48,9 +48,13 @@ cargo test --test real_vertical_slice \
 cargo test --test real_vertical_slice \
   real_node_slice_generates_npm_test_evidence \
   -- --ignored --nocapture --test-threads=1
+
+cargo test --test real_vertical_slice \
+  real_go_slice_generates_go_test_evidence \
+  -- --ignored --nocapture --test-threads=1
 ```
 
-工程测试在独立临时项目中执行，并限制可写文件和命令工作目录。宿主会独立复验，不能只根据 Agent 的回答判断通过。
+工程测试在独立临时项目中执行，并限制可写文件和命令工作目录。宿主会独立复验，不能只根据 Agent 的回答判断通过。Go 场景还会实际运行 `go vet ./...`、`go build ./...` 和只读 `gofmt -l .`，覆盖项目模型推荐的工程质量命令。
 
 ## 3. 执行模块代码地图
 
