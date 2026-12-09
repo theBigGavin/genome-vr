@@ -74,7 +74,8 @@ fn linux_tui_check_is_documented_and_uses_isolated_caches() {
         "/src:ro",
         "CARGO_HOME=/cargo",
         "CARGO_TARGET_DIR=/target",
-        "cargo test --locked --lib tui::",
+        "TEST_FILTER=\"${1:-tui::}\"",
+        "cargo test --locked --lib \"$TEST_FILTER\"",
     ] {
         assert!(script.contains(expected), "Linux TUI 复验缺少：{expected}");
     }

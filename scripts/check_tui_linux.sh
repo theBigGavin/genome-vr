@@ -4,6 +4,12 @@ set -euo pipefail
 ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
+if (( $# > 1 )); then
+  echo "用法：scripts/check_tui_linux.sh [测试过滤器]" >&2
+  exit 64
+fi
+TEST_FILTER="${1:-tui::}"
+
 if ! command -v docker >/dev/null 2>&1; then
   echo "错误：未找到 docker，无法运行 Linux 无 TTY 复验。" >&2
   exit 127
@@ -28,4 +34,4 @@ docker run --rm \
   --env CARGO_HOME=/cargo \
   --env CARGO_TARGET_DIR=/target \
   rust:bookworm \
-  bash -c 'cargo test --locked --lib tui:: -- --test-threads=2'
+  cargo test --locked --lib "$TEST_FILTER" -- --test-threads=2

@@ -27,10 +27,14 @@ TMPDIR="$PWD/.agent/test-tmp/default" cargo test -- --test-threads=4
 安装并启动 Docker 后，可在 macOS 或 Linux 主机上复验同一环境：
 
 ```bash
+# 运行全部 TUI 测试
 scripts/check_tui_linux.sh
+
+# 只运行指定过滤器匹配的测试
+scripts/check_tui_linux.sh tui::tests::plain_tui_does_not_initialize_a_terminal_backend
 ```
 
-脚本使用 `rust:bookworm`，不分配 TTY，以只读方式挂载源码，并以当前用户身份运行。Cargo 依赖和编译产物分别缓存到 `.agent/test-tmp/docker-cargo` 与 `.agent/test-tmp/docker-target`，不会写入源码目录；首次运行需要下载镜像和依赖。
+脚本使用 `rust:bookworm`，不分配 TTY，以只读方式挂载源码，并以当前用户身份运行。可选参数直接作为 `cargo test` 的测试过滤器；省略时默认为 `tui::`。Cargo 依赖和编译产物分别缓存到 `.agent/test-tmp/docker-cargo` 与 `.agent/test-tmp/docker-target`，不会写入源码目录；首次运行需要下载镜像和依赖。
 
 设计文档和唯一配置入口也有结构测试：
 
