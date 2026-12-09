@@ -1,4 +1,4 @@
-name: ci
+name: quality
 
 on:
   push:
@@ -59,11 +59,9 @@ jobs:
 
       - name: Check ignored real-model test discovery
         run: cargo test --locked --test real_vertical_slice -- --test-threads=1
-        if: always()
 
       - name: Check model provider test discovery
         run: cargo test --locked --test model_provider_compat -- --test-threads=1
-        if: always()
 
       - name: Run Clippy
         run: cargo clippy --all-targets -- -D warnings

@@ -171,7 +171,7 @@ python3 scripts/check_release.py
 
 ## 12. 持续集成
 
-`.github/workflows/ci.yml` 在 push 和 pull request 时执行：
+`.github/workflows/ci.yml` 中的 `quality` 工作流在 push 和 pull request 时执行：
 
 1. `cargo fmt --check`；
 2. 按 `tool`、`orchestrator` 和其他库模块，以及二进制、MCP 和测试发现分别检查，便于直接定位失败目标；
