@@ -65,3 +65,19 @@ fn release_check_is_available_and_targets_test_only_symbols() {
         assert!(script.contains(symbol), "发布检查遗漏测试符号：{symbol}");
     }
 }
+
+#[test]
+fn ci_workflow_covers_quality_gates_without_real_model_calls() {
+    let workflow = fs::read_to_string(".github/workflows/ci.yml").expect("缺少 CI 工作流");
+    for expected in [
+        "cargo fmt --check",
+        "cargo test --locked",
+        "cargo clippy --all-targets -- -D warnings",
+        "cargo test --test documentation",
+        "python3 scripts/check_release.py",
+        "git diff --check",
+    ] {
+        assert!(workflow.contains(expected), "CI 缺少质量门禁：{expected}");
+    }
+    assert!(!workflow.contains("--ignored"), "CI 不应调用真实模型测试");
+}

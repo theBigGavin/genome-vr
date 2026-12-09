@@ -67,7 +67,7 @@ cargo test --test model_provider_compat -- --ignored --nocapture
 cargo test --test real_vertical_slice -- --ignored --nocapture --test-threads=1
 ```
 
-测试约定与新增能力的方法见[开发指南](docs/development.md)。
+测试约定与新增能力的方法见[开发指南](docs/development.md)。GitHub Actions 会在 push 和 pull request 时自动执行同一套默认质量门禁，真实模型测试不在 CI 中运行。
 
 ## 设计文档
 

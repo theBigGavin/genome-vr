@@ -167,3 +167,19 @@ python3 scripts/check_release.py
 脚本会执行 `cargo build --release`，并检查二进制中是否出现已知测试专用符号。该检查用于发现测试隔离被意外破坏，不能替代完整测试和人工审查。
 
 `src/tool/test_command.rs` 等名称中带 test 的文件可能是生产代码，判断依据应是它是否被正常执行路径依赖，而不是文件名。
+
+
+## 12. 持续集成
+
+`.github/workflows/ci.yml` 在 push 和 pull request 时执行：
+
+1. `cargo fmt --check`；
+2. `cargo test --locked -- --test-threads=2`；
+3. `cargo clippy --all-targets -- -D warnings`；
+4. `cargo test --test documentation`；
+5. `python3 scripts/check_release.py`；
+6. `git diff --check`。
+
+CI 使用 Ubuntu，并安装 Rust stable、Go、Node.js 和 ripgrep，以覆盖 Go、npm 的真实项目命令测试。默认测试不会访问真实模型服务，也不应在工作流中加入 `--ignored` 测试或模型密钥。
+
+修改本地质量门禁时，必须在同一提交中同步 CI 工作流和 `tests/documentation.rs` 的结构检查，避免本地与 CI 规则漂移。
