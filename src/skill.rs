@@ -85,6 +85,26 @@ impl SkillRegistry {
         Ok(skill)
     }
 
+    /// 为单个 Lane 创建能力快照，不改变全局注册表或其他并行 Lane。
+    pub fn scoped(&self, allowed: &[String]) -> anyhow::Result<Self> {
+        let skills = self
+            .skills
+            .read()
+            .map_err(|_| anyhow::anyhow!("Skill 注册表读锁已损坏"))?;
+        let mut scoped = BTreeMap::new();
+        for name in allowed {
+            let skill = skills
+                .get(name)
+                .with_context(|| format!("Lane 配置了不存在的 Skill：{name}"))?;
+            scoped.insert(name.clone(), skill.clone());
+        }
+        Ok(Self {
+            project_root: self.project_root.clone(),
+            configured_paths: self.configured_paths.clone(),
+            skills: RwLock::new(scoped),
+        })
+    }
+
     /// 根据当前任务自主组合工程纪律；只选择已注册且允许模型调用的 Skill。
     pub fn automatic_for_task(&self, input: &str) -> anyhow::Result<Vec<SkillDocument>> {
         let text = input.to_lowercase();

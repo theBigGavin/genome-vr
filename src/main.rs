@@ -192,6 +192,8 @@ async fn main() -> anyhow::Result<()> {
     let mut tools_config = config.tools.clone();
     let mcp_config = config.mcp.clone();
     let skills_config = config.skills.clone();
+    let orchestration_config = config.orchestration.clone();
+    let lane_profiles = config.lanes.clone();
     if skills_config.enabled && !tools_config.builtin.iter().any(|name| name == "load_skill") {
         // 兼容显式列出旧工具集合的配置；Skill 总开关由 [skills] 控制。
         tools_config.builtin.push("load_skill".to_owned());
@@ -258,7 +260,8 @@ async fn main() -> anyhow::Result<()> {
     let limits = provider.agent_limits();
     let mut orchestrator = Orchestrator::with_limits(provider, work_store, tools, limits)
         .with_project_root(project_root)
-        .with_vertical_slicing(true);
+        .with_vertical_slicing(orchestration_config.vertical_slicing)
+        .with_lane_profiles(lane_profiles);
     if skills_config.enabled {
         orchestrator = orchestrator.with_skill_registry(Arc::clone(&skills));
     }

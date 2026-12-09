@@ -1,46 +1,18 @@
+# 配置按顺序合并：base → advance → extends → 当前文件。
+extends = ["config.base.toml", "config.advance.toml", "config.extends.toml"]
+
 [model]
 base_url = "https://your-openai-compatible-endpoint/v1"
 api_key = "replace-with-your-api-key"
 model = "your-model-name"
 
-# 模型单次生成上限
+# 当前文件优先级最高，可覆盖基础层默认值。
 max_tokens = 4096
-
-# 每轮 Agent 最多推理步数
 max_steps = 16
-
-# 每轮任务最多实际执行工具次数
 max_tool_calls = 32
 
-# 内置工具：read_file、list_dir、write_file、patch_file、run_command、search_text、load_skill
-[tools]
-builtin = ["read_file", "list_dir", "write_file", "patch_file", "run_command", "search_text", "load_skill"]
-
-# Skill 目录：每个子目录包含一个 SKILL.md，可通过 /skills reload 热重载。
-[skills]
-enabled = true
-paths = ["skills"]
-
-# 本地 stdio MCP Server 示例。将 enabled 改为 true 后启用。
-[[mcp.servers]]
-name = "echo"
-# transport = "stdio"（默认值，可省略）
-command = "python3"
-args = ["tests/fixtures/mcp_echo_server.py"]
-enabled = false
-approval = "ask" # allow / ask / deny
-tools = [] # 空列表表示允许全部工具；也可写成 ["echo"]
-request_timeout_ms = 10000
-max_output_chars = 12000
-
-# Streamable HTTP MCP Server 示例。
-[[mcp.servers]]
-name = "remote"
-transport = "http"
-url = "http://127.0.0.1:8000/mcp"
-bearer_token = "replace-with-your-token"
-enabled = false
-approval = "ask"
-tools = []
-request_timeout_ms = 10000
-max_output_chars = 12000
+# 可按项目覆盖 Lane 类型；未覆盖的类型沿用 config.advance.toml。
+[lanes.review]
+role = "review"
+skills = ["code-review"]
+mcp = []

@@ -1,7 +1,13 @@
-use std::{fs, path::PathBuf};
+use std::{
+    collections::{BTreeMap, HashSet},
+    fs,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context, bail};
 use serde::Deserialize;
+
+use crate::role::lane::LaneRole;
 
 /// 应用启动时需要的模型服务配置。
 ///
@@ -30,6 +36,42 @@ pub struct Config {
 
     #[serde(default)]
     pub skills: SkillsConfig,
+
+    #[serde(default)]
+    pub orchestration: OrchestrationConfig,
+
+    #[serde(default)]
+    pub lanes: BTreeMap<String, LaneProfileConfig>,
+}
+
+#[derive(Clone, Deserialize)]
+pub struct OrchestrationConfig {
+    #[serde(default = "default_vertical_slicing")]
+    pub vertical_slicing: bool,
+}
+
+impl Default for OrchestrationConfig {
+    fn default() -> Self {
+        Self {
+            vertical_slicing: default_vertical_slicing(),
+        }
+    }
+}
+
+const fn default_vertical_slicing() -> bool {
+    true
+}
+
+#[derive(Clone, Default, Deserialize)]
+pub struct LaneProfileConfig {
+    #[serde(default)]
+    pub role: LaneRole,
+    /// None 继承全局 Skill；Some([]) 表示该 Lane 禁用 Skill。
+    #[serde(default)]
+    pub skills: Option<Vec<String>>,
+    /// None 继承全部已启用 MCP；Some([]) 表示该 Lane 禁用 MCP。
+    #[serde(default)]
+    pub mcp: Option<Vec<String>>,
 }
 
 #[derive(Default, Deserialize)]
@@ -44,6 +86,10 @@ struct RawConfig {
     mcp: McpConfig,
     #[serde(default)]
     skills: SkillsConfig,
+    #[serde(default)]
+    orchestration: OrchestrationConfig,
+    #[serde(default)]
+    lanes: BTreeMap<String, LaneProfileConfig>,
     #[serde(default)]
     model: Option<ModelField>,
 }
@@ -206,13 +252,14 @@ const fn default_max_tool_calls() -> usize {
 impl Config {
     /// 从 TOML 文件加载配置。
     ///
-    /// 文件不存在、字段缺失或字段类型错误时，
-    /// 都会在启动阶段直接返回错误。
+    /// extends 按声明顺序加载，当前文件最后覆盖；表递归合并，数组整体替换。
+    /// 旧版不带 extends 的单文件配置保持原语义。
     pub fn load(path: &str) -> anyhow::Result<Self> {
-        let text = fs::read_to_string(path).with_context(|| format!("无法读取配置文件：{path}"))?;
-
-        let raw: RawConfig =
-            toml::from_str(&text).with_context(|| format!("无法解析配置文件：{path}"))?;
+        let mut visiting = HashSet::new();
+        let document = load_layered_document(Path::new(path), &mut visiting)?;
+        let raw: RawConfig = document
+            .try_into()
+            .with_context(|| format!("无法解析配置结构：{path}"))?;
         let (base_url, api_key, model_name, max_tokens, max_steps, max_tool_calls) = match raw.model
         {
             Some(ModelField::Name(model)) => (
@@ -250,6 +297,8 @@ impl Config {
             tools: raw.tools,
             mcp: raw.mcp,
             skills: raw.skills,
+            orchestration: raw.orchestration,
+            lanes: raw.lanes,
         };
 
         if config.max_tokens == 0 {
@@ -263,6 +312,66 @@ impl Config {
         }
 
         Ok(config)
+    }
+
+    pub fn lane_profile(&self, name: &str) -> LaneProfileConfig {
+        self.lanes.get(name).cloned().unwrap_or_default()
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct ExtendsField {
+    #[serde(default)]
+    extends: Vec<PathBuf>,
+}
+
+fn load_layered_document(
+    path: &Path,
+    visiting: &mut HashSet<PathBuf>,
+) -> anyhow::Result<toml::Value> {
+    let canonical = path
+        .canonicalize()
+        .with_context(|| format!("无法定位配置文件：{}", path.display()))?;
+    if !visiting.insert(canonical.clone()) {
+        bail!("配置 extends 存在循环引用：{}", canonical.display());
+    }
+    let text = fs::read_to_string(&canonical)
+        .with_context(|| format!("无法读取配置文件：{}", canonical.display()))?;
+    let inheritance: ExtendsField = toml::from_str(&text)
+        .with_context(|| format!("无法解析配置 extends：{}", canonical.display()))?;
+    let mut document: toml::Value = toml::from_str(&text)
+        .with_context(|| format!("无法解析配置文件：{}", canonical.display()))?;
+    let parent = canonical.parent().context("配置文件缺少父目录")?;
+    let mut merged = toml::Value::Table(toml::map::Map::new());
+    for extends in inheritance.extends {
+        let extends = if extends.is_absolute() {
+            extends
+        } else {
+            parent.join(extends)
+        };
+        let inherited = load_layered_document(&extends, visiting)?;
+        merge_toml(&mut merged, inherited);
+    }
+    if let Some(table) = document.as_table_mut() {
+        table.remove("extends");
+    }
+    merge_toml(&mut merged, document);
+    visiting.remove(&canonical);
+    Ok(merged)
+}
+
+fn merge_toml(base: &mut toml::Value, overlay: toml::Value) {
+    match (base.as_table_mut(), overlay) {
+        (Some(base), toml::Value::Table(overlay)) => {
+            for (key, value) in overlay {
+                if let Some(existing) = base.get_mut(&key) {
+                    merge_toml(existing, value);
+                } else {
+                    base.insert(key, value);
+                }
+            }
+        }
+        (_, overlay) => *base = overlay,
     }
 }
 
@@ -393,5 +502,71 @@ url = "http://localhost:8000/mcp"
         assert_eq!(config.tools.builtin.len(), 7);
         assert!(config.skills.enabled);
         assert_eq!(config.skills.paths, vec![PathBuf::from("skills")]);
+        assert!(config.orchestration.vertical_slicing);
+        assert_eq!(config.lane_profile("review").role, LaneRole::Review);
+        assert_eq!(config.lane_profile("review").mcp, Some(Vec::new()));
+        assert_eq!(config.lane_profile("missing").role, LaneRole::Worker);
+    }
+
+    #[test]
+    fn layered_config_merges_tables_and_overrides_arrays_in_order() {
+        let directory = tempfile::tempdir().unwrap();
+        fs::write(
+            directory.path().join("config.base.toml"),
+            "max_tokens = 2048\nmax_steps = 12\n[tools]\nbuiltin = [\"read_file\"]\n[skills]\nenabled = true\npaths = [\"skills\"]",
+        )
+        .unwrap();
+        fs::write(
+            directory.path().join("config.advance.toml"),
+            "max_steps = 24\n[orchestration]\nvertical_slicing = false\n[lanes.review]\nrole = \"review\"\nskills = [\"code-review\"]\nmcp = []",
+        )
+        .unwrap();
+        fs::write(
+            directory.path().join("config.extends.toml"),
+            "[tools]\nbuiltin = [\"read_file\", \"list_dir\"]\n[skills]\npaths = [\"project-skills\"]",
+        )
+        .unwrap();
+        let path = directory.path().join("config.toml");
+        fs::write(
+            &path,
+            r#"
+extends = ["config.base.toml", "config.advance.toml", "config.extends.toml"]
+base_url = "http://localhost:1234"
+api_key = "secret"
+model = "test"
+max_tokens = 8192
+
+[orchestration]
+vertical_slicing = true
+"#,
+        )
+        .unwrap();
+        let config = Config::load(path.to_str().unwrap()).unwrap();
+        assert_eq!(config.max_tokens, 8192);
+        assert_eq!(config.max_steps, 24);
+        assert_eq!(config.tools.builtin, vec!["read_file", "list_dir"]);
+        assert_eq!(config.skills.paths, vec![PathBuf::from("project-skills")]);
+        assert!(config.orchestration.vertical_slicing);
+        let review = config.lane_profile("review");
+        assert_eq!(review.role, LaneRole::Review);
+        assert_eq!(review.skills, Some(vec!["code-review".to_owned()]));
+        assert_eq!(review.mcp, Some(Vec::new()));
+    }
+
+    #[test]
+    fn layered_config_rejects_extend_cycles() {
+        let directory = tempfile::tempdir().unwrap();
+        fs::write(
+            directory.path().join("config.base.toml"),
+            "extends = [\"config.toml\"]",
+        )
+        .unwrap();
+        let path = directory.path().join("config.toml");
+        fs::write(&path, "extends = [\"config.base.toml\"]").unwrap();
+        let error = match Config::load(path.to_str().unwrap()) {
+            Ok(_) => panic!("循环 extends 不应加载成功"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("循环引用"));
     }
 }

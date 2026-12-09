@@ -29,7 +29,10 @@ use std::{
 use anyhow::bail;
 use tracing::{debug, info};
 
-use crate::model::{ToolCall, ToolDefinition};
+use crate::{
+    model::{ToolCall, ToolDefinition},
+    skill::SkillRegistry,
+};
 use process::CancellationToken;
 
 #[derive(Clone, Default)]
@@ -298,6 +301,50 @@ impl ToolRegistry {
             .read()
             .map(|tools| tools.contains_key(name))
             .unwrap_or(false)
+    }
+
+    /// 按 Lane 过滤 MCP Server，并可选替换为受限 Skill 注册表。
+    pub fn scoped_for_lane(
+        &self,
+        mcp_servers: Option<&[String]>,
+        skills: Option<Arc<SkillRegistry>>,
+    ) -> anyhow::Result<Self> {
+        let source = self
+            .tools
+            .read()
+            .map_err(|_| anyhow::anyhow!("工具注册表读锁已损坏"))?;
+        let mut scoped = Self::new();
+        for loaded in source.values() {
+            if let Some(server) = loaded.source.strip_prefix("mcp:")
+                && mcp_servers
+                    .is_some_and(|allowed| !allowed.iter().any(|allowed| allowed == server))
+            {
+                continue;
+            }
+            if loaded.name == "load_skill"
+                && let Some(skills) = &skills
+            {
+                if skills.summaries().is_empty() {
+                    continue;
+                }
+                scoped.register_loaded(LoadedTool {
+                    name: loaded.name.clone(),
+                    description: loaded.description.clone(),
+                    parameters: loaded.parameters.clone(),
+                    tool: Arc::new(LoadSkillTool::new(Arc::clone(skills))),
+                    source: loaded.source.clone(),
+                })?;
+                continue;
+            }
+            scoped.register_loaded(LoadedTool {
+                name: loaded.name.clone(),
+                description: loaded.description.clone(),
+                parameters: loaded.parameters.clone(),
+                tool: Arc::clone(&loaded.tool),
+                source: loaded.source.clone(),
+            })?;
+        }
+        Ok(scoped)
     }
 
     /// 每次模型请求都使用同一份注册表快照生成声明。

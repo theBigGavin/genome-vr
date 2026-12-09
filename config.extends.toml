@@ -1,0 +1,25 @@
+# Genome 项目扩展层：项目自己的 Skill、MCP 和后续扩展。
+# 数组整体覆盖；如需新增独立 MCP 配置，可在 config.toml 中再次覆盖。
+
+# 本地 stdio MCP Server 示例。将 enabled 改为 true 后启用。
+[[mcp.servers]]
+name = "echo"
+command = "python3"
+args = ["tests/fixtures/mcp_echo_server.py"]
+enabled = false
+approval = "ask"
+tools = []
+request_timeout_ms = 10000
+max_output_chars = 12000
+
+# Streamable HTTP MCP Server 示例。
+[[mcp.servers]]
+name = "remote"
+transport = "http"
+url = "http://127.0.0.1:8000/mcp"
+bearer_token = "replace-with-your-token"
+enabled = false
+approval = "ask"
+tools = []
+request_timeout_ms = 10000
+max_output_chars = 12000

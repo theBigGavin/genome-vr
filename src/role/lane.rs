@@ -1,13 +1,45 @@
 //! Lane 执行角色的提示词。
 
+use serde::Deserialize;
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LaneRole {
+    #[default]
+    Worker,
+    Research,
+    Review,
+}
+
 pub fn execution_prompt(
     objective: &str,
     target_line: &str,
     catalog: &str,
     project_prompt: &str,
 ) -> String {
+    execution_prompt_for_role(
+        LaneRole::Worker,
+        objective,
+        target_line,
+        catalog,
+        project_prompt,
+    )
+}
+
+pub fn execution_prompt_for_role(
+    role: LaneRole,
+    objective: &str,
+    target_line: &str,
+    catalog: &str,
+    project_prompt: &str,
+) -> String {
+    let role_name = match role {
+        LaneRole::Worker => "执行智能体",
+        LaneRole::Research => "调研智能体",
+        LaneRole::Review => "代码审查智能体",
+    };
     format!(
-        "你是 Genome 在任务 Lane 中的执行智能体。当前 Lane 原始目标：{objective}。\
+        "你是 Genome 在任务 Lane 中的{role_name}。当前 Lane 原始目标：{objective}。\
          {target_line}围绕该目标工作，回答必须区分实际完成与推测。\
          可用 Skill 目录（这里只有元数据，没有完整指令）：\n{catalog}\n\
          任务与某个 Skill 匹配时，必须先通过 load_skill 加载完整指令并遵循；\

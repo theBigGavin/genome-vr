@@ -16,6 +16,12 @@ pub struct SliceContract {
     pub test_seam: Option<String>,
     #[serde(default)]
     pub dependencies: Vec<String>,
+    #[serde(default = "default_lane_type")]
+    pub lane_type: String,
+}
+
+fn default_lane_type() -> String {
+    "default".to_owned()
 }
 
 impl SliceContract {
@@ -28,6 +34,7 @@ impl SliceContract {
             acceptance_criteria: vec!["满足当前目标，并提供真实验证证据".to_owned()],
             test_seam: None,
             dependencies: Vec::new(),
+            lane_type: default_lane_type(),
         }
     }
 
@@ -186,6 +193,7 @@ mod tests {
             acceptance_criteria: vec!["测试通过".to_owned()],
             test_seam: Some("现有测试".to_owned()),
             dependencies: dependencies.iter().map(|id| (*id).to_owned()).collect(),
+            lane_type: default_lane_type(),
         }
     }
 

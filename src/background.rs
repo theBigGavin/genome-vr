@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     path::PathBuf,
     sync::{
         Arc,
@@ -11,6 +12,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 use crate::{
     agent::AgentLimits,
+    config::LaneProfileConfig,
     discussion::{ProposalRecord, ProposalTarget},
     lane::LaneExecutionLocks,
     model::{ExecutionReport, ModelProvider, StreamEvent},
@@ -68,6 +70,7 @@ pub struct BackgroundManager<P: ModelProvider + Clone + Send + 'static> {
     skills: Option<Arc<SkillRegistry>>,
     project_root: Option<PathBuf>,
     vertical_slicing: bool,
+    lane_profiles: BTreeMap<String, LaneProfileConfig>,
     lane_locks: LaneExecutionLocks,
     sender: UnboundedSender<BackgroundEvent>,
     receiver: Option<UnboundedReceiver<BackgroundEvent>>,
@@ -93,6 +96,7 @@ impl<P: ModelProvider + Clone + Send + 'static> BackgroundManager<P> {
             skills: None,
             project_root: None,
             vertical_slicing: false,
+            lane_profiles: BTreeMap::new(),
             lane_locks: LaneExecutionLocks::default(),
             sender,
             receiver: Some(receiver),
@@ -120,6 +124,11 @@ impl<P: ModelProvider + Clone + Send + 'static> BackgroundManager<P> {
         self
     }
 
+    pub fn with_lane_profiles(mut self, profiles: BTreeMap<String, LaneProfileConfig>) -> Self {
+        self.lane_profiles = profiles;
+        self
+    }
+
     pub fn with_lane_locks(mut self, locks: LaneExecutionLocks) -> Self {
         self.lane_locks = locks;
         self
@@ -141,6 +150,7 @@ impl<P: ModelProvider + Clone + Send + 'static> BackgroundManager<P> {
                 let skills = self.skills.clone();
                 let project_root = self.project_root.clone();
                 let vertical_slicing = self.vertical_slicing;
+                let lane_profiles = self.lane_profiles.clone();
                 let lane_locks = self.lane_locks.clone();
                 handles.push(scope.spawn(move || {
                     let lane_id = request.lane_id.clone();
@@ -159,7 +169,8 @@ impl<P: ModelProvider + Clone + Send + 'static> BackgroundManager<P> {
                             }
                             orchestrator = orchestrator
                                 .with_lane_locks(lane_locks)
-                                .with_vertical_slicing(vertical_slicing);
+                                .with_vertical_slicing(vertical_slicing)
+                                .with_lane_profiles(lane_profiles);
                             if let Some(root) = project_root {
                                 orchestrator = orchestrator.with_project_root(root);
                             }
@@ -198,6 +209,7 @@ impl<P: ModelProvider + Clone + Send + 'static> BackgroundManager<P> {
         let skills = self.skills.clone();
         let project_root = self.project_root.clone();
         let vertical_slicing = self.vertical_slicing;
+        let lane_profiles = self.lane_profiles.clone();
         let lane_locks = self.lane_locks.clone();
         let sender = self.sender.clone();
         let session_path = work_db.clone();
@@ -239,7 +251,9 @@ impl<P: ModelProvider + Clone + Send + 'static> BackgroundManager<P> {
                         if let Some(root) = project_root {
                             orchestrator = orchestrator.with_project_root(root);
                         }
-                        orchestrator = orchestrator.with_vertical_slicing(vertical_slicing);
+                        orchestrator = orchestrator
+                            .with_vertical_slicing(vertical_slicing)
+                            .with_lane_profiles(lane_profiles);
                         let progress_sender = sender.clone();
                         let progress_session = session_path.clone();
                         orchestrator
@@ -362,6 +376,33 @@ mod tests {
         }
     }
 
+    #[derive(Clone)]
+    struct ReviewRoleProvider {
+        replies: Arc<Mutex<VecDeque<AssistantMessage>>>,
+    }
+
+    impl ModelProvider for ReviewRoleProvider {
+        async fn complete(
+            &mut self,
+            messages: &[crate::model::Message],
+            _tools: &[ToolDefinition],
+        ) -> anyhow::Result<AssistantMessage> {
+            if messages
+                .first()
+                .and_then(|message| message.content.as_deref())
+                .is_some_and(|content| content.contains("任务 Lane"))
+            {
+                let system = messages[0].content.as_deref().unwrap_or_default();
+                assert!(system.contains("代码审查智能体"));
+            }
+            self.replies
+                .lock()
+                .expect("测试回复锁不可用")
+                .pop_front()
+                .context("没有测试回复")
+        }
+    }
+
     #[tokio::test]
     async fn background_proposal_returns_before_lane_finishes() -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
@@ -456,6 +497,69 @@ mod tests {
         assert!(report.execution_id.is_some());
         assert_eq!(report.tool_calls.len(), 1);
         assert_eq!(report.tool_calls[0].name, "read_file");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn background_spawn_preserves_lane_role_profiles() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = WorkStore::open(&directory.path().join("work.db"))?;
+        let discussion = store.create_discussion("后台审查")?;
+        store.add_structured_note(
+            &discussion.id,
+            crate::discussion::NewNote {
+                kind: crate::discussion::NoteKind::UserInput,
+                title: "原始目标".to_owned(),
+                facts: Vec::new(),
+                content: "执行后台审查".to_owned(),
+                sources: vec!["user_input".to_owned()],
+                open_questions: Vec::new(),
+            },
+        )?;
+        let proposal = store.create_proposal(
+            &discussion.id,
+            crate::discussion::ProposalAction::NewLane,
+            None,
+            "review",
+            None,
+        )?;
+        store.confirm_proposal(&proposal.id, &proposal.content_hash)?;
+        let provider = ReviewRoleProvider {
+            replies: Arc::new(Mutex::new(VecDeque::from([
+                AssistantMessage {
+                    content: Some(r#"{"slices":[{"id":"review","title":"后台审查","value":"可信审查","execution_input":"审查项目","acceptance_criteria":["完成审查"],"dependencies":[],"lane_type":"review"}]}"#.into()),
+                    tool_calls: None,
+                },
+                AssistantMessage {
+                    content: Some("后台审查角色已生效".into()),
+                    tool_calls: None,
+                },
+            ]))),
+        };
+        let profiles = BTreeMap::from([(
+            "review".to_owned(),
+            LaneProfileConfig {
+                role: crate::role::lane::LaneRole::Review,
+                skills: None,
+                mcp: None,
+            },
+        )]);
+        let mut manager = BackgroundManager::new(provider, &store, Arc::new(ToolRegistry::new()))
+            .with_vertical_slicing(true)
+            .with_lane_profiles(profiles);
+        let mut receiver = manager.take_receiver().expect("应提供后台事件接收器");
+        manager.spawn(proposal)?;
+        let finished = tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(event) = receiver.recv().await {
+                if let BackgroundEvent::Finished(event) = event {
+                    return event;
+                }
+            }
+            panic!("后台事件通道提前关闭");
+        })
+        .await?;
+        let result = finished.result.expect("后台角色任务应成功");
+        assert!(result.answer.contains("后台审查角色已生效"));
         Ok(())
     }
 

@@ -2021,6 +2021,7 @@ mod tests {
             acceptance_criteria: vec!["测试通过".to_owned()],
             test_seam: None,
             dependencies: Vec::new(),
+            lane_type: "default".to_owned(),
         };
         let lane_a = store.create_lane("A")?;
         let lane_b = store.create_lane("B")?;

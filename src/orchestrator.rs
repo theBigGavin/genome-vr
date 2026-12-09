@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     path::PathBuf,
     sync::{Arc, atomic::AtomicUsize},
 };
@@ -12,6 +12,7 @@ use tracing::{debug, warn};
 use crate::{
     agent::{AgentLimits, run_agent_with_context_and_stream_events, runtime_time_message},
     background::{BackgroundEvent, BackgroundManager, BackgroundRunner, ParallelLaneRequest},
+    config::LaneProfileConfig,
     discussion::{ProposalAction, ProposalRecord, ProposalTarget},
     lane::LaneExecutionLocks,
     model::{ExecutionStage, Message, ModelProvider, StreamEvent},
@@ -65,6 +66,7 @@ pub struct Orchestrator<P: ModelProvider> {
     skills: Option<Arc<SkillRegistry>>,
     project_root: Option<PathBuf>,
     vertical_slicing: bool,
+    lane_profiles: BTreeMap<String, LaneProfileConfig>,
     lane_locks: LaneExecutionLocks,
     background: Option<Box<dyn BackgroundRunner>>,
 }
@@ -83,6 +85,7 @@ impl<P: ModelProvider> Orchestrator<P> {
             skills: None,
             project_root: None,
             vertical_slicing: false,
+            lane_profiles: BTreeMap::new(),
             lane_locks: LaneExecutionLocks::default(),
             background: None,
         }
@@ -114,6 +117,11 @@ impl<P: ModelProvider> Orchestrator<P> {
         self
     }
 
+    pub fn with_lane_profiles(mut self, profiles: BTreeMap<String, LaneProfileConfig>) -> Self {
+        self.lane_profiles = profiles;
+        self
+    }
+
     pub fn with_lane_locks(mut self, locks: LaneExecutionLocks) -> Self {
         self.lane_locks = locks;
         self
@@ -140,6 +148,7 @@ impl<P: ModelProvider> Orchestrator<P> {
             BackgroundManager::new(self.provider.clone(), &self.store, Arc::clone(&self.tools))
                 .with_limits(self.limits)
                 .with_vertical_slicing(self.vertical_slicing)
+                .with_lane_profiles(self.lane_profiles.clone())
                 .with_lane_locks(self.lane_locks.clone());
         if let Some(skills) = &self.skills {
             manager = manager.with_skills(Arc::clone(skills));
@@ -657,7 +666,9 @@ impl<P: ModelProvider> Orchestrator<P> {
                         .unwrap_or("当前工程目标"),
                 )
             };
-            let execution = self.execute_lane(lane_id, &input, target, on_event).await;
+            let execution = self
+                .execute_lane_as(&contract.lane_type, lane_id, &input, target, on_event)
+                .await;
             match execution {
                 Ok((answer, work_item)) => {
                     let failure = self.slice_validation_failure(contract, &work_item)?;
@@ -1061,6 +1072,37 @@ impl<P: ModelProvider> Orchestrator<P> {
         target: Option<&ProposalTarget>,
         on_event: &mut dyn FnMut(StreamEvent),
     ) -> anyhow::Result<(String, WorkItem)> {
+        self.execute_lane_as("default", lane_id, input, target, on_event)
+            .await
+    }
+
+    async fn execute_lane_as(
+        &mut self,
+        lane_type: &str,
+        lane_id: &str,
+        input: &str,
+        target: Option<&ProposalTarget>,
+        on_event: &mut dyn FnMut(StreamEvent),
+    ) -> anyhow::Result<(String, WorkItem)> {
+        let profile = self
+            .lane_profiles
+            .get(lane_type)
+            .cloned()
+            .unwrap_or_default();
+        let lane_skills = match (&self.skills, &profile.skills) {
+            (Some(registry), Some(allowed)) => Some(Arc::new(registry.scoped(allowed)?)),
+            (Some(registry), None) => Some(Arc::clone(registry)),
+            (None, Some(_)) => bail!("Lane 类型 {lane_type} 配置了 Skill，但宿主未启用 Skill"),
+            (None, None) => None,
+        };
+        let lane_tools = if profile.skills.is_some() || profile.mcp.is_some() {
+            Arc::new(
+                self.tools
+                    .scoped_for_lane(profile.mcp.as_deref(), lane_skills.clone())?,
+            )
+        } else {
+            Arc::clone(&self.tools)
+        };
         let _execution = self.lane_locks.lock(lane_id).await;
         let _lease = self
             .store
@@ -1073,8 +1115,7 @@ impl<P: ModelProvider> Orchestrator<P> {
             .map(|lane| lane.objective)
             .with_context(|| format!("执行 Lane 不存在：{lane_id}"))?;
         let mut messages = self.store.lane_messages(lane_id)?;
-        let catalog = self
-            .skills
+        let catalog = lane_skills
             .as_ref()
             .map(|skills| skills.catalog_prompt())
             .filter(|catalog| !catalog.is_empty())
@@ -1093,8 +1134,13 @@ impl<P: ModelProvider> Orchestrator<P> {
             .map(|root| ProjectModel::discover(root).map(|model| model.prompt()))
             .transpose()?
             .unwrap_or_else(|| "未提供项目根目录；需要项目事实时使用受控工具读取。".to_owned());
-        let system_prompt =
-            lane_role::execution_prompt(&objective, &target_line, &catalog, &project_prompt);
+        let system_prompt = lane_role::execution_prompt_for_role(
+            profile.role,
+            &objective,
+            &target_line,
+            &catalog,
+            &project_prompt,
+        );
 
         // 每次注入目标和最新目录，修复前已丢失历史的失败 Lane 也能按原目标恢复。
         let system_injected =
@@ -1106,7 +1152,7 @@ impl<P: ModelProvider> Orchestrator<P> {
         }
 
         let tool_context = ToolContext::default();
-        if let Some(skills) = &self.skills {
+        if let Some(skills) = &lane_skills {
             let automatic = skills.automatic_for_task(input)?;
             for skill in automatic {
                 debug!(skill = %skill.summary.name, "宿主自动加载工程 Skill");
@@ -1131,7 +1177,7 @@ impl<P: ModelProvider> Orchestrator<P> {
         let result = run_agent_with_context_and_stream_events(
             &mut self.provider,
             &mut messages,
-            &self.tools,
+            &lane_tools,
             self.limits,
             tool_context.clone(),
             &mut |event| {
@@ -1951,6 +1997,43 @@ mod tests {
         }
     }
 
+    struct LaneProfileCheckingProvider {
+        replies: VecDeque<AssistantMessage>,
+    }
+
+    impl ModelProvider for LaneProfileCheckingProvider {
+        async fn complete(
+            &mut self,
+            messages: &[Message],
+            _tools: &[ToolDefinition],
+        ) -> anyhow::Result<AssistantMessage> {
+            let Some(system) = messages
+                .first()
+                .and_then(|message| message.content.as_deref())
+            else {
+                bail!("Lane 请求缺少系统提示词");
+            };
+            if system.contains("任务 Lane") {
+                assert!(system.contains("代码审查智能体"));
+                assert!(system.contains("code-review：审查代码变更"));
+                assert!(!system.contains("tdd：测试驱动开发"));
+                assert!(messages.iter().any(|message| {
+                    message.role == "system"
+                        && message.content.as_deref().is_some_and(|content| {
+                            content.contains("宿主已根据当前任务自动加载 Skill：code-review")
+                        })
+                }));
+                assert!(!messages.iter().any(|message| {
+                    message.role == "system"
+                        && message.content.as_deref().is_some_and(|content| {
+                            content.contains("宿主已根据当前任务自动加载 Skill：tdd")
+                        })
+                }));
+            }
+            self.replies.pop_front().context("缺少 Lane 能力测试响应")
+        }
+    }
+
     struct TargetCheckingProvider {
         replies: VecDeque<AssistantMessage>,
     }
@@ -2057,6 +2140,7 @@ mod tests {
             acceptance_criteria: vec!["测试通过".to_owned()],
             test_seam: Some("cargo test".to_owned()),
             dependencies: Vec::new(),
+            lane_type: "default".to_owned(),
         }
     }
 
@@ -2880,6 +2964,105 @@ mod tests {
             orchestrator.store.work_item_skills(&items[0].id)?,
             vec!["diagnosing-bugs", "tdd"]
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn lane_profile_scopes_role_skills_and_mcp_without_mutating_globals() -> anyhow::Result<()>
+    {
+        let directory = tempfile::tempdir()?;
+        for (name, description, body) in [
+            ("code-review", "审查代码变更", "只依据证据审查"),
+            ("tdd", "测试驱动开发", "先建立回归测试"),
+        ] {
+            let skill = directory.path().join("skills").join(name);
+            std::fs::create_dir_all(&skill)?;
+            std::fs::write(
+                skill.join("SKILL.md"),
+                format!("---\nname: {name}\ndescription: {description}\n---\n{body}"),
+            )?;
+        }
+        let skills = Arc::new(SkillRegistry::new(
+            directory.path(),
+            &[std::path::PathBuf::from("skills")],
+        ));
+        skills.reload()?;
+        let provider = LaneProfileCheckingProvider {
+            replies: VecDeque::from([
+                AssistantMessage {
+                    content: None,
+                    tool_calls: Some(vec![ToolCall {
+                        id: "forbidden_mcp".to_owned(),
+                        function: FunctionCall {
+                            name: "mcp__remote__read".to_owned(),
+                            arguments: "{}".to_owned(),
+                        },
+                    }]),
+                },
+                AssistantMessage {
+                    content: None,
+                    tool_calls: Some(vec![ToolCall {
+                        id: "forbidden_skill".to_owned(),
+                        function: FunctionCall {
+                            name: "load_skill".to_owned(),
+                            arguments: r#"{"name":"tdd"}"#.to_owned(),
+                        },
+                    }]),
+                },
+                text_message("Lane 能力边界已验证"),
+                text_message("Lane 能力边界已验证"),
+            ]),
+        };
+        let store = WorkStore::open(&directory.path().join("work.db"))?;
+        let mut registry = ToolRegistry::new();
+        registry.register(ReadFileTool::new(std::env::current_dir()?))?;
+        registry.register(LoadSkillTool::new(Arc::clone(&skills)))?;
+        registry.register_loaded(crate::tool::LoadedTool {
+            name: "mcp__remote__read".to_owned(),
+            description: "模拟远程读取".to_owned(),
+            parameters: serde_json::json!({"type":"object"}),
+            tool: Arc::new(ReadFileTool::new(std::env::current_dir()?)),
+            source: "mcp:remote".to_owned(),
+        })?;
+        let profiles = BTreeMap::from([(
+            "review".to_owned(),
+            LaneProfileConfig {
+                role: lane_role::LaneRole::Review,
+                skills: Some(vec!["code-review".to_owned()]),
+                mcp: Some(Vec::new()),
+            },
+        )]);
+        let mut orchestrator = Orchestrator::with_tools(provider, store, Arc::new(registry))
+            .with_skill_registry(Arc::clone(&skills))
+            .with_lane_profiles(profiles);
+        let lane = orchestrator.store.create_lane("审查项目")?;
+        let contract = SliceContract {
+            id: "review".to_owned(),
+            title: "审查切片".to_owned(),
+            value: "可信审查".to_owned(),
+            execution_input: "审查项目".to_owned(),
+            acceptance_criteria: vec!["完成审查".to_owned()],
+            test_seam: None,
+            dependencies: Vec::new(),
+            lane_type: "review".to_owned(),
+        };
+        let result = orchestrator
+            .execute_slice_with_repair(&lane.id, &contract, None, &mut |_| {})
+            .await?;
+        assert_eq!(result.0, "Lane 能力边界已验证");
+
+        let tool_outputs = orchestrator
+            .store
+            .lane_messages(&lane.id)?
+            .into_iter()
+            .filter(|message| message.role == "tool")
+            .filter_map(|message| message.content)
+            .collect::<Vec<_>>();
+        assert_eq!(tool_outputs.len(), 2);
+        assert!(tool_outputs[0].contains("未知工具：mcp__remote__read"));
+        assert!(tool_outputs[1].contains("未找到 Skill：tdd"));
+        assert!(orchestrator.tools.contains("mcp__remote__read"));
+        assert_eq!(skills.summaries().len(), 2, "全局 Skill 不应被 Lane 裁剪");
         Ok(())
     }
 

@@ -1,0 +1,22 @@
+# Genome 高级编排层：垂直切片和 Lane 类型能力。
+
+[orchestration]
+vertical_slicing = true
+
+# 默认 Lane 保持原有行为：worker 角色，继承全部 Skill 和 MCP。
+[lanes.default]
+role = "worker"
+
+[lanes.worker]
+role = "worker"
+
+# 调研 Lane 只自动加载 research Skill，MCP 继承全局配置。
+[lanes.research]
+role = "research"
+skills = ["research"]
+
+# 审查 Lane 只使用 code-review Skill，并禁用 MCP（显式空数组）。
+[lanes.review]
+role = "review"
+skills = ["code-review"]
+mcp = []
