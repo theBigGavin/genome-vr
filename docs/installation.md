@@ -7,7 +7,7 @@
 `scripts/package_release.sh` 生成当前 macOS 架构的 tar.gz：
 
 ```bash
-scripts/package_release.sh v0.1.0
+scripts/package_release.sh v0.1.1
 ```
 
 产物位于 `dist/`：
@@ -50,7 +50,7 @@ curl -fsSL https://raw.githubusercontent.com/theBigGavin/genome-vr/master/script
 指定版本或 fork：
 
 ```bash
-export GENOME_VERSION=v0.1.0
+export GENOME_VERSION=v0.1.1
 export GENOME_REPOSITORY=owner/repository
 curl -fsSL https://raw.githubusercontent.com/$GENOME_REPOSITORY/master/scripts/install.sh | bash
 ```
@@ -73,9 +73,9 @@ genome doctor
 无需 Release 服务器即可验证同一流程：
 
 ```bash
-scripts/package_release.sh v0.1.0
+scripts/package_release.sh v0.1.1
 
-export GENOME_ARCHIVE="$PWD/dist/genome-v0.1.0-darwin-arm64.tar.gz"
+export GENOME_ARCHIVE="$PWD/dist/genome-v0.1.1-darwin-arm64.tar.gz"
 export GENOME_CHECKSUMS="$PWD/dist/SHA256SUMS"
 export GENOME_API_KEY="替换为真实密钥"
 scripts/install.sh
