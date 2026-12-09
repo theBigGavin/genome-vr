@@ -143,7 +143,7 @@ Lane 级 `mcp` 是 Server 名称白名单：省略表示继承，`mcp = ["remote
 
 ## 9. 安全与本地文件
 
-`run_command` 仅开放受控 Cargo 命令、只读 Git 操作，以及 `npm test` / `npm run test`（含 unit/integration 脚本）和 `python -m pytest` / `pytest`。命令白名单与 Evidence 共用同一测试命令判定，任意构建脚本、Python 模块或 Shell 命令不能借测试名义执行。
+`run_command` 仅开放受控 Cargo 命令、只读 Git 操作，以及 `go test ./...`、`npm test` / `npm run test`（含 unit/integration 脚本）和 `python -m pytest` / `pytest`。命令白名单与 Evidence 共用同一测试命令判定，任意构建脚本、Python 模块或 Shell 命令不能借测试名义执行。
 
 `.gitignore` 忽略 `config.extends.toml`，本地密钥不得写入入库的 base 或 advance。配置文件权限、环境变量密钥注入或 Secret Manager 可作为后续增强，但不能以文档承诺代替实际实现。
 

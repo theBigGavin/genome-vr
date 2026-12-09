@@ -14,7 +14,7 @@ pub trait CommandApprover: Send + Sync {
     fn approve(&self, program: &str, args: &[String], working_dir: &std::path::Path) -> bool;
 }
 
-/// 只允许受控 Cargo/只读 Git 操作和 npm、pytest 项目测试的命令工具。
+/// 只允许受控 Cargo/只读 Git 操作和 Go、npm、pytest 项目测试的命令工具。
 pub struct RunCommandTool {
     root: PathBuf,
     approver: Arc<dyn CommandApprover>,
@@ -40,7 +40,7 @@ impl Tool for RunCommandTool {
     }
 
     fn description(&self) -> &'static str {
-        "经用户批准后运行受控项目命令；支持 cargo check/test/fmt/clippy、npm test、pytest 和只读 git status/diff/log"
+        "经用户批准后运行受控项目命令；支持 cargo check/test/fmt/clippy、go test、npm test、pytest 和只读 git status/diff/log"
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -49,7 +49,7 @@ impl Tool for RunCommandTool {
             "properties": {
                 "program": {
                     "type": "string",
-                    "enum": ["cargo", "git", "npm", "pytest", "python", "python3"]
+                    "enum": ["cargo", "git", "go", "npm", "pytest", "python", "python3"]
                 },
                 "args": {
                     "type": "array",
@@ -127,7 +127,7 @@ fn validate_command(program: &str, args: &[String]) -> anyhow::Result<()> {
     let allowed = match program {
         "cargo" => matches!(subcommand, "check" | "test" | "fmt" | "clippy"),
         "git" => matches!(subcommand, "status" | "diff" | "log"),
-        "npm" | "pytest" | "python" | "python3" => super::is_project_test(program, args),
+        "go" | "npm" | "pytest" | "python" | "python3" => super::is_project_test(program, args),
         _ => bail!("不允许执行程序：{program}"),
     };
 
@@ -204,6 +204,7 @@ mod tests {
     #[test]
     fn allows_only_bounded_project_test_forms() {
         for (program, args) in [
+            ("go", vec!["test".into(), "./...".into()]),
             ("npm", vec!["test".into()]),
             ("npm", vec!["run".into(), "test".into()]),
             ("npm", vec!["run".into(), "test:unit".into()]),
@@ -217,6 +218,7 @@ mod tests {
                 "{program} {args:?}"
             );
         }
+        assert!(validate_command("go", &["build".into(), "./...".into()]).is_err());
         assert!(validate_command("npm", &["run".into(), "build".into()]).is_err());
         assert!(validate_command("npm", &["run".into(), "test:watch".into()]).is_err());
         assert!(validate_command("python", &["-m".into(), "http.server".into()]).is_err());

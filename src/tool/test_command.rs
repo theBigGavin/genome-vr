@@ -6,6 +6,7 @@ pub(crate) fn is_project_test(program: &str, args: &[String]) -> bool {
     };
     match program {
         "cargo" => subcommand == "test",
+        "go" => subcommand == "test",
         "npm" => {
             subcommand == "test"
                 || (subcommand == "run"
@@ -33,6 +34,7 @@ mod tests {
     fn recognizes_all_supported_project_test_forms() {
         for (program, arguments) in [
             ("cargo", args(&["test", "--workspace"])),
+            ("go", args(&["test", "./..."])),
             ("npm", args(&["test"])),
             ("npm", args(&["run", "test"])),
             ("pytest", args(&["-q"])),
@@ -50,6 +52,7 @@ mod tests {
     fn rejects_non_test_or_arbitrary_commands() {
         for (program, arguments) in [
             ("cargo", args(&["check"])),
+            ("go", args(&["build", "./..."])),
             ("npm", args(&["run", "build"])),
             ("npm", args(&["run", "test:watch"])),
             ("python", args(&["-m", "http.server"])),

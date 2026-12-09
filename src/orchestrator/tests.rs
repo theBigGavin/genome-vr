@@ -552,6 +552,7 @@ fn test_evidence_requires_a_real_successful_project_test_result() {
     for arguments in [
         r#"{"program":"cargo","args":["test"]}"#,
         r#"{"program":"npm","args":["test"]}"#,
+        r#"{"program":"go","args":["test","./..."]}"#,
         r#"{"program":"npm","args":["run","test"]}"#,
         r#"{"program":"pytest","args":["-q"]}"#,
         r#"{"program":"python","args":["-m","pytest","-q"]}"#,
@@ -578,6 +579,7 @@ fn test_evidence_requires_a_real_successful_project_test_result() {
     );
     for arguments in [
         r#"{"program":"cargo","args":["check"]}"#,
+        r#"{"program":"go","args":["build","./..."]}"#,
         r#"{"program":"npm","args":["run","build"]}"#,
         r#"{"program":"npm","args":["run","test:watch"]}"#,
         r#"{"program":"python","args":["-m","http.server"]}"#,

@@ -78,14 +78,14 @@ pending → ready → running → succeeded
 有效 `test_success` 必须同时满足：
 
 1. 属于当前工作单，不能来自 Lane 的历史工作单；
-2. 是真实的 `cargo test`、`npm test` / `npm run test`（含 `test:unit`、`test:integration`）或 `python -m pytest` / `pytest` 调用；
+2. 是真实的 `cargo test`、`go test ./...`、`npm test` / `npm run test`（含 `test:unit`、`test:integration`）或 `python -m pytest` / `pytest` 调用；
 3. 工具结果首行退出状态为 `exit status: 0`；
 4. 发生在最后一次成功源码修改之后；
 5. 是该修改后的最后一次测试。
 
 `write_file`、`patch_file`、实际修改源码的 `cargo fmt` 和 `cargo clippy --fix` 会使此前测试过期。先成功后失败时，最后一次失败优先。输出后文出现伪造的 `exit status: 0` 不会改变首行真实状态。
 
-当前门禁识别 `cargo test`、npm 的 `test` / `test:unit` / `test:integration` 脚本和 pytest。其他语言或自定义测试命令需要扩展同样的结构化证据规则。
+当前门禁识别 `cargo test`、`go test ./...`、npm 的 `test` / `test:unit` / `test:integration` 脚本和 pytest。其他语言或自定义测试命令需要扩展同样的结构化证据规则。
 
 ## 8. 主 Agent 复核
 

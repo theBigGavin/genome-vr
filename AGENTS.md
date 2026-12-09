@@ -17,7 +17,7 @@
 - 测试证据必须属于当前工作单，不得复用同一 Lane 的历史工作单结果。
 - 有效成功测试必须发生在最后一次源码修改之后，并且是该修改后的最后一次测试。
 - 先测后改的结果过期；先成功后失败时，最后一次失败优先。
-- 当前结构化测试成功证据支持 `cargo test`、`npm test` / `npm run test`（含 unit/integration 脚本）以及 `python -m pytest` / `pytest`，不得据此宣称其他测试生态已有同等门禁。
+- 当前结构化测试成功证据支持 `cargo test`、`go test ./...`、`npm test` / `npm run test`（含 unit/integration 脚本）以及 `python -m pytest` / `pytest`，不得据此宣称其他测试生态已有同等门禁。
 - 主 Agent 复核不可用时，必须明确标记“未经二次验收”，不得隐藏降级。
 - 自动修复必须有界；不得无限重试或靠重复说明掩盖失败。
 
