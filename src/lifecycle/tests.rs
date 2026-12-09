@@ -55,6 +55,54 @@ async fn config_init_and_doctor_validate_a_real_installation() -> anyhow::Result
     Ok(())
 }
 
+#[tokio::test]
+async fn model_doctor_includes_http_details_and_redacts_the_key() -> anyhow::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = [0_u8; 1024];
+        let _ = socket.read(&mut request).await.unwrap();
+        let body = r#"{"message":"invalid api key","echo":"test-secret"}"#;
+        let response = format!(
+            "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        socket.write_all(response.as_bytes()).await.unwrap();
+    });
+    let (_directory, paths) = installed_fixture()?;
+    config_init(
+        &paths,
+        ConfigInitOptions {
+            api_key: Some("test-secret".to_owned()),
+            base_url: Some(format!("http://{address}/v1")),
+            model: Some("test-model".to_owned()),
+        },
+    )?;
+    let report = doctor::run(
+        &paths,
+        doctor::DoctorOptions {
+            check_model: true,
+            ..doctor::DoctorOptions::default()
+        },
+    )
+    .await?;
+    let model = report
+        .checks
+        .iter()
+        .find(|check| check.name == "model")
+        .unwrap();
+    assert_eq!(model.status, doctor::CheckStatus::Fail);
+    assert!(model.message.contains("HTTP 401 Unauthorized"));
+    assert!(model.message.contains("invalid api key"));
+    assert!(model.message.contains("/v1/models"));
+    assert!(!model.message.contains("test-secret"));
+    Ok(())
+}
+
 #[test]
 fn config_init_inherits_base_model_defaults() -> anyhow::Result<()> {
     let (_directory, paths) = installed_fixture()?;

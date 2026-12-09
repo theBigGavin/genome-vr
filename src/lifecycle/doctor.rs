@@ -169,16 +169,64 @@ async fn check_model(config: &crate::config::Config, report: &mut DoctorReport) 
             return;
         }
     };
-    match client.get(url).bearer_auth(&config.api_key).send().await {
-        Ok(response) if response.status().is_success() => {
-            report.push("model", CheckStatus::Pass, "模型服务认证与连接成功");
+    match client.get(&url).bearer_auth(&config.api_key).send().await {
+        Ok(response) => {
+            let status = response.status();
+            let body = match response.text().await {
+                Ok(body) => sanitize_model_body(&body, &config.api_key),
+                Err(error) => format!("<无法读取响应体：{error}>"),
+            };
+            if status.is_success() {
+                report.push(
+                    "model",
+                    CheckStatus::Pass,
+                    format!("GET {url}\n模型服务认证与连接成功"),
+                );
+                return;
+            }
+            let hint = match status {
+                reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN => {
+                    "检查 API Key 是否正确、是否过期，以及账号是否有该模型的访问权限。"
+                }
+                reqwest::StatusCode::NOT_FOUND => {
+                    "服务可能不支持 GET /models，或 base_url 路径错误；检查是否需要 /v1，以及服务商的模型列表接口。"
+                }
+                reqwest::StatusCode::TOO_MANY_REQUESTS => {
+                    "模型服务正在限流；检查账号配额、并发限制和可用额度。"
+                }
+                status if status.is_server_error() => {
+                    "模型服务商内部错误；保留响应体用于排查，并检查服务状态或稍后重试。"
+                }
+                _ => "检查 OpenAI 兼容协议、请求路径和服务端返回的具体错误。",
+            };
+            report.push(
+                "model",
+                CheckStatus::Fail,
+                format!("GET {url}\nHTTP {status}\n{hint}\n响应体：{body}"),
+            );
         }
-        Ok(response) => report.push(
+        Err(error) => report.push(
             "model",
             CheckStatus::Fail,
-            format!("模型服务返回 HTTP {}", response.status()),
+            format!("GET {url}\n请求失败：{:#}", anyhow::Error::new(error)),
         ),
-        Err(error) => report.push("model", CheckStatus::Fail, error.to_string()),
+    }
+}
+
+fn sanitize_model_body(body: &str, api_key: &str) -> String {
+    let redacted = if api_key.is_empty() {
+        body.to_owned()
+    } else {
+        body.replace(api_key, "[REDACTED]")
+    };
+    const MAX_CHARS: usize = 4_000;
+    if redacted.chars().count() > MAX_CHARS {
+        format!(
+            "{}……<响应体已截断>",
+            redacted.chars().take(MAX_CHARS).collect::<String>()
+        )
+    } else {
+        redacted
     }
 }
 
