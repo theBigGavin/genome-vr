@@ -82,6 +82,18 @@ fn release_lifecycle_assets_and_recovery_tests_exist() {
     for platform in ["darwin-arm64", "darwin-x86_64", "SHA256SUMS"] {
         assert!(release.contains(platform), "Release 工作流缺少：{platform}");
     }
+    let installer = fs::read_to_string("scripts/install.sh").unwrap();
+    for expected in [
+        ".zprofile",
+        ".bash_profile",
+        "Genome PATH",
+        "GENOME_NO_PATH",
+    ] {
+        assert!(
+            installer.contains(expected),
+            "安装器 PATH 配置缺少：{expected}"
+        );
+    }
     let package = fs::read_to_string("scripts/package_release.sh").unwrap();
     for expected in [
         "NOTARY_PROFILE",

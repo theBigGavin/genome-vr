@@ -113,9 +113,30 @@ if [[ "${GENOME_NO_SERVICE:-0}" != "1" ]]; then
   "$GENOME_PREFIX/bin/genome-vr" doctor --require-service
 fi
 
+PATH_PROFILE=""
+if [[ "${GENOME_NO_PATH:-0}" != "1" ]]; then
+  case "$(basename "${SHELL:-}")" in
+    zsh) PATH_PROFILE="$HOME/.zprofile" ;;
+    bash) PATH_PROFILE="$HOME/.bash_profile" ;;
+    *) PATH_PROFILE="$HOME/.profile" ;;
+  esac
+  if [[ ! -f "$PATH_PROFILE" ]] || ! grep -Fq ">>> Genome PATH >>>" "$PATH_PROFILE"; then
+    {
+      printf '\n# >>> Genome PATH >>>\n'
+      printf 'export PATH=%q:"$PATH"\n' "$GENOME_PREFIX/bin"
+      printf '# <<< Genome PATH <<<\n'
+    } >> "$PATH_PROFILE"
+  fi
+fi
+
 cat <<EOF
 安装完成。
 可执行文件：$GENOME_PREFIX/bin/genome
 数据目录：$GENOME_HOME
-请将 $GENOME_PREFIX/bin 加入 PATH，或直接运行 $GENOME_PREFIX/bin/genome。
 EOF
+if [[ -n "$PATH_PROFILE" ]]; then
+  echo "PATH 已写入：$PATH_PROFILE"
+  echo "当前终端请执行：source \"$PATH_PROFILE\"；新终端会直接生效。"
+else
+  echo "未修改 shell 配置，请将 $GENOME_PREFIX/bin 加入 PATH。"
+fi
