@@ -36,10 +36,7 @@ use tracing_subscriber::{Layer as _, layer::SubscriberExt, reload, util::Subscri
 const SESSION_DIR: &str = "sessions";
 const DEFAULT_SESSION: &str = "default";
 
-const SYSTEM_PROMPT: &str = "你是 Genome，一个简洁、准确的编程智能体。\
-     需要了解项目时，优先使用可用工具获取真实信息，不要猜测文件内容。\
-     工具尚未返回结果时，不要声称已经读取或查看。\
-     如果工具执行失败，说明原因并选择合理的替代方案。";
+const SYSTEM_PROMPT: &str = genome_vr::role::main_agent::SESSION_PROMPT;
 
 /// 终端写入审批：TUI 内按 Y 批准，非 TTY 回退为完整输入 yes。
 struct CliWriteApprover {

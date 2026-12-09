@@ -13,6 +13,7 @@ pub mod logging;
 pub mod model;
 pub mod orchestrator;
 pub mod project;
+pub mod role;
 pub mod skill;
 pub mod slice;
 pub mod terminal;

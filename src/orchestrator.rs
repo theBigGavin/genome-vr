@@ -16,6 +16,7 @@ use crate::{
     lane::LaneExecutionLocks,
     model::{ExecutionStage, Message, ModelProvider, StreamEvent},
     project::ProjectModel,
+    role::{lane as lane_role, main_agent as main_role},
     skill::SkillRegistry,
     slice::{SliceContract, SlicePlan, parse_slice_plan},
     tool::{ToolContext, ToolRegistry},
@@ -476,15 +477,7 @@ impl<P: ModelProvider> Orchestrator<P> {
             .collect::<Vec<_>>()
             .join("\n");
 
-        let mut messages = vec![Message::text(
-            "system",
-            "你是 Genome 主 Agent，正在协助用户讨论一个尚未确认的执行提案。\
-             你的任务是回答疑问、解释方案、比较取舍并根据讨论完善建议。\
-             当前不能执行任何工具、修改文件或运行命令，也不能把讨论视为确认执行。\
-             不得声称已经读取、查看、修改或执行了任何文件、目录、命令或工具，\
-             不得编造包名、路径、文件内容、测试结果或其他具体事实；不确定时明确说明。\
-             如果用户仍在讨论，不要催促其确认；回答后自然说明可以继续讨论，也可以明确确认执行。",
-        )];
+        let mut messages = vec![Message::text("system", main_role::DISCUSSION_PROMPT)];
         messages.insert(1, runtime_time_message());
         messages.extend_from_slice(history);
         messages.push(Message::text(
@@ -532,17 +525,7 @@ impl<P: ModelProvider> Orchestrator<P> {
         history: &[Message],
         on_event: &mut dyn FnMut(StreamEvent),
     ) -> anyhow::Result<ConfirmationDecision> {
-        let mut messages = vec![Message::text(
-            "system",
-            "你是 Genome 主 Agent 的确认意图分析器。你在分析用户对待确认提案的真实意图，只输出 JSON：\
-             {\"decision\":\"confirm\"} 表示明确同意执行；\
-             {\"decision\":\"discuss\"} 表示继续讨论、提问、修改方案或要求解释；\
-             {\"decision\":\"reject\"} 表示拒绝；\
-             {\"decision\":\"postpone\"} 表示暂缓；\
-             {\"decision\":\"new_topic\"} 表示跳到其他话题；\
-             {\"decision\":\"unclear\"} 表示仍不确定。\
-             超时、沉默或含糊措辞都不能视为 confirm。",
-        )];
+        let mut messages = vec![Message::text("system", main_role::CONFIRMATION_PROMPT)];
         messages.insert(1, runtime_time_message());
         messages.extend_from_slice(history);
         messages.push(Message::text(
@@ -585,16 +568,7 @@ impl<P: ModelProvider> Orchestrator<P> {
             .transpose()?
             .unwrap_or_default();
         let messages = vec![
-            Message::text(
-                "system",
-                "你是 Genome 的垂直切片规划器。只输出 JSON，不输出 Markdown：\
-                 {\"slices\":[{\"id\":\"slice-1\",\"title\":\"...\",\"value\":\"...\",\
-                 \"execution_input\":\"...\",\"acceptance_criteria\":[\"...\"],\
-                 \"test_seam\":\"...\",\"dependencies\":[\"slice-1\"]}]}。\
-                 每个切片必须交付可独立运行和验证的端到端行为，不得按数据库、实现、测试等水平技术层拆分。\
-                 小任务只生成一个切片；复杂功能先给最薄但完整的切片，再逐步扩展。\
-                 依赖必须使用切片 id，未知依赖和环都不允许。",
-            ),
+            Message::text("system", main_role::SLICE_PLANNER_PROMPT),
             runtime_time_message(),
             Message::text(
                 "user",
@@ -1020,20 +994,7 @@ impl<P: ModelProvider> Orchestrator<P> {
             })).collect::<Vec<_>>()
         }))?;
 
-        let mut messages = vec![Message::text(
-            "system",
-            "你是 Genome 主 Agent 的内部路由器。根据用户输入、最近主会话和 Lane 索引，只输出 JSON：\
-             {\"action\":\"direct\"} 用于普通交流、知识问答、历史回顾、状态询问和总结，\
-             不要求实际执行动作的场合；\
-             {\"action\":\"continue\",\"lane_id\":\"...\"} 用于继续已有目标；\
-             {\"action\":\"new\",\"objective\":\"简短目标\"} 用于新的独立目标。\
-             不得编造不存在的 lane_id，不要输出 Markdown。\
-             涉及本地文件、代码项目、运行命令或当前环境且要求实际行动时，必须选择 new 或 continue。\
-             用户要求继续、接着做或恢复失败任务时，必须优先 continue 最近的 failed Lane，\
-             除非用户明确要求全新任务，否则不得把恢复请求路由为 new。\
-             如果用户只是询问过去做了什么、讨论内容或当前状态，即使涉及代码和工具，\
-             也必须 direct，不得把回顾历史当成新任务。",
-        )];
+        let mut messages = vec![Message::text("system", main_role::ROUTER_PROMPT)];
         messages.insert(1, runtime_time_message());
         messages.extend_from_slice(history);
         messages.push(Message::text(
@@ -1079,10 +1040,7 @@ impl<P: ModelProvider> Orchestrator<P> {
             })).collect::<Vec<_>>()
         }))?;
 
-        let mut messages = vec![Message::text(
-            "system",
-            "你是 Genome，一个简洁、准确的长期智能体。",
-        )];
+        let mut messages = vec![Message::text("system", main_role::DIRECT_PROMPT)];
         messages.insert(1, runtime_time_message());
         messages.extend_from_slice(history);
         messages.push(Message::text(
@@ -1135,14 +1093,8 @@ impl<P: ModelProvider> Orchestrator<P> {
             .map(|root| ProjectModel::discover(root).map(|model| model.prompt()))
             .transpose()?
             .unwrap_or_else(|| "未提供项目根目录；需要项目事实时使用受控工具读取。".to_owned());
-        let system_prompt = format!(
-            "你是 Genome 在任务 Lane 中的执行智能体。当前 Lane 原始目标：{objective}。\
-             {target_line}围绕该目标工作，回答必须区分实际完成与推测。\
-             可用 Skill 目录（这里只有元数据，没有完整指令）：\n{catalog}\n\
-             任务与某个 Skill 匹配时，必须先通过 load_skill 加载完整指令并遵循；\
-             不匹配时不要加载，不得臆造不存在的 Skill 或指令。\n\
-             项目实时工程模型（按项目文件即时生成）：\n{project_prompt}"
-        );
+        let system_prompt =
+            lane_role::execution_prompt(&objective, &target_line, &catalog, &project_prompt);
 
         // 每次注入目标和最新目录，修复前已丢失历史的失败 Lane 也能按原目标恢复。
         let system_injected =
@@ -1352,15 +1304,7 @@ impl<P: ModelProvider> Orchestrator<P> {
                 .collect::<Vec<_>>();
 
             let messages = vec![
-                Message::text(
-                    "system",
-                    format!(
-                        "你是 Genome 主 Agent，负责验收 Lane 结果。根据用户目标、Worker 回答、\
-                         工作单、Evidence 和真实工具输出给出最终回答。测试通过、文件修改等声明必须有相应证据；\
-                         必须核对用户指定路径与工具参数，回答中的具体名称、数值和结论必须能在工具输出中找到依据；\
-                         证据不足或目标不一致时明确指出，不得补写不存在的结果。保持简洁。{review_discipline}"
-                    ),
-                ),
+                Message::text("system", main_role::verification_prompt(&review_discipline)),
                 runtime_time_message(),
                 Message::text(
                     "user",
