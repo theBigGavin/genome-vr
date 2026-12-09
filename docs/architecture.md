@@ -12,8 +12,22 @@ Genome 解决的是长期协作问题，而不只是单次提示词补全：
 
 ## 2. 控制面与执行面
 
+### 宿主形态
+
 ```text
-用户 / TUI
+前台 TUI                    genome chat / approvals
+    │                              │
+    │                       Unix Socket + JSONL
+    │                              │
+    └────────── 同一宿主装配 ──────┘
+                 │
+          Orchestrator + WorkStore
+```
+
+前台 TUI 与 `genomed` 共享配置、工具、Skill、MCP、Session、Orchestrator 和恢复逻辑。服务使用 `LocalSet` 在同一本地执行上下文持有非 `Sync` 的 SQLite / Orchestrator 状态，不把它强行跨线程共享。服务审批通过 broker 投递给客户端，超时或未知审批 ID 均拒绝。安装目录由 `AppPaths` 统一裁决；源码运行保留仓库配置，安装运行使用用户数据目录。
+
+```text
+用户 / TUI / 服务客户端
     │
     ▼
 主 Agent（Orchestrator）
@@ -46,6 +60,13 @@ Genome 解决的是长期协作问题，而不只是单次提示词补全：
 | 模块 | 职责 | 不应承担 |
 |---|---|---|
 | `src/main.rs` | TUI、配置装配、审批实现、进程生命周期 | 任务路由和验收判断 |
+| `src/bin/genomed.rs` | 后台服务入口，复用主程序的完整宿主装配 | 独立实现另一套执行逻辑 |
+| `src/lifecycle.rs` | 安装／开发目录、配置初始化、本地服务协议 | 任务路由、模型验收 |
+| `src/lifecycle/daemon.rs` | Unix Socket、服务对话、后台结果写回和审批 broker | 默认批准、跨线程强行共享 SQLite |
+| `src/lifecycle/doctor.rs` | 目录、配置、权限、WorkStore 和服务健康检查 | 自动删除或改写用户数据 |
+| `src/lifecycle/service.rs` | launchd 注册、启停、状态、日志与卸载 | 任务调度与执行 |
+| `src/lifecycle/update.rs` | Release 下载校验、备份、替换、验收与回滚 | 无备份覆盖用户配置和工作数据 |
+| `src/session.rs` | 主 Session JSONL 事件持久化与事务性提交 | Lane 工作单事实 |
 | `src/orchestrator.rs` | 共享状态、提案生命周期和后台装配 | 主 Agent 提示词、Lane 执行和证据算法 |
 | `src/orchestrator/main_agent.rs` | 路由、讨论、确认、规划、直接回答、验收 | 工具执行和工作存储细节实现 |
 | `src/orchestrator/lane_execution.rs` | Lane 角色能力快照、工具循环和工作单提交 | 主 Agent 路由、切片 DAG |
@@ -74,6 +95,8 @@ Genome 解决的是长期协作问题，而不只是单次提示词补全：
 | Evidence | SQLite `evidence` | 按工作单关联的宿主生成证据及内容哈希 |
 | 执行报告 | SQLite `execution_reports` | 模型请求、工具耗时和执行阶段的最近记录 |
 | 配置 | 三层 TOML | 基础、编排和本地扩展，不进入对话历史 |
+
+安装模式的根目录默认为 `~/Library/Application Support/Genome`；源码模式的根目录为项目仓库。服务 Socket 位于根目录的 `run/`，更新备份位于 `backups/`，两者都不改变 WorkStore 的事实来源地位。
 
 派生摘要可以删除并重建，原始工作单、消息和证据不能被摘要替代。发生状态冲突时，结构化工作存储优先于模型记忆。
 

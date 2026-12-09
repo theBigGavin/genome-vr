@@ -62,6 +62,9 @@ jobs:
       - name: Run binary tests
         run: cargo test --locked --bin genome-vr -- --test-threads=2
 
+      - name: Run lifecycle end-to-end tests
+        run: cargo test --locked --test lifecycle_e2e -- --test-threads=1
+
       - name: Run MCP HTTP tests
         run: cargo test --locked --test mcp_http -- --test-threads=1
 

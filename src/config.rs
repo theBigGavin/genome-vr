@@ -272,7 +272,8 @@ impl Config {
         Self::load_layers(&layers)
     }
 
-    fn load_layers(layers: &[PathBuf]) -> anyhow::Result<Self> {
+    /// 按调用方明确给出的固定顺序加载配置层；合并与校验规则与开发入口一致。
+    pub fn load_layers(layers: &[PathBuf]) -> anyhow::Result<Self> {
         if layers.is_empty() {
             bail!("至少需要一个配置层");
         }

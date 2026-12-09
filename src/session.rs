@@ -9,7 +9,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tracing::debug;
 
-use genome_vr::model::Message;
+use crate::model::Message;
 
 /// 写入 JSONL 的本地事件。
 ///

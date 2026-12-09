@@ -12,6 +12,7 @@
 | 主 Agent 职责、Lane 边界、模块移动、并发模型 | `README.md`、`docs/architecture.md`、`docs/development.md` |
 | 提案、切片、工作单、重试、恢复、Evidence | `docs/execution-and-evidence.md`、`docs/decisions.md` |
 | 新增工具、测试方法、开发流程 | `README.md`、`docs/development.md` |
+| Release、安装、服务、doctor、更新与回滚 | `README.md`、`docs/installation.md`、`docs/architecture.md`、`docs/development.md` |
 | 架构原则、否决方案、重要取舍 | `docs/decisions.md` 及受影响专题文档 |
 | 仅重构且行为不变 | 相关模块文档的代码地图、测试说明和维护记录；快照必须证明行为不变 |
 | 工程约束或 `AGENTS.md` | `AGENTS.md`、`docs/maintenance.md` 及受影响专题文档 |
@@ -36,6 +37,7 @@
 - `AGENTS.md`：一页式工程守则，约束所有修改本项目的智能体；只保留高优先级规则并链接专题文档，不复制完整设计；
 - `docs/architecture.md`：系统边界、数据权属、模块职责和并发；
 - `docs/configuration.md`：唯一配置规范及全部配置语义；
+- `docs/installation.md`：Release、安装目录、doctor、服务、更新与回滚；
 - `docs/execution-and-evidence.md`：执行状态机、恢复和证据不变量；
 - `docs/development.md`：开发者操作方法和测试路径；
 - `docs/decisions.md`：为什么这样设计，以及明确不采用什么；

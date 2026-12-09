@@ -1,0 +1,268 @@
+use std::{fs, process::Command, time::Duration};
+
+use serde::Serialize;
+
+use crate::{
+    lifecycle::{AppPaths, DaemonRequest, daemon_request},
+    work::WorkStore,
+};
+
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum CheckStatus {
+    Pass,
+    Warn,
+    Fail,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Check {
+    pub name: String,
+    pub status: CheckStatus,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DoctorOptions {
+    pub fix: bool,
+    pub json: bool,
+    pub require_service: bool,
+    pub check_model: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct DoctorReport {
+    pub healthy: bool,
+    pub checks: Vec<Check>,
+}
+
+impl DoctorReport {
+    fn push(&mut self, name: &str, status: CheckStatus, message: impl Into<String>) {
+        self.checks.push(Check {
+            name: name.to_owned(),
+            status,
+            message: message.into(),
+        });
+    }
+
+    fn finish(mut self) -> Self {
+        self.healthy = !self
+            .checks
+            .iter()
+            .any(|check| check.status == CheckStatus::Fail);
+        self
+    }
+}
+
+pub async fn run(paths: &AppPaths, options: DoctorOptions) -> anyhow::Result<DoctorReport> {
+    let mut report = DoctorReport {
+        healthy: false,
+        checks: Vec::new(),
+    };
+
+    let missing = [
+        paths.root().to_path_buf(),
+        paths.sessions_dir(),
+        paths.agent_dir(),
+        paths.log_dir(),
+        paths.run_dir(),
+    ]
+    .into_iter()
+    .filter(|path| !path.is_dir())
+    .collect::<Vec<_>>();
+    if missing.is_empty() {
+        report.push(
+            "directories",
+            CheckStatus::Pass,
+            paths.root().display().to_string(),
+        );
+    } else if options.fix {
+        paths.ensure_directories()?;
+        report.push("directories", CheckStatus::Pass, "已创建缺失目录");
+    } else {
+        report.push(
+            "directories",
+            CheckStatus::Fail,
+            format!("缺少目录；可执行 genome-vr doctor --fix：{missing:?}"),
+        );
+    }
+
+    for (name, path) in [
+        ("base_config", paths.base_config()),
+        ("advance_config", paths.advance_config()),
+        ("local_config", paths.local_config()),
+    ] {
+        if path.is_file() {
+            report.push(name, CheckStatus::Pass, path.display().to_string());
+        } else {
+            report.push(
+                name,
+                CheckStatus::Fail,
+                format!("缺少 {}；请运行安装器或 config init", path.display()),
+            );
+        }
+    }
+
+    match paths.load_config() {
+        Ok(config) => {
+            report.push(
+                "config",
+                CheckStatus::Pass,
+                format!("模型 {} · {}", config.model, config.base_url),
+            );
+            if options.check_model {
+                check_model(&config, &mut report).await;
+            }
+        }
+        Err(error) => report.push("config", CheckStatus::Fail, format!("{error:#}")),
+    }
+
+    check_private_permissions(paths, options.fix, &mut report);
+    check_work_databases(paths, &mut report);
+
+    if Command::new("rg").arg("--version").output().is_ok() {
+        report.push("ripgrep", CheckStatus::Pass, "search_text 可用");
+    } else {
+        report.push(
+            "ripgrep",
+            CheckStatus::Warn,
+            "未找到 rg；仅 search_text 不可用，可安装 ripgrep",
+        );
+    }
+
+    match daemon_request(paths, DaemonRequest::Health).await {
+        Ok(response) if response.ok => {
+            report.push("service", CheckStatus::Pass, response.message);
+        }
+        Ok(response) => report.push(
+            "service",
+            if options.require_service {
+                CheckStatus::Fail
+            } else {
+                CheckStatus::Warn
+            },
+            response.message,
+        ),
+        Err(error) => report.push(
+            "service",
+            if options.require_service {
+                CheckStatus::Fail
+            } else {
+                CheckStatus::Warn
+            },
+            format!("服务未运行：{error:#}"),
+        ),
+    }
+
+    Ok(report.finish())
+}
+
+async fn check_model(config: &crate::config::Config, report: &mut DoctorReport) {
+    let url = format!("{}/models", config.base_url.trim_end_matches('/'));
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+    {
+        Ok(client) => client,
+        Err(error) => {
+            report.push("model", CheckStatus::Fail, error.to_string());
+            return;
+        }
+    };
+    match client.get(url).bearer_auth(&config.api_key).send().await {
+        Ok(response) if response.status().is_success() => {
+            report.push("model", CheckStatus::Pass, "模型服务认证与连接成功");
+        }
+        Ok(response) => report.push(
+            "model",
+            CheckStatus::Fail,
+            format!("模型服务返回 HTTP {}", response.status()),
+        ),
+        Err(error) => report.push("model", CheckStatus::Fail, error.to_string()),
+    }
+}
+
+fn check_private_permissions(paths: &AppPaths, fix: bool, report: &mut DoctorReport) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let path = paths.local_config();
+        if !path.is_file() {
+            return;
+        }
+        let mode = match fs::metadata(&path) {
+            Ok(metadata) => metadata.permissions().mode() & 0o777,
+            Err(error) => {
+                report.push("permissions", CheckStatus::Fail, error.to_string());
+                return;
+            }
+        };
+        if mode & 0o077 == 0 {
+            report.push("permissions", CheckStatus::Pass, "本地配置仅当前用户可读写");
+        } else if fix {
+            match crate::lifecycle::set_private_permissions(&path) {
+                Ok(()) => report.push("permissions", CheckStatus::Pass, "已收紧本地配置权限"),
+                Err(error) => report.push("permissions", CheckStatus::Fail, format!("{error:#}")),
+            }
+        } else {
+            report.push(
+                "permissions",
+                CheckStatus::Fail,
+                format!("配置权限为 {mode:o}；建议改为 600"),
+            );
+        }
+    }
+}
+
+fn check_work_databases(paths: &AppPaths, report: &mut DoctorReport) {
+    let sessions = match fs::read_dir(paths.sessions_dir()) {
+        Ok(entries) => entries
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|value| value == "jsonl"))
+            .collect::<Vec<_>>(),
+        Err(_) => Vec::new(),
+    };
+    let mut failures = Vec::new();
+    for session in sessions {
+        let Some(id) = session.file_stem().and_then(|value| value.to_str()) else {
+            continue;
+        };
+        let database = paths.agent_dir().join(id).join("work.db");
+        if !database.is_file() {
+            continue;
+        }
+        if let Err(error) = WorkStore::open(&database) {
+            failures.push(format!("{}：{error:#}", database.display()));
+        }
+    }
+    if failures.is_empty() {
+        report.push("workstore", CheckStatus::Pass, "现有工作数据库可打开");
+    } else {
+        report.push("workstore", CheckStatus::Fail, failures.join("；"));
+    }
+}
+
+pub fn print_report(report: &DoctorReport, json: bool) -> anyhow::Result<()> {
+    if json {
+        println!("{}", serde_json::to_string_pretty(report)?);
+    } else {
+        for check in &report.checks {
+            let symbol = match check.status {
+                CheckStatus::Pass => "通过",
+                CheckStatus::Warn => "警告",
+                CheckStatus::Fail => "失败",
+            };
+            println!("{symbol:<4} {:<16} {}", check.name, check.message);
+        }
+        println!(
+            "总体：{}",
+            if report.healthy {
+                "健康"
+            } else {
+                "需要处理"
+            }
+        );
+    }
+    Ok(())
+}

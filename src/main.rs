@@ -1,14 +1,20 @@
-mod session;
-
 use genome_vr::{
     background::{BackgroundEvent, BackgroundResult},
-    config::Config,
     context::build_context,
     discussion::ProposalAction,
     input::Input,
+    lifecycle::{
+        AppPaths, DaemonRequest,
+        daemon::{
+            ApprovalHub, DaemonRuntime, ServiceCommandApprover, ServiceMcpApprover,
+            ServiceWriteApprover,
+        },
+        daemon_request,
+    },
     logging,
     model::{ExecutionReport, HttpProvider, Message},
     orchestrator::Orchestrator,
+    session::Session,
     skill::SkillRegistry,
     tool::{
         BuiltinToolProvider, CommandApprover, McpApprover, McpToolProvider, ToolRegistry,
@@ -28,12 +34,10 @@ use std::{
 
 use anyhow::{Context, bail};
 use chrono::Utc;
-use session::Session;
 use similar::{ChangeTag, TextDiff};
 use tracing::{error, info, warn};
 use tracing_subscriber::{Layer as _, layer::SubscriberExt, reload, util::SubscriberInitExt};
 
-const SESSION_DIR: &str = "sessions";
 const DEFAULT_SESSION: &str = "default";
 
 const SYSTEM_PROMPT: &str = genome_vr::role::main_agent::SESSION_PROMPT;
@@ -136,11 +140,33 @@ fn change_diff(existing: &str, new_content: &str) -> String {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let log_directory = Path::new(".agent/logs");
-    fs::create_dir_all(log_directory).context("无法创建日志目录")?;
+    let daemon_mode = std::env::args().skip(1).collect::<Vec<_>>() == ["service", "run"];
+    if !daemon_mode && handle_lifecycle_command().await? {
+        return Ok(());
+    }
+    let paths = if daemon_mode {
+        AppPaths::installed()?
+    } else {
+        AppPaths::discover()?
+    };
+    if daemon_mode {
+        if daemon_request(&paths, DaemonRequest::Health).await.is_ok() {
+            bail!(
+                "同一数据目录已有 Genome 服务在运行：{}",
+                paths.root().display()
+            );
+        }
+    } else if !paths.is_development() && daemon_request(&paths, DaemonRequest::Health).await.is_ok()
+    {
+        bail!(
+            "Genome 服务正在运行，请使用 genome-vr chat 或先停止服务，避免两个宿主同时写入同一数据目录"
+        );
+    }
+    paths.ensure_directories()?;
+    let log_directory = paths.log_dir();
 
     let ui = TuiHandle::detect();
-    let file_appender = tracing_appender::rolling::daily(log_directory, "agent.log");
+    let file_appender = tracing_appender::rolling::daily(&log_directory, "agent.log");
     let (file_writer, log_guard) = tracing_appender::non_blocking(file_appender);
 
     let (terminal_filter, terminal_reload) = reload::Layer::new(logging::terminal_filter());
@@ -179,7 +205,7 @@ async fn main() -> anyhow::Result<()> {
 
     info!(path = %log_directory.display(), "文件日志初始化完成");
 
-    let config = Config::load()?;
+    let config = paths.load_config()?;
 
     // Config 包含 api_key，因此不打印完整配置。
     info!("配置文件加载完成");
@@ -191,27 +217,49 @@ async fn main() -> anyhow::Result<()> {
     let model_name = config.model.clone();
     let mut tools_config = config.tools.clone();
     let mcp_config = config.mcp.clone();
-    let skills_config = config.skills.clone();
+    let mut skills_config = config.skills.clone();
     let orchestration_config = config.orchestration.clone();
     let lane_profiles = config.lanes.clone();
+    if !paths.is_development() {
+        for path in &mut skills_config.paths {
+            if path.is_relative() {
+                *path = paths.root().join(&*path);
+            }
+        }
+    }
     if skills_config.enabled && !tools_config.builtin.iter().any(|name| name == "load_skill") {
-        // 兼容显式列出旧工具集合的配置；Skill 总开关由 [skills] 控制。
         tools_config.builtin.push("load_skill".to_owned());
     }
     let provider = HttpProvider::new(client, config);
 
-    // 本地工具与未来的 MCP 工具共用动态发现和原子注册管线。
+    // 本地工具与 MCP 工具共用动态发现和原子注册管线。
     let project_root = std::env::current_dir().context("无法获取项目根目录")?;
     let skills = Arc::new(SkillRegistry::new(&project_root, &skills_config.paths));
     if skills_config.enabled {
         let count = skills.reload()?;
         info!(count, "Skill 目录加载完成");
     }
+    let approval_hub = daemon_mode.then(ApprovalHub::default);
+    let write_approver: Arc<dyn WriteApprover> = if let Some(hub) = &approval_hub {
+        Arc::new(ServiceWriteApprover { hub: hub.clone() })
+    } else {
+        Arc::new(CliWriteApprover { ui: ui.clone() })
+    };
+    let command_approver: Arc<dyn CommandApprover> = if let Some(hub) = &approval_hub {
+        Arc::new(ServiceCommandApprover { hub: hub.clone() })
+    } else {
+        Arc::new(CliCommandApprover { ui: ui.clone() })
+    };
+    let mcp_approver: Arc<dyn McpApprover> = if let Some(hub) = &approval_hub {
+        Arc::new(ServiceMcpApprover { hub: hub.clone() })
+    } else {
+        Arc::new(CliMcpApprover { ui: ui.clone() })
+    };
     let tools = ToolRegistry::new();
     let mut builtin = BuiltinToolProvider::new(
         project_root.clone(),
-        Arc::new(CliWriteApprover { ui: ui.clone() }),
-        Arc::new(CliCommandApprover { ui: ui.clone() }),
+        write_approver,
+        command_approver,
         tools_config,
     );
     if skills_config.enabled {
@@ -219,7 +267,6 @@ async fn main() -> anyhow::Result<()> {
     }
     let loaded_count = tools.load_from(&mut builtin).await?;
     info!(loaded_count, "内置工具动态加载完成");
-    // spawn_blocking 执行工具时需要共享注册表，并保证其生命周期足够长。
     let tools = Arc::new(tools);
 
     for server in mcp_config
@@ -228,12 +275,7 @@ async fn main() -> anyhow::Result<()> {
         .filter(|server| server.enabled)
     {
         let server_name = server.name.clone();
-        match McpToolProvider::connect_with_approver(
-            server,
-            Arc::new(CliMcpApprover { ui: ui.clone() }),
-        )
-        .await
-        {
+        match McpToolProvider::connect_with_approver(server, mcp_approver.clone()).await {
             Ok(mut provider) => match tools.load_from(&mut provider).await {
                 Ok(_) => {
                     let _reload_task = provider.spawn_reload_listener(Arc::clone(&tools));
@@ -248,10 +290,7 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
-    fs::create_dir_all(SESSION_DIR).context("无法创建会话目录")?;
-
-    let default_path = session_path(DEFAULT_SESSION)?;
-
+    let default_path = session_path(DEFAULT_SESSION, &paths)?;
     let mut session = Session::load_or_create(&default_path, SYSTEM_PROMPT)?;
     let mut work_store = work_store_for(&session)?;
     let recovery = work_store.recover_interrupted_work(Utc::now())?;
@@ -274,7 +313,18 @@ async fn main() -> anyhow::Result<()> {
         "Orchestrator 初始化完成"
     );
 
-    let input = Input::open(Path::new(".agent/input_history.txt"))?;
+    if daemon_mode {
+        return genome_vr::lifecycle::daemon::run(DaemonRuntime {
+            paths,
+            session,
+            orchestrator,
+            background_events,
+            approvals: approval_hub.context("服务审批 broker 未初始化")?,
+        })
+        .await;
+    }
+
+    let input = Input::open(&paths.agent_dir().join("input_history.txt"))?;
     let mut terminal = Tui::new(input, ui)?;
     terminal.show_welcome();
     terminal.set_terminal_log_level(log_control.settings().terminal);
@@ -317,7 +367,7 @@ async fn main() -> anyhow::Result<()> {
                 "/exit" | "/quit" => break,
                 "/help" => terminal.system_message(help_text())?,
                 "/new" => {
-                    match create_session().and_then(|new_session| {
+                    match create_session(&paths).and_then(|new_session| {
                         activate_session(
                             &mut orchestrator,
                             &mut session,
@@ -412,7 +462,7 @@ async fn main() -> anyhow::Result<()> {
                     } else if let Some(id) = text.strip_prefix("/use ") {
                         let id = id.trim();
 
-                        match open_existing_session(id).and_then(|loaded| {
+                        match open_existing_session(id, &paths).and_then(|loaded| {
                             activate_session(&mut orchestrator, &mut session, loaded, &mut terminal)
                         }) {
                             Ok(()) => {
@@ -562,6 +612,162 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+async fn handle_lifecycle_command() -> anyhow::Result<bool> {
+    let arguments = std::env::args().skip(1).collect::<Vec<_>>();
+    let Some(command) = arguments.first().map(String::as_str) else {
+        return Ok(false);
+    };
+    let paths = AppPaths::discover()?;
+    match command {
+        "--version" | "-V" => {
+            println!("genome-vr {}", env!("CARGO_PKG_VERSION"));
+        }
+        "--help" | "-h" => {
+            println!(
+                "Genome 长期工程智能体\n\n\
+                 genome-vr                    启动交互 TUI\n\
+                 genome-vr chat <文本>        通过常驻服务提交一轮请求\n\
+                 genome-vr config init       初始化模型配置\n\
+                 genome-vr doctor [--fix]    检查安装、配置、数据与服务\n\
+                 genome-vr service <install|start|stop|restart|status|logs|uninstall>\n\
+                 genome-vr approvals         列出服务待审批请求\n\
+                 genome-vr approve <id> <yes|no>\n\
+                 genome-vr update [--check|--rollback|--version <版本>|--archive <包> --checksums <文件>]"
+            );
+        }
+        "config" if arguments.get(1).map(String::as_str) == Some("init") => {
+            let mut options = genome_vr::lifecycle::ConfigInitOptions::default();
+            let mut index = 2;
+            while index < arguments.len() {
+                let (target, value) = match arguments[index].as_str() {
+                    "--api-key" => (&mut options.api_key, arguments.get(index + 1)),
+                    "--base-url" => (&mut options.base_url, arguments.get(index + 1)),
+                    "--model" => (&mut options.model, arguments.get(index + 1)),
+                    flag => bail!("未知 config init 参数：{flag}"),
+                };
+                *target = Some(value.context("配置参数缺少值")?.clone());
+                index += 2;
+            }
+            let path = genome_vr::lifecycle::config_init(&paths, options)?;
+            println!("配置已创建：{}", path.display());
+        }
+        "doctor" => {
+            let mut options = genome_vr::lifecycle::doctor::DoctorOptions::default();
+            for argument in &arguments[1..] {
+                match argument.as_str() {
+                    "--fix" => options.fix = true,
+                    "--json" => options.json = true,
+                    "--require-service" => options.require_service = true,
+                    "--model" => options.check_model = true,
+                    flag => bail!("未知 doctor 参数：{flag}"),
+                }
+            }
+            let report = genome_vr::lifecycle::doctor::run(&paths, options.clone()).await?;
+            genome_vr::lifecycle::doctor::print_report(&report, options.json)?;
+            if !report.healthy {
+                bail!("doctor 发现必须处理的问题");
+            }
+        }
+        "service" => {
+            let action = match arguments.get(1).map(String::as_str) {
+                Some("install") => genome_vr::lifecycle::service::ServiceAction::Install,
+                Some("start") => genome_vr::lifecycle::service::ServiceAction::Start,
+                Some("stop") => genome_vr::lifecycle::service::ServiceAction::Stop,
+                Some("restart") => genome_vr::lifecycle::service::ServiceAction::Restart,
+                Some("status") => genome_vr::lifecycle::service::ServiceAction::Status,
+                Some("logs") => genome_vr::lifecycle::service::ServiceAction::Logs,
+                Some("uninstall") => genome_vr::lifecycle::service::ServiceAction::Uninstall,
+                Some("run") => return Ok(false),
+                _ => bail!(
+                    "用法：genome-vr service <install|start|stop|restart|status|logs|uninstall>"
+                ),
+            };
+            genome_vr::lifecycle::service::run(&paths, action).await?;
+        }
+        "chat" => {
+            let text = arguments[1..].join(" ");
+            let response = daemon_request(&paths, DaemonRequest::Prompt { text }).await?;
+            println!("{}", response.message);
+            if !response.ok {
+                bail!("服务请求失败");
+            }
+        }
+        "approvals" => {
+            let response = daemon_request(&paths, DaemonRequest::Approvals).await?;
+            println!("{}", serde_json::to_string_pretty(&response.data)?);
+        }
+        "approve" => {
+            let id = arguments
+                .get(1)
+                .context("用法：genome-vr approve <id> <yes|no>")?;
+            let approved = match arguments.get(2).map(String::as_str) {
+                Some("yes" | "true" | "approve") => true,
+                Some("no" | "false" | "deny") => false,
+                _ => bail!("用法：genome-vr approve <id> <yes|no>"),
+            };
+            let response = daemon_request(
+                &paths,
+                DaemonRequest::Approve {
+                    id: id.clone(),
+                    approved,
+                },
+            )
+            .await?;
+            println!("{}", response.message);
+            if !response.ok {
+                bail!("审批提交失败");
+            }
+        }
+        "update" => {
+            let mut options = genome_vr::lifecycle::update::UpdateOptions::default();
+            let mut index = 1;
+            while index < arguments.len() {
+                match arguments[index].as_str() {
+                    "--check" => options.check = true,
+                    "--rollback" => options.rollback = true,
+                    "--version" => {
+                        options.version = Some(
+                            arguments
+                                .get(index + 1)
+                                .context("--version 缺少值")?
+                                .clone(),
+                        );
+                        index += 1;
+                    }
+                    "--repository" => {
+                        options.repository = Some(
+                            arguments
+                                .get(index + 1)
+                                .context("--repository 缺少值")?
+                                .clone(),
+                        );
+                        index += 1;
+                    }
+                    "--archive" => {
+                        options.archive =
+                            Some(arguments.get(index + 1).context("--archive 缺少值")?.into());
+                        index += 1;
+                    }
+                    "--checksums" => {
+                        options.checksums = Some(
+                            arguments
+                                .get(index + 1)
+                                .context("--checksums 缺少值")?
+                                .into(),
+                        );
+                        index += 1;
+                    }
+                    flag => bail!("未知 update 参数：{flag}"),
+                }
+                index += 1;
+            }
+            genome_vr::lifecycle::update::run(&paths, options).await?;
+        }
+        _ => bail!("未知命令：{command}；使用 --help 查看可用命令"),
+    }
+    Ok(true)
+}
+
 fn session_id(session: &Session) -> String {
     session
         .path()
@@ -574,7 +780,7 @@ fn session_id(session: &Session) -> String {
 /// 将会话 ID 映射到 sessions 目录。
 ///
 /// 不接受斜杠、点号或路径分隔符，避免 /use 被用于读取任意路径。
-fn session_path(id: &str) -> anyhow::Result<PathBuf> {
+fn session_path(id: &str, paths: &AppPaths) -> anyhow::Result<PathBuf> {
     let valid = !id.is_empty()
         && id
             .chars()
@@ -584,10 +790,10 @@ fn session_path(id: &str) -> anyhow::Result<PathBuf> {
         bail!("会话 ID 只能包含 ASCII 字母、数字、- 和 _");
     }
 
-    Ok(Path::new(SESSION_DIR).join(format!("{id}.jsonl")))
+    Ok(paths.sessions_dir().join(format!("{id}.jsonl")))
 }
 
-fn create_session() -> anyhow::Result<Session> {
+fn create_session(paths: &AppPaths) -> anyhow::Result<Session> {
     // 纳秒和进程 ID 降低同一台机器上重复命名的概率。
     let id = format!(
         "{}-{}",
@@ -595,11 +801,11 @@ fn create_session() -> anyhow::Result<Session> {
         std::process::id()
     );
 
-    Session::load_or_create(&session_path(&id)?, SYSTEM_PROMPT)
+    Session::load_or_create(&session_path(&id, paths)?, SYSTEM_PROMPT)
 }
 
-fn open_existing_session(id: &str) -> anyhow::Result<Session> {
-    let path = session_path(id)?;
+fn open_existing_session(id: &str, paths: &AppPaths) -> anyhow::Result<Session> {
+    let path = session_path(id, paths)?;
 
     if !path.is_file() {
         bail!("会话不存在：{id}");
@@ -609,7 +815,10 @@ fn open_existing_session(id: &str) -> anyhow::Result<Session> {
 }
 
 fn work_db_path(session: &Session) -> anyhow::Result<PathBuf> {
-    Ok(Path::new(".agent")
+    let sessions = session.path().parent().context("Session 缺少目录")?;
+    let root = sessions.parent().context("Session 缺少数据根目录")?;
+    Ok(root
+        .join(".agent")
         .join(session_id(session))
         .join("work.db"))
 }
@@ -763,7 +972,8 @@ fn sessions_text(current: &Session) -> anyhow::Result<String> {
     let current_id = session_id(current);
     let mut sessions = Vec::new();
 
-    for entry in fs::read_dir(SESSION_DIR)? {
+    let directory = current.path().parent().context("Session 缺少目录")?;
+    for entry in fs::read_dir(directory)? {
         let entry = entry?;
         let path = entry.path();
 

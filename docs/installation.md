@@ -1,0 +1,194 @@
+# 安装、服务与更新
+
+本文描述 Genome 的真实发布和运维路径。源码开发与安装运行使用相同的 Orchestrator、WorkStore、工具和审批边界，不存在只报告状态的假服务。
+
+## 1. 安装包内容
+
+`scripts/package_release.sh` 生成当前 macOS 架构的 tar.gz：
+
+```bash
+scripts/package_release.sh v0.1.0
+```
+
+产物位于 `dist/`：
+
+```text
+bin/genome-vr
+bin/genomed
+config/config.base.toml
+config/config.advance.toml
+skills/
+README.md
+```
+
+同时生成 `SHA256SUMS`。GitHub Actions 的 `release` 工作流在推送 `v*` 标签时分别构建 Apple Silicon 和 Intel 包，运行默认测试，汇总校验文件并创建 Release。
+
+配置仓库变量 `MACOS_SIGNING_ENABLED=true` 以及相应 Apple 证书、公证密钥后，工作流还会执行 codesign 和 notarytool。未配置签名凭据的包只有 SHA256 完整性校验，不能声称已经 Apple 签名或公证。
+
+## 2. 在线安装
+
+正式发布后，全新 Mac 可执行：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/theBigGavin/genome-vr/master/scripts/install.sh | bash
+```
+
+指定版本或 fork：
+
+```bash
+export GENOME_VERSION=v0.1.0
+export GENOME_REPOSITORY=owner/repository
+curl -fsSL https://raw.githubusercontent.com/$GENOME_REPOSITORY/master/scripts/install.sh | bash
+```
+
+安装器识别当前 CPU，下载对应包并验证 SHA256，安装程序、默认配置和 Skills。首次安装会引导输入 API Key；非交互环境应先设置 `GENOME_API_KEY`。
+
+安装后把 `~/.local/bin` 加入 PATH：
+
+```bash
+export PATH="$HOME/.local/bin:$PATH"
+genome doctor
+```
+
+## 3. 本地包安装
+
+无需 Release 服务器即可验证同一流程：
+
+```bash
+scripts/package_release.sh v0.1.0
+
+export GENOME_ARCHIVE="$PWD/dist/genome-v0.1.0-darwin-arm64.tar.gz"
+export GENOME_CHECKSUMS="$PWD/dist/SHA256SUMS"
+export GENOME_API_KEY="替换为真实密钥"
+scripts/install.sh
+```
+
+Intel Mac 使用 `darwin-x86_64` 包。仅验证安装而不注册服务时设置 `GENOME_NO_SERVICE=1`。
+
+可覆盖目录：
+
+- `GENOME_PREFIX`：程序安装根目录，默认 `~/.local`；
+- `GENOME_HOME`：数据根目录，默认 `~/Library/Application Support/Genome`。
+
+重复安装不会覆盖已有的 `config.extends.toml`。
+
+## 4. 安装目录与配置
+
+```text
+~/.local/bin/genome-vr       # 主程序
+~/.local/bin/genomed         # 服务入口
+~/.local/bin/genome          # genome-vr 的命令别名
+
+~/Library/Application Support/Genome/
+  config/                    # Release 管理的 base / advance
+  config.extends.toml        # 用户模型与密钥，升级保留
+  skills/                    # Release 管理的内置 Skill
+  sessions/                  # 主 Session JSONL
+  .agent/                    # 工作数据库、证据与恢复状态
+  logs/                      # 应用与服务日志
+  run/genomed.sock           # 仅限本机的服务 Socket
+  backups/                   # 更新前备份
+```
+
+安装运行仍固定按 `base → advance → extends` 合并配置。源码目录运行时保留仓库内配置，便于开发；设置 `GENOME_HOME` 会显式切换到安装目录模式。
+
+手动初始化模型配置：
+
+```bash
+genome config init \
+  --base-url "https://你的服务地址/v1" \
+  --model "你的模型名"
+```
+
+API Key 从交互输入或 `GENOME_API_KEY` 读取。配置文件会设置为 `0600`，当前仍是本地明文密钥，不要分享或提交。
+
+## 5. Doctor
+
+```bash
+genome doctor
+genome doctor --fix
+genome doctor --json
+genome doctor --model
+genome doctor --require-service
+```
+
+检查目录、三层配置、合并结果、配置权限、现有 WorkStore、`rg` 和服务健康状态。`--model` 额外请求模型服务的 `/models`，用于区分网络与鉴权问题；默认不访问模型服务。
+
+`--fix` 只创建缺失目录和收紧密钥文件权限，不删除数据、不改模型配置。存在失败项时命令返回非零；`rg` 缺失和服务未运行在未强制要求服务时是警告。
+
+## 6. 后台服务
+
+macOS 使用 `launchd`：
+
+```bash
+genome service install
+genome service status
+genome service stop
+genome service start
+genome service restart
+genome service logs
+genome service uninstall
+```
+
+`install` 把当前项目目录写入服务的 `WorkingDirectory`，并配置 `KeepAlive` 与异常重启间隔。`uninstall` 只移除服务注册，不删除配置、Session 或工作数据。
+
+服务与 TUI 使用同一执行核心，支持：
+
+```bash
+genome chat "继续刚才的任务"
+genome service status
+genome approvals
+genome approve <请求ID> yes
+genome approve <请求ID> no
+```
+
+`chat` 通过本地 Unix Socket 提交一轮请求并返回最终回答，当前不提供流式输出。需要工具审批时，服务把请求放入 broker；客户端可查询并明确批准或拒绝。十分钟无人处理、审批 ID 不存在或连接失败都不会被解释为批准。
+
+当前 TUI 仍是独立前台宿主，不是服务附着界面；`chat` 是服务客户端入口。安装模式下检测到服务已运行时，独立前台会拒绝启动，第二个服务实例也会被拒绝，避免多个宿主同时写入同一数据目录。
+
+## 7. 更新与回滚
+
+检查 GitHub Release：
+
+```bash
+genome update --check
+```
+
+更新到最新版或指定版本：
+
+```bash
+genome update
+genome update --version v0.2.0
+```
+
+更新会下载当前平台包和 `SHA256SUMS`，验证后停止运行中的服务，备份程序、配置、Session 与工作数据库，原子替换程序和资源，再执行**新二进制的** `doctor --json`。验收或服务重启失败会恢复更新前程序和数据，并尝试重启原服务；备份本身失败则不会修改现有安装。
+
+本地包走完全相同的更新路径：
+
+```bash
+genome update \
+  --archive /path/genome-v0.2.0-darwin-arm64.tar.gz \
+  --checksums /path/SHA256SUMS
+```
+
+回滚到最近备份：
+
+```bash
+genome update --rollback
+```
+
+备份按时间保存在 `backups/`。当前回滚策略选择最新备份，重要数据仍应另有系统级备份。源码目录运行不会被 `update` 替换。
+
+## 8. 故障排查顺序
+
+```bash
+genome doctor --json
+genome service status
+genome service logs
+```
+
+- 配置错误：检查 `config/` 和 `config.extends.toml`；
+- 模型鉴权失败：运行 `genome doctor --model`；
+- 服务 Socket 不存在：检查服务是否安装、是否异常退出；
+- 待审批任务：运行 `genome approvals`，不要重复提交相同任务；
+- 更新失败：查看 `backups/` 和自动恢复输出，必要时执行 `genome update --rollback`。

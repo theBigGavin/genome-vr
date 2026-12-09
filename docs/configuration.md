@@ -2,17 +2,17 @@
 
 ## 1. 唯一入口
 
-应用只调用 `Config::load()`，由宿主固定加载三层：
+应用通过 `AppPaths::load_config()` 或源码测试中的 `Config::load()` 固定加载三层：
 
 ```text
 config.base.toml → config.advance.toml → config.extends.toml
 ```
 
-- `config.base.toml`：必须存在，入库，不放密钥；
-- `config.advance.toml`：必须存在，入库，描述高级编排和内置 Lane；
+- `config.base.toml`：必须存在，入库或由 Release 安装到 `GENOME_HOME/config/`，不放密钥；
+- `config.advance.toml`：必须存在，入库或由 Release 安装，描述高级编排和内置 Lane；
 - `config.extends.toml`：可选，本地文件，包含模型、密钥和项目扩展，不提交到 Git。
 
-没有第四层配置，也没有独立的示例入口或递归继承指令。配置中的旧继承指令会被明确拒绝，避免同一设置从多个位置隐式生效。
+源码运行时三层仍位于项目根目录；安装运行时 base 和 advance 位于 `GENOME_HOME/config/`，本地扩展位于 `GENOME_HOME/config.extends.toml`。设置 `GENOME_HOME` 会显式选择安装模式。无论目录如何变化，都没有第四层配置、独立示例入口或递归继承指令。配置中的旧继承指令会被明确拒绝，避免同一设置从多个位置隐式生效。
 
 ## 2. 合并规则
 
@@ -34,6 +34,8 @@ api_key = "replace-with-your-api-key"
 ```
 
 如需更换 OpenAI 兼容服务，可在同一节覆盖 `base_url` 和 `model`。缺少模型字段时，错误信息会指向 `config.extends.toml`。`api_key` 不实现 `Debug` 输出，避免被意外打印。
+
+安装版可执行 `genome config init`，它会读取 base 的模型默认值、写入本地扩展并设置 `0600` 权限；已有本地扩展时拒绝覆盖。`--base-url`、`--model` 和 `--api-key` 可用于显式配置，密钥也可通过 `GENOME_API_KEY` 提供。
 
 ## 4. 基础层
 

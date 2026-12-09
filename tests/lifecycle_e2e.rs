@@ -1,0 +1,273 @@
+#![cfg(unix)]
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    time::Duration,
+};
+
+use genome_vr::lifecycle::{
+    AppPaths, ConfigInitOptions, DaemonRequest, config_init, copy_directory, daemon_request,
+};
+use sha2::{Digest, Sha256};
+
+struct Fixture {
+    _directory: tempfile::TempDir,
+    paths: AppPaths,
+    prefix: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> anyhow::Result<Self> {
+        let directory = tempfile::tempdir()?;
+        let paths = AppPaths::with_root(directory.path().join("home"));
+        let prefix = directory.path().join("prefix");
+        paths.ensure_directories()?;
+        fs::create_dir_all(prefix.join("bin"))?;
+        for name in ["config.base.toml", "config.advance.toml"] {
+            fs::copy(
+                Path::new(env!("CARGO_MANIFEST_DIR")).join(name),
+                paths.root().join("config").join(name),
+            )?;
+        }
+        copy_directory(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("skills"),
+            &paths.root().join("skills"),
+        )?;
+        fs::copy(
+            env!("CARGO_BIN_EXE_genome-vr"),
+            prefix.join("bin/genome-vr"),
+        )?;
+        fs::copy(env!("CARGO_BIN_EXE_genomed"), prefix.join("bin/genomed"))?;
+        config_init(
+            &paths,
+            ConfigInitOptions {
+                api_key: Some("test-secret".to_owned()),
+                base_url: Some("http://127.0.0.1:9/v1".to_owned()),
+                model: Some("test-model".to_owned()),
+            },
+        )?;
+        Ok(Self {
+            _directory: directory,
+            paths,
+            prefix,
+        })
+    }
+
+    fn genome(&self) -> PathBuf {
+        self.prefix.join("bin/genome-vr")
+    }
+
+    fn command(&self) -> Command {
+        let mut command = Command::new(self.genome());
+        command
+            .env("GENOME_HOME", self.paths.root())
+            .current_dir(env!("CARGO_MANIFEST_DIR"));
+        command
+    }
+}
+
+struct ChildGuard(Option<Child>);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.0 {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+#[tokio::test]
+async fn daemon_health_status_and_stop_work_through_the_real_socket() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let child = Command::new(fixture.prefix.join("bin/genomed"))
+        .env("GENOME_HOME", fixture.paths.root())
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut child = ChildGuard(Some(child));
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let health = loop {
+        if let Ok(response) = daemon_request(&fixture.paths, DaemonRequest::Health).await {
+            break response;
+        }
+        assert!(std::time::Instant::now() < deadline, "服务启动超时");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert!(health.ok);
+
+    let duplicate = fixture
+        .command()
+        .args(["service", "run"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()?;
+    assert!(!duplicate.success(), "同一数据目录不应启动第二个服务");
+    let foreground = fixture
+        .command()
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()?;
+    assert!(!foreground.success(), "服务运行时不应再打开独立前台宿主");
+
+    let status = fixture.command().args(["service", "status"]).output()?;
+    assert!(status.status.success(), "{status:?}");
+    let approvals = daemon_request(&fixture.paths, DaemonRequest::Approvals).await?;
+    assert_eq!(approvals.data, serde_json::json!([]));
+    let stop = daemon_request(&fixture.paths, DaemonRequest::Stop).await?;
+    assert!(stop.ok);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if child.0.as_mut().unwrap().try_wait()?.is_some() {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "服务未优雅退出");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    Ok(())
+}
+
+#[test]
+fn update_rollback_and_failed_update_recovery_preserve_user_data() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let archive = release_package(&fixture, "v0.2.0", "good-marker", false)?;
+    let checksums = archive.with_extension("sha256");
+    let status = fixture
+        .command()
+        .args(["update", "--archive"])
+        .arg(&archive)
+        .arg("--checksums")
+        .arg(&checksums)
+        .status()?;
+    assert!(status.success());
+    assert!(fs::read_to_string(fixture.paths.base_config())?.contains("good-marker"));
+    assert!(fs::read_to_string(fixture.paths.local_config())?.contains("test-secret"));
+
+    let status = fixture.command().args(["update", "--rollback"]).status()?;
+    assert!(status.success());
+    assert!(!fs::read_to_string(fixture.paths.base_config())?.contains("good-marker"));
+
+    let broken = release_package(&fixture, "v0.3.0", "broken-marker", true)?;
+    let broken_checksums = broken.with_extension("sha256");
+    let status = fixture
+        .command()
+        .args(["update", "--archive"])
+        .arg(&broken)
+        .arg("--checksums")
+        .arg(&broken_checksums)
+        .status()?;
+    assert!(!status.success(), "损坏更新包不应通过验收");
+    assert!(!fs::read_to_string(fixture.paths.base_config())?.contains("broken-marker"));
+    assert!(fs::read_to_string(fixture.paths.local_config())?.contains("test-secret"));
+    let doctor = fixture.command().args(["doctor", "--json"]).output()?;
+    assert!(doctor.status.success(), "{doctor:?}");
+    Ok(())
+}
+
+fn release_package(
+    fixture: &Fixture,
+    version: &str,
+    marker: &str,
+    broken_binary: bool,
+) -> anyhow::Result<PathBuf> {
+    let package = fixture.paths.root().join("updates").join(version);
+    fs::create_dir_all(package.join("bin"))?;
+    fs::create_dir_all(package.join("config"))?;
+    fs::copy(fixture.genome(), package.join("bin/genome-vr"))?;
+    fs::copy(
+        fixture.prefix.join("bin/genomed"),
+        package.join("bin/genomed"),
+    )?;
+    for name in ["config.base.toml", "config.advance.toml"] {
+        fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join(name),
+            package.join("config").join(name),
+        )?;
+    }
+    fs::OpenOptions::new()
+        .append(true)
+        .open(package.join("config/config.base.toml"))?
+        .write_all(format!("\n# {marker}\n").as_bytes())?;
+    copy_directory(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("skills"),
+        &package.join("skills"),
+    )?;
+    if broken_binary {
+        fs::write(package.join("bin/genome-vr"), "#!/bin/sh\nexit 1\n")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(
+                package.join("bin/genome-vr"),
+                fs::Permissions::from_mode(0o755),
+            )?;
+        }
+    }
+    let archive = fixture
+        .paths
+        .root()
+        .join("updates")
+        .join(format!("genome-{version}.tar.gz"));
+    let status = Command::new("tar")
+        .arg("-czf")
+        .arg(&archive)
+        .arg("-C")
+        .arg(&package)
+        .arg(".")
+        .status()?;
+    assert!(status.success());
+    let hash = format!("{:x}", Sha256::digest(fs::read(&archive)?));
+    let name = archive.file_name().unwrap().to_string_lossy();
+    fs::write(
+        archive.with_extension("sha256"),
+        format!("{hash}  {name}\n"),
+    )?;
+    Ok(archive)
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn launchd_registration_and_uninstall_use_isolated_plist_and_command() -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new()?;
+    let launchd = fixture.paths.root().join("launchagents");
+    let fake = fixture.paths.root().join("fake-launchctl");
+    let log = fixture.paths.root().join("launchctl.log");
+    fs::write(
+        &fake,
+        "#!/bin/sh\necho \"$@\" >> \"$GENOME_FAKE_LAUNCHCTL_LOG\"\nexit 0\n",
+    )?;
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755))?;
+    let mut command = fixture.command();
+    let status = command
+        .args(["service", "install"])
+        .env("GENOME_LAUNCHD_DIR", &launchd)
+        .env("GENOME_LAUNCHCTL", &fake)
+        .env("GENOME_FAKE_LAUNCHCTL_LOG", &log)
+        .env("GENOME_UID", "501")
+        .status()?;
+    assert!(status.success());
+    let plist = launchd.join("ai.genome.daemon.plist");
+    let content = fs::read_to_string(&plist)?;
+    assert!(content.contains("ai.genome.daemon"));
+    assert!(content.contains("service</string><string>run"));
+
+    let status = fixture
+        .command()
+        .args(["service", "uninstall"])
+        .env("GENOME_LAUNCHD_DIR", &launchd)
+        .env("GENOME_LAUNCHCTL", &fake)
+        .env("GENOME_FAKE_LAUNCHCTL_LOG", &log)
+        .env("GENOME_UID", "501")
+        .status()?;
+    assert!(status.success());
+    assert!(!plist.exists());
+    assert!(fs::read_to_string(log)?.contains("bootstrap"));
+    Ok(())
+}
+
+use std::io::Write;

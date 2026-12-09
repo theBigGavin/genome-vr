@@ -13,24 +13,34 @@ Genome 是一个纯 Rust 编写的长期工程智能体。它面向“同一会�
 
 ## 快速开始
 
-### 环境要求
+### 安装版
 
-- Rust 工具链；
-- `search_text` 需要系统提供 `rg`，缺失时仅该工具不加载；
-- 一个 OpenAI 兼容的模型服务。
+Release 包包含 `genome`、`genomed`、默认配置和 Skills，普通用户不需要安装 Rust。正式发布后可运行：
 
-### 配置本地模型
+```bash
+curl -fsSL https://raw.githubusercontent.com/theBigGavin/genome-vr/master/scripts/install.sh | bash
+```
 
-base 已提供默认模型服务、模型名和限额。你只需在项目根目录创建 `config.extends.toml` 并填写密钥：
+安装器会识别 macOS 架构、校验安装包、引导模型配置、运行 doctor、注册 `launchd` 并复验服务。安装后使用：
+
+```bash
+genome doctor
+genome service status
+genome chat "你好"
+```
+
+需要后台执行时，服务与前台使用同一 Orchestrator 和 WorkStore；工具审批通过 `genome approvals` 和 `genome approve` 完成，不会默认批准。更新与回滚使用 `genome update`、`genome update --rollback`。完整安装、目录、服务和安全边界见[安装、服务与更新](docs/installation.md)。
+
+### 源码开发
+
+需要 Rust 工具链、一个 OpenAI 兼容的模型服务；`search_text` 还需要系统提供 `rg`。在项目根目录创建 `config.extends.toml`：
 
 ```toml
 [model]
 api_key = "replace-with-your-api-key"
 ```
 
-如需使用其他 OpenAI 兼容服务，可在同一节覆盖 `base_url` 和 `model`。该文件包含本地扩展和密钥，已被 `.gitignore` 忽略；工具、Skill 和高级编排默认值由入库配置提供。
-
-### 启动
+如需使用其他服务，可在同一节覆盖 `base_url` 和 `model`。该文件已被 `.gitignore` 忽略。启动：
 
 ```bash
 cargo run
@@ -74,6 +84,7 @@ cargo test --test real_vertical_slice -- --ignored --nocapture --test-threads=1
 - [Genome 工程守则](AGENTS.md)：修改本项目的智能体必须遵守的一页式工程约束。
 - [架构总览](docs/architecture.md)：控制面、执行面、数据权属、模块边界和并发模型。
 - [配置设计](docs/configuration.md)：固定三层、合并规则、Lane 角色、Skill、MCP 与安全边界。
+- [安装、服务与更新](docs/installation.md)：Release、安装目录、doctor、launchd、审批客户端、更新与回滚。
 - [执行、恢复与证据](docs/execution-and-evidence.md)：提案、垂直切片、工作单状态、失败恢复和证据时效。
 - [开发指南](docs/development.md)：代码地图、测试方法以及新增角色、工具、Skill 和 MCP 的步骤。
 - [架构决策](docs/decisions.md)：关键选择、被否决方案及其代价。

@@ -1,4 +1,5 @@
 /target
+/dist/
 .info
 config.extends.toml
 sessions/

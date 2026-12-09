@@ -183,12 +183,26 @@ python3 scripts/check_release.py
 `src/tool/test_command.rs` 等名称中带 test 的文件可能是生产代码，判断依据应是它是否被正常执行路径依赖，而不是文件名。
 
 
-## 12. 持续集成
+## 12. 生命周期与发布测试
+
+安装、服务、更新相关代码位于 `src/lifecycle/`，主 Session 已迁入库模块 `src/session.rs`，`src/bin/genomed.rs` 只是服务入口，不复制执行逻辑。
+
+```bash
+cargo test --locked lifecycle:: -- --test-threads=1
+cargo test --locked --test lifecycle_e2e -- --test-threads=1
+scripts/package_release.sh v0.1.0
+```
+
+`tests/lifecycle_e2e.rs` 使用真实二进制和临时目录验证服务 Socket、launchd plist、正常更新、手动回滚和损坏包自动恢复，不访问真实模型。launchd 测试通过隔离目录与虚假 `launchctl` 验证命令和文件，不操作用户真实服务。
+
+本地 Release 包安装与更新方法见[安装、服务与更新](installation.md)。修改包结构时必须同步打包脚本、安装器、更新器、端到端测试和安装文档。
+
+## 13. 持续集成
 
 `.github/workflows/ci.yml` 中的 `quality` 工作流在 push 和 pull request 时执行：
 
 1. `cargo fmt --check`；
-2. 按 `tool`、`orchestrator` 和其他库模块，以及二进制、MCP 和测试发现分别检查，便于直接定位失败目标；其余库测试按顶层模块循环执行，失败时通过 GitHub 注解报告模块名和从真实测试输出中提取的失败用例名；
+2. 按 `tool`、`orchestrator` 和其他库模块，以及二进制、生命周期端到端、MCP 和测试发现分别检查，便于直接定位失败目标；其余库测试按顶层模块循环执行，失败时通过 GitHub 注解报告模块名和从真实测试输出中提取的失败用例名；
 3. `cargo clippy --all-targets -- -D warnings`；
 4. `cargo test --test documentation`；
 5. `python3 scripts/check_release.py`；

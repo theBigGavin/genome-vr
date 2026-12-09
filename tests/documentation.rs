@@ -9,6 +9,7 @@ const REQUIRED_DOCUMENTS: &[&str] = &[
     "docs/configuration.md",
     "docs/execution-and-evidence.md",
     "docs/development.md",
+    "docs/installation.md",
     "docs/maintenance.md",
     "docs/decisions.md",
 ];
@@ -67,6 +68,34 @@ fn release_check_is_available_and_targets_test_only_symbols() {
 }
 
 #[test]
+fn release_lifecycle_assets_and_recovery_tests_exist() {
+    for path in [
+        "scripts/install.sh",
+        "scripts/package_release.sh",
+        ".github/workflows/release.yml",
+        "docs/installation.md",
+        "tests/lifecycle_e2e.rs",
+    ] {
+        assert!(Path::new(path).is_file(), "缺少生命周期资产：{path}");
+    }
+    let release = fs::read_to_string(".github/workflows/release.yml").unwrap();
+    for platform in ["darwin-arm64", "darwin-x86_64", "SHA256SUMS"] {
+        assert!(release.contains(platform), "Release 工作流缺少：{platform}");
+    }
+    let recovery = fs::read_to_string("tests/lifecycle_e2e.rs").unwrap();
+    for scenario in [
+        "update_rollback",
+        "failed_update_recovery",
+        "daemon_health_status",
+    ] {
+        assert!(
+            recovery.contains(scenario),
+            "生命周期端到端测试缺少：{scenario}"
+        );
+    }
+}
+
+#[test]
 fn linux_tui_check_is_documented_and_uses_isolated_caches() {
     let script = fs::read_to_string("scripts/check_tui_linux.sh").expect("缺少 Linux TUI 复验脚本");
     for expected in [
@@ -93,6 +122,7 @@ fn ci_workflow_covers_quality_gates_without_real_model_calls() {
         "failed_tests=$(",
         "cargo clippy --all-targets -- -D warnings",
         "cargo test --test documentation",
+        "cargo test --locked --test lifecycle_e2e",
         "python3 scripts/check_release.py",
         "git diff --check",
     ] {
