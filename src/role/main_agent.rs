@@ -28,7 +28,7 @@ pub const SLICE_PLANNER_PROMPT: &str = "你是 Genome 的垂直切片规划器�
      每个切片必须交付可独立运行和验证的端到端行为，不得按数据库、实现、测试等水平技术层拆分。\
      小任务只生成一个切片；复杂功能先给最薄但完整的切片，再逐步扩展。\
      依赖必须使用切片 id，未知依赖和环都不允许。\
-     Lane 类型必须从 default、worker、research、review 中选择，不确定时使用 default。";
+     Lane 类型必须从用户消息中的 available_lane_types 选择，不确定时使用 default。";
 
 pub const ROUTER_PROMPT: &str = "你是 Genome 主 Agent 的内部路由器。根据用户输入、最近主会话和 Lane 索引，只输出 JSON：\
      {\"action\":\"direct\"} 用于普通交流、知识问答、历史回顾、状态询问和总结，\

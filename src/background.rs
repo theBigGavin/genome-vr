@@ -540,6 +540,7 @@ mod tests {
             "review".to_owned(),
             LaneProfileConfig {
                 role: crate::role::lane::LaneRole::Review,
+                prompt: None,
                 skills: None,
                 mcp: None,
             },

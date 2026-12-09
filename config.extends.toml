@@ -1,5 +1,12 @@
-# Genome 项目扩展层：项目自己的 Skill、MCP 和后续扩展。
+# Genome 项目扩展层：项目自己的 Lane 角色、Skill、MCP 和后续扩展。
 # 数组整体覆盖；如需新增独立 MCP 配置，可在 config.toml 中再次覆盖。
+
+# 自定义 Lane 类型和角色正文；目标、Skill、项目模型仍由宿主统一注入。
+[lanes.docs]
+role = "research"
+prompt = "你是 Genome 的项目文档调研智能体，只依据真实项目文件形成回答。"
+skills = ["research"]
+mcp = []
 
 # 本地 stdio MCP Server 示例。将 enabled 改为 true 后启用。
 [[mcp.servers]]

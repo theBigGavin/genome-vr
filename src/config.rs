@@ -66,6 +66,9 @@ const fn default_vertical_slicing() -> bool {
 pub struct LaneProfileConfig {
     #[serde(default)]
     pub role: LaneRole,
+    /// 自定义角色开场正文；目标、Skill 和项目模型仍由宿主统一注入。
+    #[serde(default)]
+    pub prompt: Option<String>,
     /// None 继承全局 Skill；Some([]) 表示该 Lane 禁用 Skill。
     #[serde(default)]
     pub skills: Option<Vec<String>>,
@@ -310,6 +313,15 @@ impl Config {
         if config.max_tool_calls == 0 {
             bail!("max_tool_calls 必须大于 0");
         }
+        for (name, profile) in &config.lanes {
+            if profile
+                .prompt
+                .as_deref()
+                .is_some_and(|prompt| prompt.trim().is_empty())
+            {
+                bail!("Lane 类型 {name} 的 prompt 不能为空；省略该字段可继承内置角色");
+            }
+        }
 
         Ok(config)
     }
@@ -506,6 +518,13 @@ url = "http://localhost:8000/mcp"
         assert_eq!(config.lane_profile("review").role, LaneRole::Review);
         assert_eq!(config.lane_profile("review").mcp, Some(Vec::new()));
         assert_eq!(config.lane_profile("missing").role, LaneRole::Worker);
+        assert!(
+            config
+                .lane_profile("docs")
+                .prompt
+                .as_deref()
+                .is_some_and(|prompt| prompt.contains("项目文档调研智能体"))
+        );
     }
 
     #[test]
