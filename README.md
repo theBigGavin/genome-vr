@@ -72,6 +72,7 @@ cargo test --test real_vertical_slice -- --ignored --nocapture --test-threads=1
 
 ## 设计文档
 
+- [Genome 工程守则](AGENTS.md)：修改本项目的智能体必须遵守的一页式工程约束。
 - [架构总览](docs/architecture.md)：控制面、执行面、数据权属、模块边界和并发模型。
 - [配置设计](docs/configuration.md)：固定三层、合并规则、Lane 角色、Skill、MCP 与安全边界。
 - [执行、恢复与证据](docs/execution-and-evidence.md)：提案、垂直切片、工作单状态、失败恢复和证据时效。

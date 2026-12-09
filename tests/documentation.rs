@@ -4,6 +4,7 @@ use std::{fs, path::Path};
 
 const REQUIRED_DOCUMENTS: &[&str] = &[
     "README.md",
+    "AGENTS.md",
     "docs/architecture.md",
     "docs/configuration.md",
     "docs/execution-and-evidence.md",

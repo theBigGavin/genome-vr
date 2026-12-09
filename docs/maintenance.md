@@ -14,6 +14,7 @@
 | 新增工具、测试方法、开发流程 | `README.md`、`docs/development.md` |
 | 架构原则、否决方案、重要取舍 | `docs/decisions.md` 及受影响专题文档 |
 | 仅重构且行为不变 | 相关模块文档的代码地图、测试说明和维护记录；快照必须证明行为不变 |
+| 工程约束或 `AGENTS.md` | `AGENTS.md`、`docs/maintenance.md` 及受影响专题文档 |
 
 ## 3. 提交前检查清单
 
@@ -31,6 +32,7 @@
 ## 4. 文档所有权
 
 - `README.md`：项目入口、当前能力和快速开始，保持简洁；
+- `AGENTS.md`：一页式工程守则，约束所有修改本项目的智能体；只保留高优先级规则并链接专题文档，不复制完整设计；
 - `docs/architecture.md`：系统边界、数据权属、模块职责和并发；
 - `docs/configuration.md`：唯一配置规范及全部配置语义；
 - `docs/execution-and-evidence.md`：执行状态机、恢复和证据不变量；
