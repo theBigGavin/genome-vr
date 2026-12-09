@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 
 use crate::{
     model::{AssistantMessage, FunctionCall, ToolCall, ToolDefinition},

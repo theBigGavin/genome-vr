@@ -46,8 +46,11 @@ Genome 解决的是长期协作问题，而不只是单次提示词补全：
 | 模块 | 职责 | 不应承担 |
 |---|---|---|
 | `src/main.rs` | TUI、配置装配、审批实现、进程生命周期 | 任务路由和验收判断 |
-| `src/orchestrator.rs` | 共享状态、提案生命周期、Lane 执行、切片 DAG | 主 Agent 的各角色提示词 |
+| `src/orchestrator.rs` | 共享状态、提案生命周期和后台装配 | 主 Agent 提示词、Lane 执行和证据算法 |
 | `src/orchestrator/main_agent.rs` | 路由、讨论、确认、规划、直接回答、验收 | 工具执行和工作存储细节实现 |
+| `src/orchestrator/lane_execution.rs` | Lane 角色能力快照、工具循环和工作单提交 | 主 Agent 路由、切片 DAG |
+| `src/orchestrator/slice_execution.rs` | 切片验收、有界修复、DAG 执行与原计划恢复 | Lane 角色提示词、证据分类算法 |
+| `src/orchestrator/evidence.rs` | 工具证据提取、测试分类和修改时序判断 | 模型规划、任务路由 |
 | `src/orchestrator/tests.rs` | 编排、恢复、能力隔离和证据回归测试 | 产品逻辑 |
 | `src/role/` | 主 Agent 与 Lane 角色提示词及快照 | 角色选择和状态迁移 |
 | `src/agent.rs` | 通用模型—工具循环、资源限制、时间上下文 | 具体任务分类 |

@@ -48,7 +48,18 @@ cargo test --test real_vertical_slice \
 
 工程测试在独立临时项目中执行，并限制可写文件和命令工作目录。宿主会独立复验，不能只根据 Agent 的回答判断通过。
 
-## 3. 修改角色提示词
+## 3. 执行模块代码地图
+
+- `src/orchestrator.rs`：共享状态、提案生命周期和后台装配，不应重新塞入所有执行细节；
+- `src/orchestrator/main_agent.rs`：主 Agent 的路由、讨论、规划和验收流程；
+- `src/orchestrator/lane_execution.rs`：Lane 的角色能力快照、工具执行循环和工作单提交；
+- `src/orchestrator/slice_execution.rs`：切片验收、有界修复、DAG 执行和原计划恢复；
+- `src/orchestrator/evidence.rs`：真实工具证据提取、测试分类与修改时序判断；
+- `src/orchestrator/tests.rs`：以上模块的编排级回归测试。
+
+修改执行行为时应先进入对应模块，避免把角色提示词、DAG、Lane 工具循环和证据算法重新合并成巨型文件。
+
+## 4. 修改角色提示词
 
 1. 主 Agent 提示词位于 `src/role/main_agent.rs`，Lane 提示词位于 `src/role/lane.rs`；
 2. 修改对应 `.snap` 快照；
@@ -56,7 +67,7 @@ cargo test --test real_vertical_slice \
 4. 运行 `cargo test role::` 和完整回归；
 5. 同步 `docs/architecture.md` 与必要的 `docs/configuration.md`。
 
-## 4. 新增 Lane 类型
+## 5. 新增 Lane 类型
 
 1. 在 `config.advance.toml` 添加入库模板，或让项目在自己的 `config.extends.toml` 中定义；
 2. 选择内置 `role`，必要时增加自定义 `prompt`；
@@ -65,7 +76,7 @@ cargo test --test real_vertical_slice \
 5. 添加前台和后台执行测试，验证能力过滤不影响全局注册表；
 6. 更新配置文档和角色快照。
 
-## 5. 新增 Skill
+## 6. 新增 Skill
 
 创建 `skills/<name>/SKILL.md`：
 
@@ -84,7 +95,7 @@ description: 清楚说明何时应该使用
 - 如果任务应自动匹配，更新 `src/skill.rs` 的选择规则并补测试；
 - 如需 Lane 使用，加入对应 Lane 的 `skills` 白名单。
 
-## 6. 新增内置工具
+## 7. 新增内置工具
 
 1. 在 `src/tool/` 实现 `Tool`；
 2. 在 `src/tool/builtin.rs` 注册名称与构造方法；
@@ -94,7 +105,7 @@ description: 清楚说明何时应该使用
 6. 添加成功、失败、越界和并发测试；
 7. 更新配置、架构和开发文档。
 
-## 7. 新增或修改 MCP
+## 8. 新增或修改 MCP
 
 MCP Server 在 `config.extends.toml` 的 `[[mcp.servers]]` 中声明。`src/tool/mcp.rs` 负责连接、发现、调用和热重载，所有工具最终进入共享 `ToolRegistry`。
 
@@ -108,7 +119,7 @@ MCP Server 在 `config.extends.toml` 的 `[[mcp.servers]]` 中声明。`src/tool
 - 初始化失败、超时和输出截断；
 - 热重载失败保留旧工具表。
 
-## 8. 修改证据或恢复逻辑
+## 9. 修改证据或恢复逻辑
 
 这类改动属于架构不变量变化，不能只做一个“ happy path ”测试：
 
@@ -123,7 +134,7 @@ MCP Server 在 `config.extends.toml` 的 `[[mcp.servers]]` 中声明。`src/tool
 
 同步更新 `docs/execution-and-evidence.md` 和 `docs/decisions.md`。
 
-## 9. 提交流程
+## 10. 提交流程
 
 每次提交前：
 

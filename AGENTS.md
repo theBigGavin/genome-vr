@@ -32,7 +32,7 @@
 ## 4. 修改实现时
 
 - 先读取相关模块和专题文档，再做最小、可验证的变更。
-- 提示词位于 `src/role/`；主流程位于 `src/orchestrator/main_agent.rs`；不要把它们重新堆回提示词常量或巨型模块。
+- 提示词位于 `src/role/`；主流程位于 `src/orchestrator/main_agent.rs`；Lane 执行、切片 DAG 和证据算法分别位于 `src/orchestrator/lane_execution.rs`、`slice_execution.rs`、`evidence.rs`，不要把这些职责重新合并成巨型模块。
 - 新增工具必须定义输入输出边界、项目根目录、超时、取消、审批和失败行为。
 - 修改证据或恢复逻辑时，必须覆盖串行、并行、启动恢复、历史隔离和时序反例。
 - 不修改与本任务无关的文件，不通过放宽测试、删除断言或接受降级文本来制造通过。
