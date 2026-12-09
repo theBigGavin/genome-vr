@@ -40,13 +40,13 @@ jobs:
         run: cargo fmt --check
 
       - name: Run tool module tests
-        run: cargo test --locked --lib tool:: -- --test-threads=2
+        run: "cargo test --locked --lib tool:: -- --test-threads=2"
 
       - name: Run orchestrator module tests
-        run: cargo test --locked --lib orchestrator:: -- --test-threads=2
+        run: "cargo test --locked --lib orchestrator:: -- --test-threads=2"
 
       - name: Run remaining library tests
-        run: cargo test --locked --lib -- --skip tool:: --skip orchestrator:: --test-threads=2
+        run: "cargo test --locked --lib -- --skip tool:: --skip orchestrator:: --test-threads=2"
 
       - name: Run binary tests
         run: cargo test --locked --bin genome-vr -- --test-threads=2

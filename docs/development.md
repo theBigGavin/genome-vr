@@ -28,7 +28,7 @@ TMPDIR="$PWD/.agent/test-tmp/default" cargo test -- --test-threads=4
 cargo test --test documentation
 ```
 
-它会检查必需文档、README 相对链接、入库配置层和本地扩展的忽略规则。
+它会检查必需文档、README 相对链接、入库配置层和本地扩展的忽略规则，以及 CI 单行 `run` 命令中的 YAML 映射冒号是否整体加引号。包含 `tool::` 等过滤器的命令不能直接写成未加引号的 `run: ... tool:: ...`，否则 GitHub 会在创建 Job 前判定工作流解析失败。
 
 ## 2. 真实模型测试
 

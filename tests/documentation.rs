@@ -81,3 +81,23 @@ fn ci_workflow_covers_quality_gates_without_real_model_calls() {
     }
     assert!(!workflow.contains("--ignored"), "CI 不应调用真实模型测试");
 }
+
+#[test]
+fn ci_workflow_quotes_yaml_mapping_colons_in_run_commands() {
+    let workflow = fs::read_to_string(".github/workflows/ci.yml").expect("缺少 CI 工作流");
+    for (index, line) in workflow.lines().enumerate() {
+        let Some(command) = line.trim_start().strip_prefix("run: ") else {
+            continue;
+        };
+        if !command.contains(": ") && !command.contains(":\t") {
+            continue;
+        }
+        let double_quoted = command.starts_with('"') && command.ends_with('"');
+        let single_quoted = command.starts_with('\'') && command.ends_with('\'');
+        assert!(
+            double_quoted || single_quoted,
+            ".github/workflows/ci.yml:{} 的 run 命令包含 YAML 映射冒号，必须整体加引号：{command}",
+            index + 1
+        );
+    }
+}
