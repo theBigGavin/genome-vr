@@ -41,7 +41,7 @@ export GENOME_REPOSITORY=owner/repository
 curl -fsSL https://raw.githubusercontent.com/$GENOME_REPOSITORY/master/scripts/install.sh | bash
 ```
 
-安装器识别当前 CPU，下载对应包并验证 SHA256，安装程序、默认配置和 Skills。首次安装会引导输入 API Key；非交互环境应先设置 `GENOME_API_KEY`。
+安装器识别当前 CPU，使用 HTTP/1.1 和有界重试下载对应包并验证 SHA256，安装程序、默认配置和 Skills。首次安装会引导输入 API Key；非交互环境应先设置 `GENOME_API_KEY`。
 
 安装后把 `~/.local/bin` 加入 PATH：
 

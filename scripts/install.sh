@@ -15,6 +15,10 @@ case "$(uname -s)-$(uname -m)" in
   *) echo "仅支持 macOS Apple Silicon 与 Intel。" >&2; exit 1 ;;
 esac
 
+download() {
+  curl --http1.1 --retry 3 --retry-delay 2 --retry-all-errors -fsSL "$@"
+}
+
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/genome-install.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
 
@@ -28,7 +32,7 @@ else
     API="https://api.github.com/repos/$REPOSITORY/releases/tags/$VERSION"
   fi
   RELEASE_JSON="$WORK/release.json"
-  curl -fsSL "$API" -o "$RELEASE_JSON"
+  download "$API" -o "$RELEASE_JSON"
   ASSET="genome-${VERSION}-${PLATFORM}.tar.gz"
   if [[ "$VERSION" == "latest" ]]; then
     ASSET="$(python3 - "$RELEASE_JSON" "$PLATFORM" <<'PY'
@@ -65,8 +69,8 @@ PY
   fi
   ARCHIVE="$WORK/$ASSET"
   CHECKSUMS="$WORK/SHA256SUMS"
-  curl -fsSL "$ARCHIVE_URL" -o "$ARCHIVE"
-  curl -fsSL "$CHECKSUM_URL" -o "$CHECKSUMS"
+  download "$ARCHIVE_URL" -o "$ARCHIVE"
+  download "$CHECKSUM_URL" -o "$CHECKSUMS"
 fi
 
 EXPECTED="$(awk -v name="$(basename "$ARCHIVE")" '$2 == name || $2 == "*" name {print $1}' "$CHECKSUMS")"
