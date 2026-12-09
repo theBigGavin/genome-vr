@@ -179,7 +179,7 @@ async fn main() -> anyhow::Result<()> {
 
     info!(path = %log_directory.display(), "文件日志初始化完成");
 
-    let config = Config::load("config.toml")?;
+    let config = Config::load()?;
 
     // Config 包含 api_key，因此不打印完整配置。
     info!("配置文件加载完成");

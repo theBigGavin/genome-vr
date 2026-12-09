@@ -1,6 +1,6 @@
 /target
 .info
-config.toml
+config.extends.toml
 sessions/
 session.jsonl
 .agent/

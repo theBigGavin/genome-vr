@@ -1,0 +1,87 @@
+# Genome
+
+Genome 是一个纯 Rust 编写的长期工程智能体。它面向“同一会话中连续完成多个真实任务”的工作方式：主 Agent 负责理解、讨论、路由和验收，Lane 在独立上下文中执行具体工作，SQLite 工作存储负责任务、依赖、恢复与证据，而不是把一切都塞进 Session 对话历史。
+
+## 核心设计
+
+- **主 Agent 是控制面**：讨论需求、生成提案、规划垂直切片、路由与验收，不替 Lane 伪造执行结果。
+- **Lane 是执行面**：按任务合同使用真实工具，拥有独立消息历史和工作单。
+- **垂直切片交付真实价值**：每个切片都应形成可独立运行、验证和审查的端到端行为，不按数据库、实现、测试等水平层拆任务。
+- **WorkStore 是任务事实来源**：提案、Lane、工作单、DAG、尝试次数、租约和 Evidence 均持久化，可以从失败或进程中断处恢复。
+- **宿主掌握最终裁决权**：能力过滤、审批、工具执行、测试证据、证据时效和状态迁移由 Rust 实施，模型自述不等于事实。
+- **能力按 Lane 隔离**：角色、Skill 和 MCP 可按类型配置；过滤快照不会影响其他 Lane。
+
+## 快速开始
+
+### 环境要求
+
+- Rust 工具链；
+- `search_text` 需要系统提供 `rg`，缺失时仅该工具不加载；
+- 一个 OpenAI 兼容的模型服务。
+
+### 配置本地模型
+
+在项目根目录创建 `config.extends.toml`：
+
+```toml
+[model]
+base_url = "https://your-openai-compatible-endpoint/v1"
+api_key = "replace-with-your-api-key"
+model = "your-model-name"
+```
+
+该文件包含本地扩展和密钥，已被 `.gitignore` 忽略。基础限额、工具和高级编排默认值已经由入库配置提供。
+
+### 启动
+
+```bash
+cargo run
+```
+
+启动后可以自然语言讨论需求。主 Agent 形成执行提案后，用户确认才派单；TUI 中按 `F1` 查看菜单，`/help` 查看命令。
+
+## 唯一配置体系
+
+配置由宿主固定按以下顺序加载，不存在其他入口文件或继承指令：
+
+| 顺序 | 文件 | 是否入库 | 职责 |
+|---|---|---|---|
+| 1 | `config.base.toml` | 是 | 基础限额、内置工具和 Skill 默认值 |
+| 2 | `config.advance.toml` | 是 | 编排、内置 Lane 类型和能力模板 |
+| 3 | `config.extends.toml` | 否 | 本地模型、密钥、项目自定义 Lane、Skill 和 MCP |
+
+配置表递归合并，标量和数组由后层整体覆盖。详见[配置设计](docs/configuration.md)。
+
+## 测试与质量门禁
+
+```bash
+cargo fmt
+cargo test -- --test-threads=4
+cargo clippy --all-targets -- -D warnings
+git diff --check
+```
+
+默认测试不会访问真实模型服务。真实兼容和工程恢复测试需要有效的本地模型配置，会产生 API 调用：
+
+```bash
+cargo test --test model_provider_compat -- --ignored --nocapture
+cargo test --test real_vertical_slice -- --ignored --nocapture --test-threads=1
+```
+
+测试约定与新增能力的方法见[开发指南](docs/development.md)。
+
+## 设计文档
+
+- [架构总览](docs/architecture.md)：控制面、执行面、数据权属、模块边界和并发模型。
+- [配置设计](docs/configuration.md)：固定三层、合并规则、Lane 角色、Skill、MCP 与安全边界。
+- [执行、恢复与证据](docs/execution-and-evidence.md)：提案、垂直切片、工作单状态、失败恢复和证据时效。
+- [开发指南](docs/development.md)：代码地图、测试方法以及新增角色、工具、Skill 和 MCP 的步骤。
+- [架构决策](docs/decisions.md)：关键选择、被否决方案及其代价。
+- [文档维护规则](docs/maintenance.md)：每个提交必须同步更新的文档和检查清单。
+
+## 当前边界
+
+- 结构化测试成功证据目前识别 `cargo test`，其他测试接缝仍需扩展；
+- 模型规划协议失败会降级为单个完整切片，避免阻塞交付，但不代表规划质量理想；
+- 当前是单宿主 SQLite 架构，不是分布式多机调度系统；
+- `config.extends.toml` 是本地明文配置，生产环境需要额外的密钥管理方式。

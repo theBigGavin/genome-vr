@@ -1,0 +1,130 @@
+# 开发指南
+
+## 1. 本地质量门禁
+
+```bash
+cargo fmt
+cargo test -- --test-threads=4
+cargo clippy --all-targets -- -D warnings
+git diff --check
+```
+
+在本机开发环境可给不同测试进程使用独立临时目录，避免共享临时目录的权限干扰：
+
+```bash
+mkdir -p .agent/test-tmp/default
+TMPDIR="$PWD/.agent/test-tmp/default" cargo test -- --test-threads=4
+```
+
+默认测试不访问真实模型服务。文档测试显示 0 项只表示当前没有 Rust doc-test，不代表单元测试或集成测试没有运行。
+
+设计文档和唯一配置入口也有结构测试：
+
+```bash
+cargo test --test documentation
+```
+
+它会检查必需文档、README 相对链接、入库配置层和本地扩展的忽略规则。
+
+## 2. 真实模型测试
+
+真实测试需要 `config.extends.toml` 中的有效模型配置，会产生 API 调用：
+
+```bash
+cargo test --test model_provider_compat -- --ignored --nocapture
+
+cargo test --test real_vertical_slice \
+  repairs_a_failing_project_and_persists_real_test_evidence \
+  -- --ignored --nocapture --test-threads=1
+
+cargo test --test real_vertical_slice \
+  real_failure_resumes_same_slice_after_restart \
+  -- --ignored --nocapture --test-threads=1
+```
+
+工程测试在独立临时项目中执行，并限制可写文件和命令工作目录。宿主会独立复验，不能只根据 Agent 的回答判断通过。
+
+## 3. 修改角色提示词
+
+1. 主 Agent 提示词位于 `src/role/main_agent.rs`，Lane 提示词位于 `src/role/lane.rs`；
+2. 修改对应 `.snap` 快照；
+3. 保持目标、Skill、项目模型和证据约束的注入顺序；
+4. 运行 `cargo test role::` 和完整回归；
+5. 同步 `docs/architecture.md` 与必要的 `docs/configuration.md`。
+
+## 4. 新增 Lane 类型
+
+1. 在 `config.advance.toml` 添加入库模板，或让项目在自己的 `config.extends.toml` 中定义；
+2. 选择内置 `role`，必要时增加自定义 `prompt`；
+3. 配置 `skills` 和 `mcp` 白名单；
+4. 确认规划请求中的 `available_lane_types` 包含该类型；
+5. 添加前台和后台执行测试，验证能力过滤不影响全局注册表；
+6. 更新配置文档和角色快照。
+
+## 5. 新增 Skill
+
+创建 `skills/<name>/SKILL.md`：
+
+```markdown
+---
+name: example-skill
+description: 清楚说明何时应该使用
+---
+
+给出具体、可执行、可验证的工程指令。
+```
+
+- 目录名必须与 `name` 一致；
+- 正文不能为空且文件有大小限制；
+- 使用 `invocation` 或 `disable-model-invocation` 控制模型权限；
+- 如果任务应自动匹配，更新 `src/skill.rs` 的选择规则并补测试；
+- 如需 Lane 使用，加入对应 Lane 的 `skills` 白名单。
+
+## 6. 新增内置工具
+
+1. 在 `src/tool/` 实现 `Tool`；
+2. 在 `src/tool/builtin.rs` 注册名称与构造方法；
+3. 在 `config.base.toml` 的 `tools.builtin` 中加入默认名称；
+4. 明确项目根目录、输入大小、输出大小、超时和取消语义；
+5. 涉及写入或命令时接入宿主审批，不能由模型自行提升权限；
+6. 添加成功、失败、越界和并发测试；
+7. 更新配置、架构和开发文档。
+
+## 7. 新增或修改 MCP
+
+MCP Server 在 `config.extends.toml` 的 `[[mcp.servers]]` 中声明。`src/tool/mcp.rs` 负责连接、发现、调用和热重载，所有工具最终进入共享 `ToolRegistry`。
+
+修改 MCP 行为时至少验证：
+
+- stdio 和 Streamable HTTP；
+- Bearer Token；
+- Server 工具白名单；
+- `allow / ask / deny` 审批；
+- Lane 级 Server 过滤；
+- 初始化失败、超时和输出截断；
+- 热重载失败保留旧工具表。
+
+## 8. 修改证据或恢复逻辑
+
+这类改动属于架构不变量变化，不能只做一个“ happy path ”测试：
+
+- 当前工作单与历史工作单隔离；
+- 最后修改前测试失效；
+- 较早成功、最后失败；
+- 有界自动修复次数；
+- 串行和并行 DAG 恢复；
+- 工作单 ID、Lane ID 和 attempt 保持；
+- 启动恢复不重新创建 DAG；
+- 真实模型端到端复验。
+
+同步更新 `docs/execution-and-evidence.md` 和 `docs/decisions.md`。
+
+## 9. 提交流程
+
+每次提交前：
+
+1. 格式化并运行完整测试和 Clippy；
+2. 检查真实行为、日志和错误文本，不把模型自述作为验证；
+3. 按[文档维护规则](maintenance.md)更新 README 和对应设计文档；
+4. 运行 `git diff --check`，检查工作区只包含本任务文件；
+5. 提交信息说明实际行为变化，提交后核对状态。

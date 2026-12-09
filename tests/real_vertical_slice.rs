@@ -1,7 +1,7 @@
 //! 真实模型驱动的端到端垂直切片验收。
 //!
 //! 运行：cargo test --test real_vertical_slice -- --ignored --nocapture
-//! 连接信息从 config.toml 读取；默认测试套件不会访问真实模型服务。
+//! 连接信息从 config.extends.toml 读取；默认测试套件不会访问真实模型服务。
 
 use std::{
     fs,
@@ -37,7 +37,7 @@ impl CommandApprover for FixtureApproval {
 }
 
 #[tokio::test]
-#[ignore = "需要 config.toml 中的真实模型服务，并会产生 API 调用"]
+#[ignore = "需要 config.extends.toml 中的真实模型服务，并会产生 API 调用"]
 async fn repairs_a_failing_project_and_persists_real_test_evidence() -> anyhow::Result<()> {
     let directory = tempfile::tempdir()?;
     let root = directory.path().canonicalize()?;
@@ -70,7 +70,7 @@ mod tests {
         .output()?;
     anyhow::ensure!(!initial.status.success(), "测试夹具一开始就应该失败");
 
-    let config = Config::load("config.toml")?;
+    let config = Config::load()?;
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(60))
         .build()?;
@@ -135,7 +135,7 @@ mod tests {
 }
 
 #[tokio::test]
-#[ignore = "需要 config.toml 中的真实模型服务，并会产生多轮 API 调用"]
+#[ignore = "需要 config.extends.toml 中的真实模型服务，并会产生多轮 API 调用"]
 async fn real_failure_resumes_same_slice_after_restart() -> anyhow::Result<()> {
     let directory = tempfile::tempdir()?;
     let root = directory.path().canonicalize()?;
@@ -162,7 +162,7 @@ mod tests {
 "#,
     )?;
 
-    let config = Config::load("config.toml")?;
+    let config = Config::load()?;
     let approval = Arc::new(FixtureApproval { root: root.clone() });
     let tools = Arc::new(ToolRegistry::new());
     let mut builtin = BuiltinToolProvider::new(

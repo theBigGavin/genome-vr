@@ -1,7 +1,7 @@
 //! 真实模型服务商兼容性测试。
 //!
 //! 运行：cargo test --test model_provider_compat -- --ignored --nocapture
-//! 连接信息从 config.toml 读取；默认测试套件不会访问真实模型服务。
+//! 连接信息从 config.extends.toml 读取；默认测试套件不会访问真实模型服务。
 
 use std::time::Duration;
 
@@ -13,9 +13,9 @@ use genome_vr::{
 use serde_json::json;
 
 #[tokio::test]
-#[ignore = "需要 config.toml 中的真实模型服务，并会产生 API 调用"]
+#[ignore = "需要 config.extends.toml 中的真实模型服务，并会产生 API 调用"]
 async fn tool_call_round_trip_is_accepted_by_configured_provider() -> anyhow::Result<()> {
-    let config = Config::load("config.toml")?;
+    let config = Config::load()?;
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(60))
         .build()?;

@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
 };
@@ -253,16 +253,47 @@ const fn default_max_tool_calls() -> usize {
 }
 
 impl Config {
-    /// 从 TOML 文件加载配置。
+    /// 固定按 base → advance → extends 加载项目配置。
     ///
-    /// extends 按声明顺序加载，当前文件最后覆盖；表递归合并，数组整体替换。
-    /// 旧版不带 extends 的单文件配置保持原语义。
-    pub fn load(path: &str) -> anyhow::Result<Self> {
-        let mut visiting = HashSet::new();
-        let document = load_layered_document(Path::new(path), &mut visiting)?;
-        let raw: RawConfig = document
-            .try_into()
-            .with_context(|| format!("无法解析配置结构：{path}"))?;
+    /// base 和 advance 是入库模板；extends 是可选的本地覆盖层。
+    pub fn load() -> anyhow::Result<Self> {
+        Self::load_root(Path::new("."))
+    }
+
+    fn load_root(root: &Path) -> anyhow::Result<Self> {
+        let mut layers = vec![
+            root.join("config.base.toml"),
+            root.join("config.advance.toml"),
+        ];
+        let local = root.join("config.extends.toml");
+        if local.exists() {
+            layers.push(local);
+        }
+        Self::load_layers(&layers)
+    }
+
+    fn load_layers(layers: &[PathBuf]) -> anyhow::Result<Self> {
+        if layers.is_empty() {
+            bail!("至少需要一个配置层");
+        }
+        let mut document = toml::Value::Table(toml::map::Map::new());
+        for path in layers {
+            let text = fs::read_to_string(path)
+                .with_context(|| format!("无法读取配置层：{}", path.display()))?;
+            let layer: toml::Value = toml::from_str(&text)
+                .with_context(|| format!("无法解析配置层：{}", path.display()))?;
+            if layer
+                .as_table()
+                .is_some_and(|table| table.contains_key("extends"))
+            {
+                bail!(
+                    "配置层 {} 使用了已移除的 extends 指令；请改用固定三层文件",
+                    path.display()
+                );
+            }
+            merge_toml(&mut document, layer);
+        }
+        let raw: RawConfig = document.try_into().context("无法解析合并后的配置结构")?;
         let (base_url, api_key, model_name, max_tokens, max_steps, max_tool_calls) = match raw.model
         {
             Some(ModelField::Name(model)) => (
@@ -291,9 +322,9 @@ impl Config {
             ),
         };
         let config = Self {
-            base_url: base_url.context("缺少模型服务 base_url")?,
-            api_key: api_key.context("缺少模型服务 api_key")?,
-            model: model_name.context("缺少模型名称")?,
+            base_url: base_url.context("缺少模型服务 base_url；请在 config.extends.toml 中配置")?,
+            api_key: api_key.context("缺少模型服务 api_key；请在 config.extends.toml 中配置")?,
+            model: model_name.context("缺少模型名称；请在 config.extends.toml 中配置")?,
             max_tokens: max_tokens.unwrap_or_else(default_max_tokens),
             max_steps: max_steps.unwrap_or_else(default_max_steps),
             max_tool_calls: max_tool_calls.unwrap_or_else(default_max_tool_calls),
@@ -331,47 +362,6 @@ impl Config {
     }
 }
 
-#[derive(Default, Deserialize)]
-struct ExtendsField {
-    #[serde(default)]
-    extends: Vec<PathBuf>,
-}
-
-fn load_layered_document(
-    path: &Path,
-    visiting: &mut HashSet<PathBuf>,
-) -> anyhow::Result<toml::Value> {
-    let canonical = path
-        .canonicalize()
-        .with_context(|| format!("无法定位配置文件：{}", path.display()))?;
-    if !visiting.insert(canonical.clone()) {
-        bail!("配置 extends 存在循环引用：{}", canonical.display());
-    }
-    let text = fs::read_to_string(&canonical)
-        .with_context(|| format!("无法读取配置文件：{}", canonical.display()))?;
-    let inheritance: ExtendsField = toml::from_str(&text)
-        .with_context(|| format!("无法解析配置 extends：{}", canonical.display()))?;
-    let mut document: toml::Value = toml::from_str(&text)
-        .with_context(|| format!("无法解析配置文件：{}", canonical.display()))?;
-    let parent = canonical.parent().context("配置文件缺少父目录")?;
-    let mut merged = toml::Value::Table(toml::map::Map::new());
-    for extends in inheritance.extends {
-        let extends = if extends.is_absolute() {
-            extends
-        } else {
-            parent.join(extends)
-        };
-        let inherited = load_layered_document(&extends, visiting)?;
-        merge_toml(&mut merged, inherited);
-    }
-    if let Some(table) = document.as_table_mut() {
-        table.remove("extends");
-    }
-    merge_toml(&mut merged, document);
-    visiting.remove(&canonical);
-    Ok(merged)
-}
-
 fn merge_toml(base: &mut toml::Value, overlay: toml::Value) {
     match (base.as_table_mut(), overlay) {
         (Some(base), toml::Value::Table(overlay)) => {
@@ -394,7 +384,7 @@ mod tests {
     #[test]
     fn limits_have_defaults_and_can_be_overridden() {
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("config.toml");
+        let path = directory.path().join("model.toml");
         fs::write(
             &path,
             r#"
@@ -404,7 +394,7 @@ model = "test"
 "#,
         )
         .unwrap();
-        let defaults = Config::load(path.to_str().unwrap()).unwrap();
+        let defaults = Config::load_layers(std::slice::from_ref(&path)).unwrap();
         assert_eq!(defaults.max_tokens, 4096);
         assert_eq!(defaults.max_steps, 16);
         assert_eq!(defaults.max_tool_calls, 32);
@@ -423,7 +413,7 @@ max_tool_calls = 64
 "#,
         )
         .unwrap();
-        let custom = Config::load(path.to_str().unwrap()).unwrap();
+        let custom = Config::load_layers(std::slice::from_ref(&path)).unwrap();
         assert_eq!(custom.max_tokens, 8192);
         assert_eq!(custom.max_steps, 24);
         assert_eq!(custom.max_tool_calls, 64);
@@ -432,7 +422,7 @@ max_tool_calls = 64
     #[test]
     fn model_section_is_supported() {
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("config.toml");
+        let path = directory.path().join("model.toml");
         fs::write(
             &path,
             r#"
@@ -449,7 +439,7 @@ max_tool_calls = 64
 "#,
         )
         .unwrap();
-        let config = Config::load(path.to_str().unwrap()).unwrap();
+        let config = Config::load_layers(std::slice::from_ref(&path)).unwrap();
         assert_eq!(config.base_url, "http://section.example");
         assert_eq!(config.api_key, "section-key");
         assert_eq!(config.model, "section-model");
@@ -461,7 +451,7 @@ max_tool_calls = 64
     #[test]
     fn builtin_tool_list_can_be_overridden() {
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("config.toml");
+        let path = directory.path().join("model.toml");
         fs::write(
             &path,
             r#"
@@ -474,14 +464,14 @@ builtin = ["read_file", "list_dir"]
 "#,
         )
         .unwrap();
-        let config = Config::load(path.to_str().unwrap()).unwrap();
+        let config = Config::load_layers(std::slice::from_ref(&path)).unwrap();
         assert_eq!(config.tools.builtin, vec!["read_file", "list_dir"]);
     }
 
     #[test]
     fn http_mcp_server_config_is_parsed() {
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("config.toml");
+        let path = directory.path().join("model.toml");
         fs::write(
             &path,
             r#"
@@ -496,7 +486,7 @@ url = "http://localhost:8000/mcp"
 "#,
         )
         .unwrap();
-        let config = Config::load(path.to_str().unwrap()).unwrap();
+        let config = Config::load_layers(std::slice::from_ref(&path)).unwrap();
         assert_eq!(config.mcp.servers.len(), 1);
         assert_eq!(config.mcp.servers[0].transport, McpTransport::Http);
         assert_eq!(
@@ -507,9 +497,25 @@ url = "http://localhost:8000/mcp"
     }
 
     #[test]
-    fn example_config_is_valid_and_mcp_disabled() {
-        let config = Config::load("config.example.toml").unwrap();
-        assert_eq!(config.mcp.servers.len(), 2);
+    fn fixed_layers_support_custom_lanes_and_mcp() {
+        let directory = tempfile::tempdir().unwrap();
+        fs::write(
+            directory.path().join("config.base.toml"),
+            "[tools]\nbuiltin = [\"read_file\", \"list_dir\", \"write_file\", \"patch_file\", \"run_command\", \"search_text\", \"load_skill\"]\n[skills]\nenabled = true\npaths = [\"skills\"]",
+        )
+        .unwrap();
+        fs::write(
+            directory.path().join("config.advance.toml"),
+            "[orchestration]\nvertical_slicing = true\n[lanes.review]\nrole = \"review\"\nskills = [\"code-review\"]\nmcp = []",
+        )
+        .unwrap();
+        fs::write(
+            directory.path().join("config.extends.toml"),
+            "base_url = \"http://localhost:1234\"\napi_key = \"secret\"\nmodel = \"test\"\n[lanes.docs]\nrole = \"research\"\nprompt = \"你是 Genome 的项目文档调研智能体。\"\nskills = [\"research\"]\nmcp = []\n[[mcp.servers]]\nname = \"remote\"\ntransport = \"http\"\nurl = \"http://localhost:8000/mcp\"\nenabled = false",
+        )
+        .unwrap();
+        let config = Config::load_root(directory.path()).unwrap();
+        assert_eq!(config.mcp.servers.len(), 1);
         assert!(config.mcp.servers.iter().all(|server| !server.enabled));
         assert_eq!(config.tools.builtin.len(), 7);
         assert!(config.skills.enabled);
@@ -542,25 +548,10 @@ url = "http://localhost:8000/mcp"
         .unwrap();
         fs::write(
             directory.path().join("config.extends.toml"),
-            "[tools]\nbuiltin = [\"read_file\", \"list_dir\"]\n[skills]\npaths = [\"project-skills\"]",
+            "base_url = \"http://localhost:1234\"\napi_key = \"secret\"\nmodel = \"test\"\nmax_tokens = 8192\n[orchestration]\nvertical_slicing = true\n[tools]\nbuiltin = [\"read_file\", \"list_dir\"]\n[skills]\npaths = [\"project-skills\"]",
         )
         .unwrap();
-        let path = directory.path().join("config.toml");
-        fs::write(
-            &path,
-            r#"
-extends = ["config.base.toml", "config.advance.toml", "config.extends.toml"]
-base_url = "http://localhost:1234"
-api_key = "secret"
-model = "test"
-max_tokens = 8192
-
-[orchestration]
-vertical_slicing = true
-"#,
-        )
-        .unwrap();
-        let config = Config::load(path.to_str().unwrap()).unwrap();
+        let config = Config::load_root(directory.path()).unwrap();
         assert_eq!(config.max_tokens, 8192);
         assert_eq!(config.max_steps, 24);
         assert_eq!(config.tools.builtin, vec!["read_file", "list_dir"]);
@@ -573,19 +564,32 @@ vertical_slicing = true
     }
 
     #[test]
-    fn layered_config_rejects_extend_cycles() {
+    fn canonical_entrypoint_allows_missing_local_extension() {
         let directory = tempfile::tempdir().unwrap();
         fs::write(
             directory.path().join("config.base.toml"),
-            "extends = [\"config.toml\"]",
+            "base_url = \"http://localhost:1234\"\napi_key = \"secret\"\nmodel = \"test\"",
         )
         .unwrap();
-        let path = directory.path().join("config.toml");
+        fs::write(
+            directory.path().join("config.advance.toml"),
+            "[orchestration]\nvertical_slicing = true",
+        )
+        .unwrap();
+        let config = Config::load_root(directory.path()).unwrap();
+        assert_eq!(config.model, "test");
+        assert!(config.orchestration.vertical_slicing);
+    }
+
+    #[test]
+    fn removed_extend_directive_is_rejected() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("model.toml");
         fs::write(&path, "extends = [\"config.base.toml\"]").unwrap();
-        let error = match Config::load(path.to_str().unwrap()) {
-            Ok(_) => panic!("循环 extends 不应加载成功"),
+        let error = match Config::load_layers(std::slice::from_ref(&path)) {
+            Ok(_) => panic!("旧 extends 指令不应加载成功"),
             Err(error) => error,
         };
-        assert!(error.to_string().contains("循环引用"));
+        assert!(error.to_string().contains("已移除"));
     }
 }

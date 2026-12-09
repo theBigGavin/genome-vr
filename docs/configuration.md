@@ -1,0 +1,145 @@
+# 配置设计
+
+## 1. 唯一入口
+
+应用只调用 `Config::load()`，由宿主固定加载三层：
+
+```text
+config.base.toml → config.advance.toml → config.extends.toml
+```
+
+- `config.base.toml`：必须存在，入库，不放密钥；
+- `config.advance.toml`：必须存在，入库，描述高级编排和内置 Lane；
+- `config.extends.toml`：可选，本地文件，包含模型、密钥和项目扩展，不提交到 Git。
+
+没有第四层配置，也没有独立的示例入口或递归继承指令。配置中的旧继承指令会被明确拒绝，避免同一设置从多个位置隐式生效。
+
+## 2. 合并规则
+
+1. 按固定顺序读取；
+2. TOML 表递归合并；
+3. 标量由后层覆盖；
+4. 数组由后层整体替换，不做隐式追加；
+5. 合并后再反序列化并校验必填项、限额和角色配置。
+
+数组覆盖尤其影响 `tools.builtin`、`skills.paths`、`mcp.servers`、Lane 的 `skills` 和 `mcp`。如果项目需要完整 MCP 列表，应在本地扩展中明确写出。
+
+## 3. 最小本地配置
+
+```toml
+[model]
+base_url = "https://your-openai-compatible-endpoint/v1"
+api_key = "replace-with-your-api-key"
+model = "your-model-name"
+```
+
+缺少模型字段时，错误信息会指向 `config.extends.toml`。`api_key` 不实现 `Debug` 输出，避免被意外打印。
+
+## 4. 基础层
+
+`config.base.toml` 负责稳定默认值：
+
+```toml
+max_tokens = 4096
+max_steps = 16
+max_tool_calls = 32
+
+[tools]
+builtin = ["read_file", "list_dir", "write_file", "patch_file", "run_command", "search_text", "load_skill"]
+
+[skills]
+enabled = true
+paths = ["skills"]
+```
+
+这些值可以由本地扩展覆盖。限额必须大于零。
+
+## 5. 高级编排层
+
+```toml
+[orchestration]
+vertical_slicing = true
+```
+
+`vertical_slicing` 控制确认后是否进入垂直切片规划。Lane 默认角色为 `worker`，默认类型为 `default`。
+
+## 6. Lane 类型与角色
+
+```toml
+[lanes.review]
+role = "review"
+skills = ["code-review"]
+mcp = []
+```
+
+内置角色为：
+
+| `role` | 用途 |
+|---|---|
+| `worker` | 通用工程执行 |
+| `research` | 调研型执行 |
+| `review` | 证据驱动的代码审查 |
+
+Lane 类型名是配置键，规划器通过 `available_lane_types` 看到当前类型目录。`default` 始终存在，旧合同未写 `lane_type` 时也使用它。
+
+### 自定义角色正文
+
+```toml
+[lanes.docs]
+role = "research"
+prompt = "你是 Genome 的项目文档调研智能体，只依据真实项目文件形成回答。"
+skills = ["research"]
+mcp = []
+```
+
+`prompt` 只替换角色开场。目标、目标版本、Skill 目录、项目模型和证据要求仍由宿主注入，防止自定义角色绕过工程约束。空字符串会在加载时拒绝，省略则使用内置角色。
+
+## 7. Skill 能力
+
+```toml
+[skills]
+enabled = true
+paths = ["skills"]
+```
+
+每个 Skill 是目录下的 `SKILL.md`，包含 YAML frontmatter 和正文。`invocation` 或 `disable-model-invocation` 控制模型是否可调用。
+
+Lane 级规则：
+
+| 配置 | 含义 |
+|---|---|
+| 不写 `skills` | 继承全局 Skill 注册表 |
+| `skills = ["research"]` | 只暴露指定 Skill |
+| `skills = []` | 禁用该 Lane 的 Skill |
+
+限制同时作用于宿主自动注入、目录展示和模型主动 `load_skill`。配置不存在的 Skill 会在执行该 Lane 时明确失败。
+
+## 8. MCP 能力
+
+本地扩展可声明 stdio 或 Streamable HTTP Server：
+
+```toml
+[[mcp.servers]]
+name = "remote"
+transport = "http"
+url = "http://127.0.0.1:8000/mcp"
+bearer_token = "replace-with-your-token"
+enabled = false
+approval = "ask"
+tools = []
+request_timeout_ms = 10000
+max_output_chars = 12000
+```
+
+- `enabled` 控制是否连接；
+- `approval = allow / ask / deny` 控制调用审批；
+- `tools = []` 在 Server 级表示允许发现全部工具，非空时是指定白名单；
+- 模型看到的工具名为 `mcp__<server>__<tool>`。
+
+Lane 级 `mcp` 是 Server 名称白名单：省略表示继承，`mcp = ["remote"]` 只开放指定 Server，`mcp = []` 禁用 MCP。内置工具不受该字段影响。
+
+## 9. 安全与本地文件
+
+`.gitignore` 忽略 `config.extends.toml`，本地密钥不得写入入库的 base 或 advance。配置文件权限、环境变量密钥注入或 Secret Manager 可作为后续增强，但不能以文档承诺代替实际实现。
+
+能力过滤不是操作系统沙箱。文件路径 canonicalize 检查、命令白名单和 TUI 审批共同构成应用层边界；执行不受信任项目时仍应使用操作系统级隔离。
