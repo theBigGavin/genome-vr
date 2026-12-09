@@ -23,6 +23,7 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version: "1.22"
+          cache: false
 
       - name: Install Node.js
         uses: actions/setup-node@v4
@@ -38,8 +39,25 @@ jobs:
       - name: Check formatting
         run: cargo fmt --check
 
-      - name: Run default tests
-        run: cargo test --locked -- --test-threads=2
+      - name: Run library tests
+        run: cargo test --locked --lib -- --test-threads=2
+
+      - name: Run binary tests
+        run: cargo test --locked --bin genome-vr -- --test-threads=2
+
+      - name: Run MCP HTTP tests
+        run: cargo test --locked --test mcp_http -- --test-threads=1
+
+      - name: Run MCP stdio tests
+        run: cargo test --locked --test mcp_stdio -- --test-threads=1
+
+      - name: Check ignored real-model test discovery
+        run: cargo test --locked --test real_vertical_slice -- --test-threads=1
+        if: always()
+
+      - name: Check model provider test discovery
+        run: cargo test --locked --test model_provider_compat -- --test-threads=1
+        if: always()
 
       - name: Run Clippy
         run: cargo clippy --all-targets -- -D warnings

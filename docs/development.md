@@ -174,7 +174,7 @@ python3 scripts/check_release.py
 `.github/workflows/ci.yml` 在 push 和 pull request 时执行：
 
 1. `cargo fmt --check`；
-2. `cargo test --locked -- --test-threads=2`；
+2. 按目标分别运行库、二进制、MCP 和测试发现检查，便于直接定位失败目标；
 3. `cargo clippy --all-targets -- -D warnings`；
 4. `cargo test --test documentation`；
 5. `python3 scripts/check_release.py`；
