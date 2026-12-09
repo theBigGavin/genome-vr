@@ -67,6 +67,22 @@ fn release_check_is_available_and_targets_test_only_symbols() {
 }
 
 #[test]
+fn linux_tui_check_is_documented_and_uses_isolated_caches() {
+    let script = fs::read_to_string("scripts/check_tui_linux.sh").expect("缺少 Linux TUI 复验脚本");
+    for expected in [
+        "--user",
+        "/src:ro",
+        "CARGO_HOME=/cargo",
+        "CARGO_TARGET_DIR=/target",
+        "cargo test --locked --lib tui::",
+    ] {
+        assert!(script.contains(expected), "Linux TUI 复验缺少：{expected}");
+    }
+    let development = fs::read_to_string("docs/development.md").expect("无法读取开发指南");
+    assert!(development.contains("scripts/check_tui_linux.sh"));
+}
+
+#[test]
 fn ci_workflow_covers_quality_gates_without_real_model_calls() {
     let workflow = fs::read_to_string(".github/workflows/ci.yml").expect("缺少 CI 工作流");
     for expected in [

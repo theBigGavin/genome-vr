@@ -24,6 +24,14 @@ TMPDIR="$PWD/.agent/test-tmp/default" cargo test -- --test-threads=4
 
 非全屏 TUI 只使用行式终端，不初始化 Ratatui 真实终端后端；只有全屏模式才访问 TTY。无 TTY 的 Linux 环境也必须能构造非全屏 TUI，并运行其状态、输入和布局测试。
 
+安装并启动 Docker 后，可在 macOS 或 Linux 主机上复验同一环境：
+
+```bash
+scripts/check_tui_linux.sh
+```
+
+脚本使用 `rust:bookworm`，不分配 TTY，以只读方式挂载源码，并以当前用户身份运行。Cargo 依赖和编译产物分别缓存到 `.agent/test-tmp/docker-cargo` 与 `.agent/test-tmp/docker-target`，不会写入源码目录；首次运行需要下载镜像和依赖。
+
 设计文档和唯一配置入口也有结构测试：
 
 ```bash
