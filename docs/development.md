@@ -44,6 +44,12 @@ cargo test --test documentation
 
 它会检查必需文档、README 相对链接、入库配置层和本地扩展的忽略规则，以及 CI 单行 `run` 命令中的 YAML 映射冒号是否整体加引号。包含 `tool::` 等过滤器的命令不能直接写成未加引号的 `run: ... tool:: ...`，否则 GitHub 会在创建 Job 前判定工作流解析失败。
 
+### 欢迎页标志素材
+
+`assets/genome.png` 是欢迎页源图。安装 Chafa 后运行 `scripts/generate_logo.sh`，按固定的 sextant、dot、quad 参数重新生成 45×19 的 `genome-hero.ansi` 和 24×9 的 `genome-hero-compact.ansi`。脚本显式使用 `--colors full`，避免重定向输出时 Chafa 自动降为 8 色；`--polite on` 只去掉光标控制，不改变图形。
+
+两套 ANSI 素材通过 `include_str!` 嵌入二进制，由 `ansi-to-tui` 转成 Ratatui 样式。运行和发布不要求安装 Chafa，也不依赖源图的本地绝对路径；小终端自动使用紧凑图。
+
 ## 2. 真实模型测试
 
 真实测试需要 `config.extends.toml` 中的有效模型配置，会产生 API 调用：

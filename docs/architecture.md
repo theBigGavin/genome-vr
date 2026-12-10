@@ -23,7 +23,7 @@ Genome 解决的是长期协作问题，而不只是单次提示词补全：
     Orchestrator + WorkStore
 ```
 
-本地 TUI 与附着 TUI 复用同一 Ratatui 呈现层，genomed 持有配置、工具、Skill、MCP、Session、Orchestrator 和恢复逻辑。流式协议发送模型文本、阶段、工具事件、后台事件和完成事件；服务审批通过 broker 投递给客户端，超时或未知审批 ID 均拒绝。服务使用 `LocalSet` 在同一本地执行上下文持有非 `Sync` 的 SQLite / Orchestrator 状态，不把它强行跨线程共享。安装目录由 `AppPaths` 统一裁决；源码运行保留仓库配置，安装运行使用用户数据目录。
+本地 TUI 与附着 TUI 复用同一 Ratatui 呈现层，genomed 持有配置、工具、Skill、MCP、Session、Orchestrator 和恢复逻辑。流式协议发送模型文本、阶段、工具事件、后台事件和完成事件；服务审批通过 broker 投递给客户端，超时或未知审批 ID 均拒绝。服务使用 `LocalSet` 在同一本地执行上下文持有非 `Sync` 的 SQLite / Orchestrator 状态，不把它强行跨线程共享。欢迎页使用内嵌的 Chafa 真彩色 ANSI 素材，`ansi-to-tui` 负责样式转换，并根据终端尺寸选择完整或紧凑图，不引入运行时图片或 Chafa 依赖。安装目录由 `AppPaths` 统一裁决；源码运行保留仓库配置，安装运行使用用户数据目录。
 
 ```text
 用户 / TUI / 服务客户端

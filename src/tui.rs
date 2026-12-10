@@ -8,6 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use ansi_to_tui::IntoText;
 use anyhow::Context;
 use crossterm::{
     event::{
@@ -42,7 +43,8 @@ use crate::{
 const MAX_SCROLLBACK: usize = 500;
 const MAX_LOG_LINES: usize = 200;
 const GENOME_LOGO: &str = include_str!("../assets/genome-logo.txt");
-const GENOME_HERO_DNA: &str = include_str!("../assets/genome-hero.txt");
+const GENOME_HERO: &str = include_str!("../assets/genome-hero.ansi");
+const GENOME_HERO_COMPACT: &str = include_str!("../assets/genome-hero-compact.ansi");
 const WORDMARK_LINES: [&str; 3] = [
     "░█▀▀░█▀▀░█▀█░█▀█░█▄█░█▀▀",
     "░█░█░█▀▀░█░█░█░█░█░█░█▀▀",
@@ -2087,19 +2089,27 @@ impl Tui {
             ]));
         let inner = block.inner(area);
         frame.render_widget(block, area);
+        let compact = inner.width < 45 || inner.height < 26;
+        let (hero, hero_width, hero_height) = if compact {
+            (GENOME_HERO_COMPACT, 24, 9)
+        } else {
+            (GENOME_HERO, 45, 19)
+        };
+        let show_wordmark = inner.height >= if compact { 16 } else { 26 };
+        let spacing = if show_wordmark { 1 } else { 0 };
         let chunks = Layout::vertical([
-            Constraint::Length(1),
-            Constraint::Length(9),
-            Constraint::Length(1),
-            Constraint::Length(3),
+            Constraint::Length(spacing),
+            Constraint::Length(hero_height),
+            Constraint::Length(spacing),
+            Constraint::Length(if show_wordmark { 3 } else { 0 }),
             Constraint::Length(1),
             Constraint::Length(1),
         ])
         .split(inner);
 
         frame.render_widget(
-            Paragraph::new(gradient_lines(GENOME_HERO_DNA.lines())).alignment(Alignment::Center),
-            centered_rect(chunks[1], 26, chunks[1].height),
+            Paragraph::new(ansi_lines(hero)).alignment(Alignment::Center),
+            centered_rect(chunks[1], hero_width, chunks[1].height),
         );
         frame.render_widget(
             Paragraph::new(gradient_lines(WORDMARK_LINES.iter().copied()))
@@ -2176,6 +2186,13 @@ fn centered_rect(area: Rect, width: u16, height: u16) -> Rect {
         Constraint::Fill(1),
     ])
     .split(horizontal[1])[1]
+}
+
+fn ansi_lines(source: &'static str) -> Vec<Line<'static>> {
+    source
+        .into_text()
+        .expect("内嵌 Chafa 标志必须包含有效的 ANSI 序列")
+        .lines
 }
 
 fn gradient_lines<'a>(lines: impl IntoIterator<Item = &'a str>) -> Vec<Line<'static>> {
@@ -3194,19 +3211,29 @@ mod tests {
         let input = Input::open(&directory.path().join("history.txt"))?;
         let mut tui = Tui::new(input, TuiHandle::new(false))?;
         tui.welcome_visible = true;
-        for (width, height) in [(80, 24), (40, 18)] {
+        let full_hero = ansi_lines(GENOME_HERO);
+        assert_eq!(full_hero.len(), 19);
+        assert_eq!(ansi_lines(GENOME_HERO_COMPACT).len(), 9);
+        assert!(full_hero.iter().flat_map(|line| &line.spans).any(|span| {
+            matches!(span.style.fg, Some(Color::Rgb(..)))
+                && span.style.add_modifier.contains(Modifier::REVERSED)
+        }));
+        for (width, height) in [(120, 40), (80, 24), (40, 18)] {
             let backend = ratatui::backend::TestBackend::new(width, height);
             let mut terminal = ratatui::Terminal::new(backend)?;
             terminal.draw(|frame| tui.render_frame(frame, 0, 0))?;
-            let content = terminal
-                .backend()
-                .buffer()
+            let buffer = terminal.backend().buffer();
+            let content = buffer
                 .content()
                 .iter()
                 .map(|cell| cell.symbol())
                 .collect::<String>();
             assert!(content.contains("GENOME CLI"));
             assert!(content.contains("Genomic Sequence"));
+            assert!(content.contains('🬂'));
+            assert!(buffer.content().iter().any(|cell| {
+                cell.symbol() == "🬂" && (cell.fg != Color::Reset || cell.bg != Color::Reset)
+            }));
             assert!(content.contains("╭"));
             assert!(content.contains("╯"));
         }
