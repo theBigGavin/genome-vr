@@ -12,6 +12,7 @@ use std::{
     collections::BTreeMap,
     path::PathBuf,
     sync::{Arc, atomic::AtomicUsize},
+    time::Duration,
 };
 
 use anyhow::{Context, bail};
@@ -25,11 +26,12 @@ use crate::{
     discussion::{ProposalAction, ProposalRecord, ProposalTarget},
     lane::LaneExecutionLocks,
     model::{ExecutionStage, Message, ModelProvider, StreamEvent},
+    plan::{PLAN_NOTE_TITLE, TaskPlan},
     project::ProjectModel,
     role::{lane as lane_role, main_agent as main_role},
     skill::SkillRegistry,
     slice::{SliceContract, SlicePlan, parse_slice_plan},
-    tool::{ToolContext, ToolRegistry},
+    tool::{ToolContext, ToolRegistry, capabilities},
     work::{LaneTurnCommit, NewEvidence, WorkItem, WorkStatus, WorkStore},
 };
 
@@ -47,6 +49,7 @@ pub struct Orchestrator<P: ModelProvider> {
     limits: AgentLimits,
     skills: Option<Arc<SkillRegistry>>,
     project_root: Option<PathBuf>,
+    workspace_scan_timeout: Duration,
     vertical_slicing: bool,
     lane_profiles: BTreeMap<String, LaneProfileConfig>,
     lane_locks: LaneExecutionLocks,
@@ -66,6 +69,7 @@ impl<P: ModelProvider> Orchestrator<P> {
             limits: AgentLimits::default(),
             skills: None,
             project_root: None,
+            workspace_scan_timeout: Duration::from_secs(5),
             vertical_slicing: false,
             lane_profiles: BTreeMap::new(),
             lane_locks: LaneExecutionLocks::default(),
@@ -92,6 +96,26 @@ impl<P: ModelProvider> Orchestrator<P> {
     pub fn with_project_root(mut self, root: PathBuf) -> Self {
         self.project_root = Some(root);
         self
+    }
+
+    pub fn with_workspace_scan_timeout(mut self, timeout: Duration) -> Self {
+        self.workspace_scan_timeout = timeout;
+        self
+    }
+
+    pub fn set_project_root(&mut self, root: PathBuf) {
+        if let Some(background) = self.background.as_mut() {
+            background.set_project_root(root.clone());
+        }
+        self.project_root = Some(root);
+    }
+
+    pub async fn project_prompt(&self) -> anyhow::Result<Option<String>> {
+        let Some(root) = &self.project_root else {
+            return Ok(None);
+        };
+        let model = ProjectModel::discover_with_timeout(root, self.workspace_scan_timeout).await?;
+        Ok(Some(model.prompt()))
     }
 
     pub fn with_vertical_slicing(mut self, enabled: bool) -> Self {
@@ -129,6 +153,7 @@ impl<P: ModelProvider> Orchestrator<P> {
         let mut manager =
             BackgroundManager::new(self.provider.clone(), &self.store, Arc::clone(&self.tools))
                 .with_limits(self.limits)
+                .with_workspace_scan_timeout(self.workspace_scan_timeout)
                 .with_vertical_slicing(self.vertical_slicing)
                 .with_lane_profiles(self.lane_profiles.clone())
                 .with_lane_locks(self.lane_locks.clone());
@@ -295,19 +320,47 @@ impl<P: ModelProvider> Orchestrator<P> {
                 open_questions: vec!["等待用户确认是否推进".to_owned()],
             },
         )?;
+        let task_plan = if matches!(action, ProposalAction::NewLane) && self.vertical_slicing {
+            Some(self.build_task_plan(&objective, input, on_event).await?)
+        } else {
+            None
+        };
+        let task_class = task_plan
+            .as_ref()
+            .map(|plan| plan.task_class.as_str())
+            .unwrap_or("unspecified");
         let proposal = self.store.create_proposal(
             &discussion.id,
             action,
             target_lane_id,
-            "unspecified",
+            task_class,
             Some(chrono::Utc::now() + chrono::Duration::minutes(10)),
         )?;
+        if let Some(plan) = &task_plan {
+            self.store.add_structured_note(
+                &discussion.id,
+                crate::discussion::NewNote {
+                    kind: crate::discussion::NoteKind::AssistantAnalysis,
+                    title: PLAN_NOTE_TITLE.to_owned(),
+                    facts: plan.facts.clone(),
+                    content: serde_json::to_string_pretty(plan)?,
+                    sources: vec!["planning_tools".to_owned(), "project_model".to_owned()],
+                    open_questions: plan.unknowns.clone(),
+                },
+            )?;
+        }
         self.store
             .initialize_proposal_target(&proposal.id, &objective, input)?;
 
-        let answer = format!(
-            "这件事我理解为「{objective}」。请确认是否按这个方向推进；如果需要调整或不想继续，直接说明即可。"
-        );
+        let answer = match &task_plan {
+            Some(plan) => format!(
+                "{}\n\n请确认是否按上述规划推进；如果需要调整或不想继续，直接说明即可。",
+                plan.render_markdown()
+            ),
+            None => format!(
+                "这件事我理解为「{objective}」。请确认是否按这个方向推进；如果需要调整或不想继续，直接说明即可。"
+            ),
+        };
         debug!(
             proposal_id = %proposal.id,
             discussion_id = %discussion.id,

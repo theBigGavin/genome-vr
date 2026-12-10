@@ -215,6 +215,7 @@ async fn main() -> anyhow::Result<()> {
     let mcp_config = config.mcp.clone();
     let mut skills_config = config.skills.clone();
     let orchestration_config = config.orchestration.clone();
+    let workspace_config = config.workspace.clone();
     let lane_profiles = config.lanes.clone();
     if !paths.is_development() {
         for path in &mut skills_config.paths {
@@ -230,6 +231,13 @@ async fn main() -> anyhow::Result<()> {
 
     // 本地工具与 MCP 工具共用动态发现和原子注册管线。
     let project_root = std::env::current_dir().context("无法获取项目根目录")?;
+    let default_workspace = if paths.is_development() {
+        project_root.clone()
+    } else {
+        paths.root().join("workspace")
+    };
+    std::fs::create_dir_all(&default_workspace)
+        .with_context(|| format!("无法创建工作区：{}", default_workspace.display()))?;
     let skills = Arc::new(SkillRegistry::new(&project_root, &skills_config.paths));
     if skills_config.enabled {
         let count = skills.reload()?;
@@ -293,8 +301,11 @@ async fn main() -> anyhow::Result<()> {
     info!(?recovery, "启动中断恢复检查完成");
     let tool_count = tools.len();
     let limits = provider.agent_limits();
+    let default_workspace_root =
+        workspace_config.root_for_session(DEFAULT_SESSION, &default_workspace);
     let mut orchestrator = Orchestrator::with_limits(provider, work_store, tools, limits)
-        .with_project_root(project_root)
+        .with_project_root(default_workspace_root)
+        .with_workspace_scan_timeout(Duration::from_millis(workspace_config.scan_timeout_ms))
         .with_vertical_slicing(orchestration_config.vertical_slicing)
         .with_lane_profiles(lane_profiles);
     if skills_config.enabled {
@@ -316,6 +327,8 @@ async fn main() -> anyhow::Result<()> {
             orchestrator,
             background_events,
             approvals: approval_hub.context("服务审批 broker 未初始化")?,
+            workspace: workspace_config,
+            workspace_fallback: default_workspace,
             model: model_name,
             tool_count,
             max_tool_calls: limits.max_tool_calls,
@@ -367,11 +380,14 @@ async fn main() -> anyhow::Result<()> {
                 "/help" => terminal.system_message(help_text())?,
                 "/new" => {
                     match create_session(&paths).and_then(|new_session| {
+                        let root = workspace_config
+                            .root_for_session(&session_id(&new_session), &default_workspace);
                         activate_session(
                             &mut orchestrator,
                             &mut session,
                             new_session,
                             &mut terminal,
+                            root,
                         )
                     }) {
                         Ok(()) => {
@@ -462,7 +478,14 @@ async fn main() -> anyhow::Result<()> {
                         let id = id.trim();
 
                         match open_existing_session(id, &paths).and_then(|loaded| {
-                            activate_session(&mut orchestrator, &mut session, loaded, &mut terminal)
+                            let root = workspace_config.root_for_session(id, &default_workspace);
+                            activate_session(
+                                &mut orchestrator,
+                                &mut session,
+                                loaded,
+                                &mut terminal,
+                                root,
+                            )
                         }) {
                             Ok(()) => {
                                 terminal.system_message(&format!(
@@ -1163,6 +1186,7 @@ fn activate_session(
     session: &mut Session,
     loaded: Session,
     terminal: &mut Tui,
+    project_root: std::path::PathBuf,
 ) -> anyhow::Result<()> {
     // 先成功打开对应工作库，再同时切换，避免 Session 与 Lane 存储错配。
     let mut store = work_store_for(&loaded)?;
@@ -1172,6 +1196,7 @@ fn activate_session(
     let session_path = loaded.path().to_path_buf();
     let id = session_id(&loaded);
     orchestrator.replace_store(store);
+    orchestrator.set_project_root(project_root);
     *session = loaded;
     terminal.set_session(&id);
     terminal.set_context_chars(0);

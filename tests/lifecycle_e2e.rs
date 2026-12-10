@@ -351,22 +351,24 @@ async fn background_lane_survives_client_disconnect_and_persists_result() -> any
 }
 
 #[tokio::test]
-async fn background_failure_is_reported_and_persisted_without_a_lane() -> anyhow::Result<()> {
+async fn background_failure_is_reported_and_persisted() -> anyhow::Result<()> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     let (execution_started, mut execution_notification) = tokio::sync::mpsc::unbounded_channel();
     tokio::spawn(async move {
-        for index in 0..5 {
+        for index in 0..6 {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut request = [0_u8; 4096];
             let _ = socket.read(&mut request).await.unwrap();
-            let response = if index < 2 {
-                let content = if index == 0 {
-                    "{\\\"action\\\":\\\"new\\\",\\\"objective\\\":\\\"失败通知测试\\\"}"
-                } else {
-                    "{\\\"decision\\\":\\\"confirm\\\"}"
+            let response = if index < 3 {
+                let content = match index {
+                    0 => "{\\\"action\\\":\\\"new\\\",\\\"objective\\\":\\\"失败通知测试\\\"}",
+                    1 => {
+                        "{\\\"slices\\\":[{\\\"id\\\":\\\"slice-1\\\",\\\"title\\\":\\\"失败切片\\\",\\\"value\\\":\\\"验证失败通知\\\",\\\"execution_input\\\":\\\"执行失败切片\\\",\\\"acceptance_criteria\\\":[\\\"返回失败\\\"],\\\"dependencies\\\":[]}]}"
+                    }
+                    _ => "{\\\"decision\\\":\\\"confirm\\\"}",
                 };
                 let body = format!(
                     "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{content}\"}},\"finish_reason\":null}}]}}\n\ndata: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n"
@@ -377,7 +379,7 @@ async fn background_failure_is_reported_and_persisted_without_a_lane() -> anyhow
                     body
                 )
             } else {
-                if index == 2 {
+                if index == 3 {
                     let _ = execution_started.send(());
                 }
                 let body = "forced model failure";
@@ -441,7 +443,7 @@ async fn background_failure_is_reported_and_persisted_without_a_lane() -> anyhow
             genome_vr::work::WorkStore::open(&fixture.paths.agent_dir().join("default/work.db"))?;
         let persisted = fs::read_to_string(&session_path)?.contains("后台任务失败");
         if work.execution_report_count()? == 1 && persisted {
-            assert!(work.list_lanes()?.is_empty());
+            assert_eq!(work.list_lanes()?.len(), 1);
             break;
         }
         assert!(

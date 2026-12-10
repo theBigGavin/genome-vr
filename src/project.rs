@@ -1,9 +1,10 @@
 use std::{
     fs,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
-use anyhow::Context;
+use anyhow::{Context, bail};
 
 const MAX_MODEL_CHARS: usize = 12_000;
 const MAX_DOCUMENT_CHARS: usize = 3_000;
@@ -56,6 +57,22 @@ impl ProjectModel {
         model.discover_domain_documents();
         model.discover_test_seams();
         Ok(model)
+    }
+
+    /// 在独立阻塞工作线程中扫描；超时后宿主任务立即失败，不再占用 Lane 的执行生命周期。
+    /// 操作系统目录调用本身无法被安全强杀，因此不会宣称后台 I/O 已被强制取消。
+    pub async fn discover_with_timeout(root: &Path, timeout: Duration) -> anyhow::Result<Self> {
+        let root = root.to_path_buf();
+        let display = root.display().to_string();
+        let timeout_ms = timeout.as_millis();
+        if timeout.is_zero() {
+            bail!("项目扫描超过 0ms：{display}；请检查工作区目录或挂载点");
+        }
+        let task = tokio::task::spawn_blocking(move || Self::discover(&root));
+        match tokio::time::timeout(timeout, task).await {
+            Ok(result) => result.context("项目扫描工作线程失败")?,
+            Err(_) => bail!("项目扫描超过 {timeout_ms}ms：{display}；请检查工作区目录或挂载点"),
+        }
     }
 
     pub fn prompt(&self) -> String {
@@ -384,6 +401,16 @@ mod tests {
         assert!(prompt.contains("npm run test"));
         assert!(prompt.contains("npm run typecheck"));
         assert!(!prompt.contains("npm run custom"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn discovery_timeout_returns_an_explicit_error() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let error = ProjectModel::discover_with_timeout(directory.path(), Duration::ZERO)
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("项目扫描超过"));
         Ok(())
     }
 }

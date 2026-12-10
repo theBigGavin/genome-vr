@@ -214,6 +214,42 @@ impl ModelProvider for SlicePlanningProvider {
     }
 }
 
+struct StructuredPlanningProvider {
+    calls: usize,
+}
+
+impl ModelProvider for StructuredPlanningProvider {
+    async fn complete(
+        &mut self,
+        messages: &[Message],
+        tools: &[ToolDefinition],
+    ) -> anyhow::Result<AssistantMessage> {
+        self.calls += 1;
+        match self.calls {
+            1 => Ok(text_message(
+                r#"{"action":"new","objective":"验证结构化规划"}"#,
+            )),
+            2 => {
+                let declarations = serde_json::to_string(tools)?;
+                assert!(declarations.contains("probe_capability"));
+                assert!(declarations.contains("read_file"));
+                assert!(!declarations.contains("write_file"));
+                assert!(!declarations.contains("run_command"));
+                let request = messages
+                    .last()
+                    .and_then(|message| message.content.as_deref())
+                    .unwrap_or_default();
+                assert!(request.contains("capability_inventory"));
+                Ok(text_message(
+                    r#"{"task_class":"code_change","summary":"先验证再实现","facts":["项目存在测试接缝"],"unknowns":[],"capability_gaps":["缺少示例能力"],"alternatives":[],"selected_approach":"交付最小闭环","slices":[{"id":"slice-1","title":"最小闭环","value":"可验证行为","execution_input":"实现最小闭环","acceptance_criteria":["最小行为已验证"],"test_seam":null,"dependencies":[],"lane_type":"default"}],"risks":[],"budget":"最多两次执行"}"#,
+                ))
+            }
+            3 => Ok(text_message("最小闭环已实现")),
+            _ => Ok(text_message("验收完成")),
+        }
+    }
+}
+
 #[derive(Clone)]
 struct ParallelProvider {
     barrier: Arc<std::sync::Barrier>,
@@ -1453,6 +1489,52 @@ async fn autonomous_vertical_plan_executes_dependency_graph() -> anyhow::Result<
             .iter()
             .all(|item| item.status == WorkStatus::Succeeded)
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn structured_planning_uses_read_only_tools_and_persists_plan() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = WorkStore::open(&directory.path().join("work.db"))?;
+    let provider = StructuredPlanningProvider { calls: 0 };
+    let mut registry = ToolRegistry::new();
+    registry.register(ReadFileTool::new(directory.path().to_path_buf()))?;
+    let mut orchestrator =
+        Orchestrator::with_tools(provider, store, Arc::new(registry)).with_vertical_slicing(true);
+    let answer = orchestrator.handle("验证结构化规划").await?;
+    assert!(answer.answer.contains("执行规划"));
+    assert!(answer.answer.contains("能力缺口"));
+    let proposal = orchestrator.pending_proposal()?.expect("应创建规划提案");
+    assert_eq!(proposal.task_class, "code_change");
+    let notes = orchestrator
+        .store
+        .notes_for_discussion(&proposal.discussion_id)?;
+    let plan_note = notes
+        .iter()
+        .find(|note| note.title == PLAN_NOTE_TITLE)
+        .expect("应保存结构化规划");
+    assert!(plan_note.content.contains("先验证再实现"));
+    let result = orchestrator
+        .resolve_pending_proposal(true, &mut |_| {})
+        .await?;
+    assert!(result.answer.contains("最小闭环已实现"));
+    assert_eq!(orchestrator.provider.calls, 3, "执行不得重复规划");
+    Ok(())
+}
+
+#[tokio::test]
+async fn invalid_structured_plan_is_not_silently_downgraded() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = WorkStore::open(&directory.path().join("work.db"))?;
+    let provider = ScriptedProvider::from_text(vec![
+        r#"{"action":"new","objective":"不能静默降级"}"#,
+        "not-json",
+    ]);
+    let mut orchestrator = Orchestrator::new(provider, store).with_vertical_slicing(true);
+    let error = orchestrator.handle("生成无效规划").await.unwrap_err();
+    assert!(format!("{error:#}").contains("结构化规划"));
+    assert!(orchestrator.pending_proposal()?.is_none());
+    assert!(orchestrator.store.list_lanes()?.is_empty());
     Ok(())
 }
 

@@ -91,10 +91,8 @@ impl<P: ModelProvider> Orchestrator<P> {
             })
             .unwrap_or_else(|| "当前没有显式目标版本。".to_owned());
         let project_prompt = self
-            .project_root
-            .as_ref()
-            .map(|root| ProjectModel::discover(root).map(|model| model.prompt()))
-            .transpose()?
+            .project_prompt()
+            .await?
             .unwrap_or_else(|| "未提供项目根目录；需要项目事实时使用受控工具读取。".to_owned());
         let system_prompt = lane_role::execution_prompt_with_custom(
             profile.role,

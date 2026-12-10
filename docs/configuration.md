@@ -178,4 +178,22 @@ no_proxy = [
 
 `.gitignore` 忽略 `config.extends.toml`，本地密钥不得写入入库的 base 或 advance。配置文件权限、环境变量密钥注入或 Secret Manager 可作为后续增强，但不能以文档承诺代替实际实现。
 
+## 11. 工作区与规划
+
+```toml
+[workspace]
+root = ""
+scan_timeout_ms = 5000
+
+[workspace.roots]
+default = "/path/to/your/project"
+```
+
+- `root` 为默认工作区；空值在源码模式使用当前项目目录，在安装模式使用 `GENOME_HOME/workspace`；
+- `roots` 以 Session ID 为键，可覆盖该 Session 的工作区，切换或新建 Session 会同步切换 Orchestrator 与后台执行的工作区；
+- 相对路径解析到上述默认根目录，绝对路径直接使用；
+- `scan_timeout_ms` 必须大于零。项目扫描在独立阻塞线程中执行，超时后当前任务明确失败，不会永久占用 `background_active`；操作系统目录调用不能被安全强杀，因此不承诺底层 I/O 被强制取消。
+
+启用 `vertical_slicing` 时，新任务在确认前生成结构化 `TaskPlan`，包含任务类型、事实、未决问题、能力缺口、备选方案、选定路径、切片、风险和预算。规划只开放 `read_file`、`list_dir`、`search_text` 和无副作用的 `probe_capability`，不开放写文件、命令执行或未知副作用的 MCP。规划原始 JSON 作为 Discussion 笔记保存并参与目标版本哈希，执行直接采用已确认切片，不重复调用规划模型；讨论后会更新规划，旧提案没有结构化笔记时保留原有一次性切片规划路径。
+
 能力过滤不是操作系统沙箱。文件路径 canonicalize 检查、命令白名单和 TUI 审批共同构成应用层边界；执行不受信任项目时仍应使用操作系统级隔离。

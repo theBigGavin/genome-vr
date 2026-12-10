@@ -1,4 +1,5 @@
 pub mod builtin;
+mod capability;
 mod list_dir;
 mod load_skill;
 pub mod mcp;
@@ -12,6 +13,7 @@ mod test_command;
 mod write_file;
 
 pub use builtin::BuiltinToolProvider;
+pub use capability::{CapabilityProbeTool, capabilities};
 pub use list_dir::ListDirTool;
 pub use load_skill::LoadSkillTool;
 pub use mcp::{McpApprover, McpToolProvider};
@@ -303,6 +305,32 @@ impl ToolRegistry {
             .read()
             .map(|tools| tools.contains_key(name))
             .unwrap_or(false)
+    }
+
+    /// 规划阶段仅暴露无副作用读取工具；未知副作用的 MCP 默认不开放。
+    pub fn scoped_for_planning(&self) -> anyhow::Result<Self> {
+        let source = self
+            .tools
+            .read()
+            .map_err(|_| anyhow::anyhow!("工具注册表读锁已损坏"))?;
+        let mut scoped = Self::new();
+        for loaded in source.values() {
+            if !matches!(
+                loaded.name.as_str(),
+                "read_file" | "list_dir" | "search_text"
+            ) {
+                continue;
+            }
+            scoped.register_loaded(LoadedTool {
+                name: loaded.name.clone(),
+                description: loaded.description.clone(),
+                parameters: loaded.parameters.clone(),
+                tool: Arc::clone(&loaded.tool),
+                source: loaded.source.clone(),
+            })?;
+        }
+        scoped.register(CapabilityProbeTool::default())?;
+        Ok(scoped)
     }
 
     /// 按 Lane 过滤 MCP Server，并可选替换为受限 Skill 注册表。

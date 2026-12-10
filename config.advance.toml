@@ -3,6 +3,10 @@
 [orchestration]
 vertical_slicing = true
 
+[workspace]
+# 项目扫描超时，防止目录或挂载点阻塞后台执行。
+scan_timeout_ms = 5000
+
 # 默认 Lane 保持原有行为：worker 角色，继承全部 Skill 和 MCP。
 [lanes.default]
 role = "worker"

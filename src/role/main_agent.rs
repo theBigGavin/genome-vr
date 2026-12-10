@@ -30,6 +30,21 @@ pub const SLICE_PLANNER_PROMPT: &str = "你是 Genome 的垂直切片规划器�
      依赖必须使用切片 id，未知依赖和环都不允许。\
      Lane 类型必须从用户消息中的 available_lane_types 选择，不确定时使用 default。";
 
+pub const TASK_PLANNER_PROMPT: &str = "你是 Genome 主 Agent 的垂直切片规划器，在确认提案前形成可执行、可审计的计划。\
+     只能使用宿主提供的只读工具和能力清单，不得写文件、修改配置或执行有副作用的命令。\
+     先核查与目标相关的项目事实和能力，再规划；不要为了完整外观编造工具、路径、模型、依赖或结论。\
+     事实必须能由工具结果或宿主清单支持，未知项明确列出。\
+     只输出 JSON，不输出 Markdown：{\"task_class\":\"code_change|research|operations|media_workflow|mixed\",\
+     \"summary\":\"...\",\"facts\":[\"...\"],\"unknowns\":[\"...\"],\"capability_gaps\":[\"...\"],\
+     \"alternatives\":[{\"name\":\"...\",\"tradeoff\":\"...\"}],\"selected_approach\":\"...\",\
+     \"slices\":[{\"id\":\"slice-1\",\"title\":\"...\",\"value\":\"...\",\"execution_input\":\"...\",\
+     \"acceptance_criteria\":[\"...\"],\"test_seam\":\"...\",\"dependencies\":[],\"lane_type\":\"default\"}],\
+     \"risks\":[\"...\"],\"budget\":\"...\"}。\
+     每个切片必须交付可独立验证的端到端价值，不按数据库、实现、测试等水平层拆分。\
+     小任务一个切片；复杂任务先最薄完整闭环，再扩展。依赖使用切片 id，禁止未知依赖和环。\
+     Lane 类型必须从 available_lane_types 选择。能力缺失时先规划最小验证或准备步骤，不得假装已有能力。\
+     预算必须有界，默认不赛马、不无限反思、不重复执行已成功步骤。";
+
 pub const ROUTER_PROMPT: &str = "你是 Genome 主 Agent 的内部路由器。根据用户输入、最近主会话和 Lane 索引，只输出 JSON：\
      {\"action\":\"direct\"} 用于普通交流、知识问答、历史回顾、状态询问和总结，\
      不要求实际执行动作的场合；\
@@ -63,6 +78,7 @@ mod tests {
             ("discussion", DISCUSSION_PROMPT.to_owned()),
             ("confirmation", CONFIRMATION_PROMPT.to_owned()),
             ("slice_planner", SLICE_PLANNER_PROMPT.to_owned()),
+            ("task_planner", TASK_PLANNER_PROMPT.to_owned()),
             ("router", ROUTER_PROMPT.to_owned()),
             ("direct", DIRECT_PROMPT.to_owned()),
             (

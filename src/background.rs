@@ -5,7 +5,7 @@ use std::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use anyhow::Context;
@@ -60,6 +60,8 @@ pub trait BackgroundRunner: Send {
 
     fn set_work_db(&mut self, path: PathBuf);
 
+    fn set_project_root(&mut self, root: PathBuf);
+
     fn activity(&self) -> Arc<AtomicUsize>;
 
     fn take_receiver(&mut self) -> Option<UnboundedReceiver<BackgroundEvent>>;
@@ -73,6 +75,7 @@ pub struct BackgroundManager<P: ModelProvider + Clone + Send + 'static> {
     limits: AgentLimits,
     skills: Option<Arc<SkillRegistry>>,
     project_root: Option<PathBuf>,
+    workspace_scan_timeout: Duration,
     vertical_slicing: bool,
     lane_profiles: BTreeMap<String, LaneProfileConfig>,
     lane_locks: LaneExecutionLocks,
@@ -99,6 +102,7 @@ impl<P: ModelProvider + Clone + Send + 'static> BackgroundManager<P> {
             limits: AgentLimits::default(),
             skills: None,
             project_root: None,
+            workspace_scan_timeout: Duration::from_secs(5),
             vertical_slicing: false,
             lane_profiles: BTreeMap::new(),
             lane_locks: LaneExecutionLocks::default(),
@@ -120,6 +124,11 @@ impl<P: ModelProvider + Clone + Send + 'static> BackgroundManager<P> {
 
     pub fn with_project_root(mut self, root: PathBuf) -> Self {
         self.project_root = Some(root);
+        self
+    }
+
+    pub fn with_workspace_scan_timeout(mut self, timeout: Duration) -> Self {
+        self.workspace_scan_timeout = timeout;
         self
     }
 
@@ -151,6 +160,7 @@ impl<P: ModelProvider + Clone + Send + 'static> BackgroundManager<P> {
                 let work_db = self.work_db.clone();
                 let tools = Arc::clone(&self.tools);
                 let limits = self.limits;
+                let workspace_scan_timeout = self.workspace_scan_timeout;
                 let skills = self.skills.clone();
                 let project_root = self.project_root.clone();
                 let vertical_slicing = self.vertical_slicing;
@@ -172,6 +182,7 @@ impl<P: ModelProvider + Clone + Send + 'static> BackgroundManager<P> {
                                 orchestrator = orchestrator.with_skill_registry(skills);
                             }
                             orchestrator = orchestrator
+                                .with_workspace_scan_timeout(workspace_scan_timeout)
                                 .with_lane_locks(lane_locks)
                                 .with_vertical_slicing(vertical_slicing)
                                 .with_lane_profiles(lane_profiles);
@@ -211,6 +222,7 @@ impl<P: ModelProvider + Clone + Send + 'static> BackgroundManager<P> {
         WorkStore::open(&work_db).context("无法打开后台工作库")?;
         let tools = Arc::clone(&self.tools);
         let limits = self.limits;
+        let workspace_scan_timeout = self.workspace_scan_timeout;
         let skills = self.skills.clone();
         let project_root = self.project_root.clone();
         let vertical_slicing = self.vertical_slicing;
@@ -253,7 +265,9 @@ impl<P: ModelProvider + Clone + Send + 'static> BackgroundManager<P> {
                         if let Some(skills) = skills {
                             orchestrator = orchestrator.with_skill_registry(skills);
                         }
-                        orchestrator = orchestrator.with_lane_locks(lane_locks);
+                        orchestrator = orchestrator
+                            .with_workspace_scan_timeout(workspace_scan_timeout)
+                            .with_lane_locks(lane_locks);
                         if let Some(root) = project_root {
                             orchestrator = orchestrator.with_project_root(root);
                         }
@@ -337,6 +351,10 @@ impl<P: ModelProvider + Clone + Send + 'static> BackgroundRunner for BackgroundM
 
     fn set_work_db(&mut self, path: PathBuf) {
         self.work_db = path;
+    }
+
+    fn set_project_root(&mut self, root: PathBuf) {
+        self.project_root = Some(root);
     }
 
     fn spawn(&self, proposal: ProposalRecord) -> anyhow::Result<OrchestratorResult> {

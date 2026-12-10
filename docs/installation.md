@@ -110,7 +110,7 @@ Intel Mac 使用 `darwin-x86_64` 包。仅验证安装而不注册服务时设�
   backups/                   # 更新前备份
 ```
 
-安装运行仍固定按 `base → advance → extends` 合并配置。源码目录运行时保留仓库内配置，便于开发；设置 `GENOME_HOME` 会显式切换到安装目录模式。
+安装运行仍固定按 `base → advance → extends` 合并配置。源码目录运行时保留仓库内配置，便于开发；设置 `GENOME_HOME` 会显式切换到安装目录模式。安装模式的默认工作区为 `GENOME_HOME/workspace`，可在本地扩展的 `[workspace]` 中设置 `root`，或在 `[workspace.roots]` 中按 Session ID 指定项目目录，避免把用户主目录当成项目扫描入口。
 
 交互式配置向导：
 

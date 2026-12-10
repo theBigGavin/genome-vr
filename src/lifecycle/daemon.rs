@@ -18,10 +18,11 @@ use uuid::Uuid;
 
 use crate::{
     background::{BackgroundEvent, BackgroundResult},
+    config::WorkspaceConfig,
     context::build_context,
     discussion::ProposalAction,
     lifecycle::{AppPaths, DaemonRequest, DaemonResponse},
-    model::{HttpProvider, Message},
+    model::{HttpProvider, Message, StreamEvent},
     orchestrator::Orchestrator,
     session::Session,
     tool::{CommandApprover, McpApprover, WriteApprover},
@@ -175,6 +176,8 @@ pub struct DaemonRuntime {
     pub orchestrator: Orchestrator<HttpProvider>,
     pub background_events: tokio::sync::mpsc::UnboundedReceiver<BackgroundEvent>,
     pub approvals: ApprovalHub,
+    pub workspace: WorkspaceConfig,
+    pub workspace_fallback: PathBuf,
     pub model: String,
     pub tool_count: usize,
     pub max_tool_calls: usize,
@@ -184,6 +187,9 @@ struct DaemonState {
     session: Session,
     orchestrator: Orchestrator<HttpProvider>,
     background_sender: tokio::sync::broadcast::Sender<BackgroundEvent>,
+    background_stage: Option<String>,
+    workspace: WorkspaceConfig,
+    workspace_fallback: PathBuf,
     model: String,
     tool_count: usize,
     max_tool_calls: usize,
@@ -220,6 +226,9 @@ async fn run_inner(runtime: DaemonRuntime) -> anyhow::Result<()> {
         session: runtime.session,
         orchestrator: runtime.orchestrator,
         background_sender: background_sender.clone(),
+        background_stage: None,
+        workspace: runtime.workspace,
+        workspace_fallback: runtime.workspace_fallback,
         model: runtime.model,
         tool_count: runtime.tool_count,
         max_tool_calls: runtime.max_tool_calls,
@@ -228,11 +237,20 @@ async fn run_inner(runtime: DaemonRuntime) -> anyhow::Result<()> {
     let background_state = Arc::clone(&state);
     tokio::task::spawn_local(async move {
         while let Some(event) = background_events.recv().await {
+            if let BackgroundEvent::Progress {
+                event: StreamEvent::Stage(stage),
+                ..
+            } = &event
+            {
+                let mut state = background_state.lock().await;
+                state.background_stage = Some(format!("{stage:?}"));
+            }
             if matches!(event, BackgroundEvent::Finished(_)) {
                 let mut state = background_state.lock().await;
                 if let Err(error) = handle_background(&mut state, event.clone()) {
                     tracing::warn!(error = %format!("{error:#}"), "后台结果写入会话失败");
                 }
+                state.background_stage = Some("finished".to_owned());
             }
             let _ = background_sender.send(event);
         }
@@ -328,6 +346,7 @@ async fn handle_connection(
                         "pid": std::process::id(),
                         "lanes": lanes.len(),
                         "background_active": background_active,
+                        "background_stage": state.background_stage,
                         "pending_proposals": pending,
                         "pending_approvals": approvals.list(),
                         "model": state.model,
@@ -572,7 +591,11 @@ fn activate_session(state: &mut DaemonState, session: Session) -> anyhow::Result
     let recovery = store.recover_interrupted_work(Utc::now())?;
     tracing::info!(?recovery, "Session 切换中断恢复检查完成");
     let id = session_id(&session);
+    let root = state
+        .workspace
+        .root_for_session(&id, &state.workspace_fallback);
     state.orchestrator.replace_store(store);
+    state.orchestrator.set_project_root(root);
     state.session = session;
     Ok(id)
 }

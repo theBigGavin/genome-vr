@@ -44,6 +44,9 @@ pub struct Config {
     pub orchestration: OrchestrationConfig,
 
     #[serde(default)]
+    pub workspace: WorkspaceConfig,
+
+    #[serde(default)]
     pub lanes: BTreeMap<String, LaneProfileConfig>,
 }
 
@@ -63,6 +66,45 @@ impl Default for OrchestrationConfig {
 
 const fn default_vertical_slicing() -> bool {
     true
+}
+
+#[derive(Clone, Deserialize)]
+pub struct WorkspaceConfig {
+    /// 默认工作区；空值由宿主选择源码目录或安装数据目录下的 workspace。
+    #[serde(default)]
+    pub root: PathBuf,
+    /// 可选的 Session 级覆盖，键为 Session ID。
+    #[serde(default)]
+    pub roots: BTreeMap<String, PathBuf>,
+    #[serde(default = "default_workspace_scan_timeout_ms")]
+    pub scan_timeout_ms: u64,
+}
+
+impl Default for WorkspaceConfig {
+    fn default() -> Self {
+        Self {
+            root: PathBuf::new(),
+            roots: BTreeMap::new(),
+            scan_timeout_ms: default_workspace_scan_timeout_ms(),
+        }
+    }
+}
+
+impl WorkspaceConfig {
+    pub fn root_for_session(&self, session_id: &str, fallback: &Path) -> PathBuf {
+        let configured = self.roots.get(session_id).unwrap_or(&self.root);
+        if configured.as_os_str().is_empty() {
+            fallback.to_path_buf()
+        } else if configured.is_absolute() {
+            configured.clone()
+        } else {
+            fallback.join(configured)
+        }
+    }
+}
+
+const fn default_workspace_scan_timeout_ms() -> u64 {
+    5_000
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -96,6 +138,8 @@ struct RawConfig {
     proxy: ProxyConfig,
     #[serde(default)]
     orchestration: OrchestrationConfig,
+    #[serde(default)]
+    workspace: WorkspaceConfig,
     #[serde(default)]
     lanes: BTreeMap<String, LaneProfileConfig>,
     #[serde(default)]
@@ -384,9 +428,13 @@ impl Config {
             skills: raw.skills,
             proxy: raw.proxy,
             orchestration: raw.orchestration,
+            workspace: raw.workspace,
             lanes: raw.lanes,
         };
 
+        if config.workspace.scan_timeout_ms == 0 {
+            bail!("workspace.scan_timeout_ms 必须大于 0");
+        }
         if config.max_tokens == 0 {
             bail!("max_tokens 必须大于 0");
         }
@@ -673,6 +721,34 @@ no_proxy = ["localhost", ".local", "192.168.0.0/16"]
         .unwrap();
         let result = Config::load_layers(std::slice::from_ref(&path));
         assert!(matches!(result, Err(error) if error.to_string().contains("proxy.url")));
+    }
+
+    #[test]
+    fn workspace_supports_default_and_session_specific_roots() {
+        let workspace: WorkspaceConfig = toml::from_str(
+            r#"
+root = "default-work"
+scan_timeout_ms = 2500
+[roots]
+default = "video-work"
+absolute = "/tmp/absolute-work"
+"#,
+        )
+        .unwrap();
+        let fallback = Path::new("/workspace");
+        assert_eq!(
+            workspace.root_for_session("default", fallback),
+            fallback.join("video-work")
+        );
+        assert_eq!(
+            workspace.root_for_session("other", fallback),
+            fallback.join("default-work")
+        );
+        assert_eq!(
+            workspace.root_for_session("absolute", fallback),
+            PathBuf::from("/tmp/absolute-work")
+        );
+        assert_eq!(workspace.scan_timeout_ms, 2500);
     }
 
     #[test]

@@ -1185,6 +1185,7 @@ mod tests {
             skills: Default::default(),
             proxy: Default::default(),
             orchestration: Default::default(),
+            workspace: Default::default(),
             lanes: Default::default(),
         };
         let mut provider =
@@ -1266,6 +1267,7 @@ mod tests {
             skills: Default::default(),
             proxy: Default::default(),
             orchestration: Default::default(),
+            workspace: Default::default(),
             lanes: Default::default(),
         };
         let mut provider = HttpProvider::new(reqwest::Client::new(), config);

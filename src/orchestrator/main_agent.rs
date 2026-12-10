@@ -87,6 +87,26 @@ impl<P: ModelProvider> Orchestrator<P> {
                 open_questions: Vec::new(),
             },
         )?;
+        if matches!(proposal.action, ProposalAction::NewLane) && self.vertical_slicing {
+            let plan = self
+                .build_task_plan(
+                    &discussion.topic,
+                    &format!("最新用户补充：{input}\n已有讨论笔记：\n{notes_text}"),
+                    on_event,
+                )
+                .await?;
+            self.store.add_structured_note(
+                &discussion.id,
+                crate::discussion::NewNote {
+                    kind: crate::discussion::NoteKind::AssistantAnalysis,
+                    title: PLAN_NOTE_TITLE.to_owned(),
+                    facts: plan.facts.clone(),
+                    content: serde_json::to_string_pretty(&plan)?,
+                    sources: vec!["planning_tools".to_owned(), "project_model".to_owned()],
+                    open_questions: plan.unknowns.clone(),
+                },
+            )?;
+        }
         self.store.renew_proposal(
             &proposal.id,
             Some(chrono::Utc::now() + chrono::Duration::minutes(10)),
@@ -136,18 +156,126 @@ impl<P: ModelProvider> Orchestrator<P> {
         Ok(decision)
     }
 
+    pub(super) async fn build_task_plan(
+        &mut self,
+        objective: &str,
+        input: &str,
+        on_event: &mut dyn FnMut(StreamEvent),
+    ) -> anyhow::Result<TaskPlan> {
+        on_event(StreamEvent::Stage(ExecutionStage::Planning));
+        let project_prompt = self.project_prompt().await?.unwrap_or_default();
+        let available_lane_types = std::iter::once("default".to_owned())
+            .chain(
+                self.lane_profiles
+                    .keys()
+                    .filter(|name| name.as_str() != "default")
+                    .cloned(),
+            )
+            .collect::<Vec<_>>();
+        let planning_tools = Arc::new(self.tools.scoped_for_planning()?);
+        let skills = self
+            .skills
+            .as_ref()
+            .map(|skills| skills.summaries())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|skill| {
+                serde_json::json!({
+                    "name": skill.name,
+                    "description": skill.description,
+                })
+            })
+            .collect::<Vec<_>>();
+        let lane_profiles = self
+            .lane_profiles
+            .iter()
+            .map(|(name, profile)| {
+                serde_json::json!({
+                    "name": name,
+                    "role": format!("{:?}", profile.role),
+                    "skills": profile.skills,
+                    "mcp": profile.mcp,
+                })
+            })
+            .collect::<Vec<_>>();
+        let executable_inventory =
+            capabilities(&["ffmpeg", "ffprobe", "python3", "node", "npm", "rg", "chafa"]);
+        let mut messages = vec![
+            Message::text("system", main_role::TASK_PLANNER_PROMPT),
+            runtime_time_message(),
+            Message::text(
+                "user",
+                serde_json::json!({
+                    "objective": objective,
+                    "execution_input": input,
+                    "project_model": project_prompt,
+                    "available_lane_types": available_lane_types,
+                    "lane_profiles": lane_profiles,
+                    "capability_inventory": {
+                        "registered_tools": self.tools.definitions(),
+                        "planning_tools": planning_tools.definitions(),
+                        "skills": skills,
+                        "executables": executable_inventory,
+                    },
+                })
+                .to_string(),
+            ),
+        ];
+        if let Some(registry) = &self.skills {
+            for skill in registry.automatic_for_task(input)? {
+                messages.push(Message::text(
+                    "system",
+                    format!(
+                        "宿主已根据规划任务自动加载 Skill：{}\n{}",
+                        skill.summary.name, skill.instructions
+                    ),
+                ));
+            }
+        }
+        let limits = AgentLimits {
+            max_steps: 8,
+            max_tool_calls: 12,
+            ..self.limits
+        };
+        let answer = run_agent_with_context_and_stream_events(
+            &mut self.provider,
+            &mut messages,
+            &planning_tools,
+            limits,
+            ToolContext::default(),
+            &mut |event| {
+                if !matches!(&event, StreamEvent::Text(_) | StreamEvent::Finished) {
+                    on_event(event);
+                }
+            },
+        )
+        .await?;
+        let json = extract_json_object(answer.trim()).unwrap_or(answer.trim());
+        let plan: TaskPlan = serde_json::from_str(json).context("结构化规划不是有效 JSON")?;
+        plan.validate()?;
+        Ok(plan)
+    }
+
     pub(super) async fn plan_vertical_slices(
         &mut self,
         target: &ProposalTarget,
         on_event: &mut dyn FnMut(StreamEvent),
     ) -> anyhow::Result<SlicePlan> {
+        let proposal = self.store.proposal(&target.proposal_id)?;
+        let notes = self.store.notes_for_discussion(&proposal.discussion_id)?;
+        if let Some(note) = notes
+            .iter()
+            .rev()
+            .find(|note| note.title == PLAN_NOTE_TITLE)
+        {
+            let plan: TaskPlan =
+                serde_json::from_str(&note.content).context("讨论中的结构化规划无法解析")?;
+            plan.validate()?;
+            return SlicePlan::new(plan.slices);
+        }
+
         on_event(StreamEvent::Stage(ExecutionStage::Planning));
-        let project_prompt = self
-            .project_root
-            .as_ref()
-            .map(|root| ProjectModel::discover(root).map(|model| model.prompt()))
-            .transpose()?
-            .unwrap_or_default();
+        let project_prompt = self.project_prompt().await?.unwrap_or_default();
         let available_lane_types = std::iter::once("default".to_owned())
             .chain(
                 self.lane_profiles

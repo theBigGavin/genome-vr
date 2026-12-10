@@ -30,6 +30,8 @@
 - [ ] 完整测试、Clippy、`cargo test --test documentation`、`python3 scripts/check_release.py` 和 `git diff --check` 已运行；
 - [ ] `.github/workflows/ci.yml` 覆盖同一套默认质量门禁，且不包含真实模型 API 调用；
 - [ ] 提交说明同时覆盖行为、验证和文档变化。
+- [ ] 新机制已核对相关论文、官方实践或开源实现，并在 ADR 记录采用与拒绝理由。
+- [ ] 新增规划、反思、并行和扫描路径具有明确资源上限及失败行为，性能结论有实测依据。
 
 ## 4. 文档所有权
 

@@ -13,6 +13,7 @@ pub mod lifecycle;
 pub mod logging;
 pub mod model;
 pub mod orchestrator;
+pub mod plan;
 pub mod project;
 pub mod role;
 pub mod session;

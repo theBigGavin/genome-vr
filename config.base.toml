@@ -21,6 +21,11 @@ builtin = [
 enabled = true
 paths = ["skills"]
 
+[workspace]
+# 空值：源码模式使用项目目录；安装模式使用 Genome 数据目录下的 workspace。
+# 可在 config.extends.toml 中设置 root，或用 [workspace.roots] 按 Session ID 覆盖。
+root = ""
+
 [proxy]
 # system 使用系统代理；off 完全直连；url 使用下方显式代理。
 mode = "system"
