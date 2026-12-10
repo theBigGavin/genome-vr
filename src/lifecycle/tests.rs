@@ -160,6 +160,19 @@ async fn model_doctor_accepts_a_real_chat_completion() -> anyhow::Result<()> {
             body
         );
         socket.write_all(response.as_bytes()).await.unwrap();
+
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = [0_u8; 1024];
+        let count = socket.read(&mut request).await.unwrap();
+        let request = String::from_utf8_lossy(&request[..count]);
+        assert!(request.starts_with("GET /v1/models"));
+        let body = r#"{"data":[{"id":"test-model","object":"model"}]}"#;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        socket.write_all(response.as_bytes()).await.unwrap();
     });
     let (_directory, paths) = installed_fixture()?;
     config_init(
@@ -186,6 +199,69 @@ async fn model_doctor_accepts_a_real_chat_completion() -> anyhow::Result<()> {
         .unwrap();
     assert_eq!(model.status, doctor::CheckStatus::Pass);
     assert!(model.message.contains("实际模型推理请求成功：test-model"));
+    let catalog = report
+        .checks
+        .iter()
+        .find(|check| check.name == "model_catalog")
+        .unwrap();
+    assert_eq!(catalog.status, doctor::CheckStatus::Pass);
+    assert!(catalog.message.contains("模型目录包含：test-model"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn model_catalog_failure_is_only_a_warning_after_real_inference_passes() -> anyhow::Result<()>
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    tokio::spawn(async move {
+        for index in 0..2 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0_u8; 1024];
+            let _ = socket.read(&mut request).await.unwrap();
+            let (status, body) = if index == 0 {
+                (
+                    "200 OK",
+                    r#"{"choices":[{"message":{"role":"assistant","content":"pong"}}]}"#,
+                )
+            } else {
+                ("502 Bad Gateway", "temporary gateway failure")
+            };
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        }
+    });
+    let (_directory, paths) = installed_fixture()?;
+    config_init(
+        &paths,
+        ConfigInitOptions {
+            api_key: Some("test-secret".to_owned()),
+            base_url: Some(format!("http://{address}/v1")),
+            model: Some("test-model".to_owned()),
+        },
+    )?;
+    let report = doctor::run(
+        &paths,
+        doctor::DoctorOptions {
+            check_model: true,
+            ..doctor::DoctorOptions::default()
+        },
+    )
+    .await?;
+    assert!(report.healthy, "{report:?}");
+    let catalog = report
+        .checks
+        .iter()
+        .find(|check| check.name == "model_catalog")
+        .unwrap();
+    assert_eq!(catalog.status, doctor::CheckStatus::Warn);
+    assert!(catalog.message.contains("502 Bad Gateway"));
     Ok(())
 }
 

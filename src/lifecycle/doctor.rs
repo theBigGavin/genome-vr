@@ -229,6 +229,7 @@ async fn check_model(config: &crate::config::Config, report: &mut DoctorReport) 
                         CheckStatus::Pass,
                         format!("POST {url}\n实际模型推理请求成功：{}", config.model),
                     );
+                    check_model_catalog(config, report).await;
                 } else {
                     report.push(
                         "model",
@@ -269,6 +270,82 @@ async fn check_model(config: &crate::config::Config, report: &mut DoctorReport) 
             "model",
             CheckStatus::Fail,
             format!("POST {url}\n请求失败：{:#}", anyhow::Error::new(error)),
+        ),
+    }
+}
+
+async fn check_model_catalog(config: &crate::config::Config, report: &mut DoctorReport) {
+    let url = format!("{}/models", config.base_url.trim_end_matches('/'));
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+    {
+        Ok(client) => client,
+        Err(error) => {
+            report.push("model_catalog", CheckStatus::Warn, error.to_string());
+            return;
+        }
+    };
+    match client.get(&url).bearer_auth(&config.api_key).send().await {
+        Ok(response) => {
+            let status = response.status();
+            let body = match response.text().await {
+                Ok(body) => body,
+                Err(error) => {
+                    report.push(
+                        "model_catalog",
+                        CheckStatus::Warn,
+                        format!("GET {url}\n无法读取模型目录：{error}"),
+                    );
+                    return;
+                }
+            };
+            if !status.is_success() {
+                report.push(
+                    "model_catalog",
+                    CheckStatus::Warn,
+                    format!(
+                        "GET {url}\nHTTP {status}；真实推理已通过，模型目录异常不影响本次验收\n响应体：{}",
+                        sanitize_model_body(&body, &config.api_key)
+                    ),
+                );
+                return;
+            }
+            let listed = serde_json::from_str::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|payload| payload.get("data").cloned())
+                .and_then(|data| data.as_array().cloned())
+                .is_some_and(|models| {
+                    models.iter().any(|model| {
+                        model.get("id").and_then(serde_json::Value::as_str)
+                            == Some(config.model.as_str())
+                    })
+                });
+            if listed {
+                report.push(
+                    "model_catalog",
+                    CheckStatus::Pass,
+                    format!("GET {url}\n模型目录包含：{}", config.model),
+                );
+            } else {
+                report.push(
+                    "model_catalog",
+                    CheckStatus::Warn,
+                    format!(
+                        "GET {url}\n模型目录未列出 {}，但实际推理已通过；检查目录兼容性、别名或模型映射\n响应体：{}",
+                        config.model,
+                        sanitize_model_body(&body, &config.api_key)
+                    ),
+                );
+            }
+        }
+        Err(error) => report.push(
+            "model_catalog",
+            CheckStatus::Warn,
+            format!(
+                "GET {url}\n模型目录请求失败：{:#}；真实推理已通过",
+                anyhow::Error::new(error)
+            ),
         ),
     }
 }
