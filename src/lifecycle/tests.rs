@@ -311,6 +311,7 @@ fn config_edit_backups_are_atomic_and_summary_hides_keys() -> anyhow::Result<()>
             max_tokens: 8192,
             max_steps: 20,
             max_tool_calls: 48,
+            proxy: crate::config::ProxyConfig::default(),
         },
     )?;
     assert_eq!(fs::read_dir(paths.backups_dir())?.count(), 1);

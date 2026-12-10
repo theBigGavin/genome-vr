@@ -19,6 +19,7 @@ pub struct ModelSettings {
     pub max_tokens: u32,
     pub max_steps: usize,
     pub max_tool_calls: usize,
+    pub proxy: crate::config::ProxyConfig,
 }
 
 impl ModelSettings {
@@ -31,6 +32,7 @@ impl ModelSettings {
                 max_tokens: config.max_tokens,
                 max_steps: config.max_steps,
                 max_tool_calls: config.max_tool_calls,
+                proxy: config.proxy,
             };
         }
         let defaults = fs::read_to_string(paths.base_config())
@@ -61,6 +63,7 @@ impl ModelSettings {
             max_tokens: number("max_tokens", 4096) as u32,
             max_steps: number("max_steps", 16) as usize,
             max_tool_calls: number("max_tool_calls", 32) as usize,
+            proxy: crate::config::ProxyConfig::default(),
         }
     }
 }
@@ -110,14 +113,53 @@ pub async fn run(paths: &AppPaths) -> anyhow::Result<PathBuf> {
     settings.max_steps = prompt_number("单轮最大模型步数", settings.max_steps as u64)? as usize;
     settings.max_tool_calls =
         prompt_number("单轮最大工具调用数", settings.max_tool_calls as u64)? as usize;
+    let mode = prompt_default(
+        "代理模式（system/off/url）",
+        proxy_mode_name(settings.proxy.mode),
+    )?;
+    settings.proxy.mode = match mode.as_str() {
+        "system" => crate::config::ProxyMode::System,
+        "off" => crate::config::ProxyMode::Off,
+        "url" => crate::config::ProxyMode::Url,
+        _ => bail!("代理模式只能是 system、off 或 url"),
+    };
+    if settings.proxy.mode == crate::config::ProxyMode::Url {
+        let current = settings
+            .proxy
+            .url
+            .as_deref()
+            .unwrap_or("http://127.0.0.1:7890");
+        let url = prompt_default("代理地址", current)?;
+        let parsed = reqwest::Url::parse(&url).context("代理地址不是有效 URL")?;
+        if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+            bail!("代理地址必须是有效的 http:// 或 https:// URL");
+        }
+        settings.proxy.url = Some(url);
+    }
+    let no_proxy = prompt_default(
+        "不走代理的 host、域名后缀或 CIDR（逗号分隔，none 表示清空）",
+        &settings.proxy.no_proxy.join(","),
+    )?;
+    settings.proxy.no_proxy = if no_proxy.trim().eq_ignore_ascii_case("none") {
+        Vec::new()
+    } else {
+        no_proxy
+            .split(',')
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .collect()
+    };
 
     println!(
-        "\n配置摘要：\n  地址：{}\n  模型：{}\n  API Key：已配置（不回显）\n  max_tokens：{}\n  max_steps：{}\n  max_tool_calls：{}\n  保存到：{}",
+        "\n配置摘要：\n  地址：{}\n  模型：{}\n  API Key：已配置（不回显）\n  max_tokens：{}\n  max_steps：{}\n  max_tool_calls：{}\n  代理模式：{}\n  no_proxy：{:?}\n  保存到：{}",
         settings.base_url,
         settings.model,
         settings.max_tokens,
         settings.max_steps,
         settings.max_tool_calls,
+        proxy_mode_name(settings.proxy.mode),
+        settings.proxy.no_proxy,
         paths.local_config().display()
     );
     if !confirm("确认保存配置", true)? {
@@ -178,8 +220,28 @@ pub fn write_model_settings(paths: &AppPaths, settings: &ModelSettings) -> anyho
         "max_tool_calls".to_owned(),
         toml::Value::Integer(settings.max_tool_calls as i64),
     );
+    let mut proxy = toml::map::Map::new();
+    proxy.insert(
+        "mode".to_owned(),
+        toml::Value::String(proxy_mode_name(settings.proxy.mode).to_owned()),
+    );
+    if let Some(url) = &settings.proxy.url {
+        proxy.insert("url".to_owned(), toml::Value::String(url.clone()));
+    }
+    proxy.insert(
+        "no_proxy".to_owned(),
+        toml::Value::Array(
+            settings
+                .proxy
+                .no_proxy
+                .iter()
+                .map(|rule| toml::Value::String(rule.clone()))
+                .collect(),
+        ),
+    );
     let mut document = toml::map::Map::new();
     document.insert("model".to_owned(), toml::Value::Table(model));
+    document.insert("proxy".to_owned(), toml::Value::Table(proxy));
     let text = toml::to_string_pretty(&document).context("无法生成模型配置")?;
     let temporary = local.with_extension("toml.tmp");
     fs::write(&temporary, text)
@@ -192,7 +254,7 @@ pub fn write_model_settings(paths: &AppPaths, settings: &ModelSettings) -> anyho
 pub fn config_summary(paths: &AppPaths) -> anyhow::Result<String> {
     let config = paths.load_config()?;
     let mut output = format!(
-        "配置目录：{}\n本地扩展：{}\n模型地址：{}\n模型名称：{}\nAPI Key：已配置（隐藏）\nmax_tokens：{}\nmax_steps：{}\nmax_tool_calls：{}\n内置工具：{}\nSkill 路径：{:?}\nLane 类型：{:?}\nMCP Server：{:?}",
+        "配置目录：{}\n本地扩展：{}\n模型地址：{}\n模型名称：{}\nAPI Key：已配置（隐藏）\nmax_tokens：{}\nmax_steps：{}\nmax_tool_calls：{}\n代理模式：{}\n代理地址：{}\nno_proxy：{:?}\n内置工具：{}\nSkill 路径：{:?}\nLane 类型：{:?}\nMCP Server：{:?}",
         paths.root().display(),
         paths.local_config().display(),
         config.base_url,
@@ -200,6 +262,9 @@ pub fn config_summary(paths: &AppPaths) -> anyhow::Result<String> {
         config.max_tokens,
         config.max_steps,
         config.max_tool_calls,
+        proxy_mode_name(config.proxy.mode),
+        proxy_url_for_display(&config.proxy),
+        config.proxy.no_proxy,
         config.tools.builtin.join(", "),
         config.skills.paths,
         config.lanes.keys().collect::<Vec<_>>(),
@@ -212,6 +277,26 @@ pub fn config_summary(paths: &AppPaths) -> anyhow::Result<String> {
     );
     output.push_str("\n配置顺序：config.base.toml → config.advance.toml → config.extends.toml");
     Ok(output)
+}
+
+fn proxy_url_for_display(proxy: &crate::config::ProxyConfig) -> String {
+    let Some(url) = &proxy.url else {
+        return "（未显式配置）".to_owned();
+    };
+    let Ok(mut parsed) = reqwest::Url::parse(url) else {
+        return "（无效地址）".to_owned();
+    };
+    let _ = parsed.set_username("");
+    let _ = parsed.set_password(None);
+    parsed.to_string()
+}
+
+fn proxy_mode_name(mode: crate::config::ProxyMode) -> &'static str {
+    match mode {
+        crate::config::ProxyMode::System => "system",
+        crate::config::ProxyMode::Off => "off",
+        crate::config::ProxyMode::Url => "url",
+    }
 }
 
 fn prompt(label: &str) -> anyhow::Result<String> {

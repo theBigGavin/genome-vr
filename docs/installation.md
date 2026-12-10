@@ -7,7 +7,7 @@
 `scripts/package_release.sh` 生成当前 macOS 架构的 tar.gz：
 
 ```bash
-scripts/package_release.sh v0.1.3
+scripts/package_release.sh v0.1.4
 ```
 
 产物位于 `dist/`：
@@ -34,7 +34,7 @@ xcrun notarytool store-credentials "genome-notary" \
 
 CODESIGN_IDENTITY="Developer ID Application: 你的团队" \
 NOTARY_PROFILE="genome-notary" \
-scripts/package_release.sh v0.1.3
+scripts/package_release.sh v0.1.4
 ```
 
 脚本先验证代码签名，再将相同内容打成临时 ZIP 提交公证，并用 `spctl` 验证。公证 ZIP 不会混入 Release 资产；最终下载包仍为 tar.gz。只设置 `CODESIGN_IDENTITY` 时会明确警告“已签名但未公证”。
@@ -50,7 +50,7 @@ curl -fsSL https://raw.githubusercontent.com/theBigGavin/genome-vr/master/script
 指定版本或 fork：
 
 ```bash
-export GENOME_VERSION=v0.1.3
+export GENOME_VERSION=v0.1.4
 export GENOME_REPOSITORY=owner/repository
 curl -fsSL https://raw.githubusercontent.com/$GENOME_REPOSITORY/master/scripts/install.sh | bash
 ```
@@ -73,9 +73,9 @@ genome doctor
 无需 Release 服务器即可验证同一流程：
 
 ```bash
-scripts/package_release.sh v0.1.3
+scripts/package_release.sh v0.1.4
 
-export GENOME_ARCHIVE="$PWD/dist/genome-v0.1.3-darwin-arm64.tar.gz"
+export GENOME_ARCHIVE="$PWD/dist/genome-v0.1.4-darwin-arm64.tar.gz"
 export GENOME_CHECKSUMS="$PWD/dist/SHA256SUMS"
 export GENOME_API_KEY="替换为真实密钥"
 scripts/install.sh
@@ -225,6 +225,7 @@ genome service logs
 - 配置错误：检查 `config/config.extends.toml`；
 - 升级后仍是旧版本：执行 `genome service restart` 和 `genome doctor --require-service`，不要重复以 root 运行 launchctl；
 - 模型鉴权失败：运行 `genome doctor --model`；
+- curl 正常但 Genome 返回代理 502：通过 `genome config` 检查 `[proxy]` 的 `mode`、`url` 和 `no_proxy`；默认规则包含 localhost、`.local` 和私有网段，可按需改成 `off` 或显式代理；
 - 服务 Socket 不存在：检查服务是否安装、是否异常退出；
 - 待审批任务：运行 `genome approvals`，不要重复提交相同任务；
 - 更新失败：查看 `backups/` 和自动恢复输出，必要时执行 `genome update --rollback`。

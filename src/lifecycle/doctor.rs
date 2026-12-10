@@ -179,10 +179,11 @@ pub(crate) fn service_version_issue(response: &crate::lifecycle::DaemonResponse)
 
 async fn check_model(config: &crate::config::Config, report: &mut DoctorReport) {
     let url = format!("{}/chat/completions", config.base_url.trim_end_matches('/'));
-    let client = match reqwest::Client::builder()
-        .timeout(Duration::from_secs(60))
-        .build()
-    {
+    let client = match crate::model::model_http_client(
+        &config.base_url,
+        Duration::from_secs(60),
+        &config.proxy,
+    ) {
         Ok(client) => client,
         Err(error) => {
             report.push("model", CheckStatus::Fail, error.to_string());
@@ -276,10 +277,11 @@ async fn check_model(config: &crate::config::Config, report: &mut DoctorReport) 
 
 async fn check_model_catalog(config: &crate::config::Config, report: &mut DoctorReport) {
     let url = format!("{}/models", config.base_url.trim_end_matches('/'));
-    let client = match reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-    {
+    let client = match crate::model::model_http_client(
+        &config.base_url,
+        Duration::from_secs(10),
+        &config.proxy,
+    ) {
         Ok(client) => client,
         Err(error) => {
             report.push("model_catalog", CheckStatus::Warn, error.to_string());

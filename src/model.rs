@@ -353,6 +353,84 @@ impl RetryPolicy {
     }
 }
 
+/// 按显式代理配置创建模型客户端，no_proxy 支持 host、域名后缀和 CIDR。
+pub fn model_http_client(
+    base_url: &str,
+    timeout: Duration,
+    proxy: &crate::config::ProxyConfig,
+) -> anyhow::Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder().timeout(timeout);
+    match proxy.mode {
+        crate::config::ProxyMode::Off => {
+            builder = builder.no_proxy();
+        }
+        crate::config::ProxyMode::System => {
+            if should_bypass_proxy(base_url, &proxy.no_proxy) {
+                builder = builder.no_proxy();
+            }
+        }
+        crate::config::ProxyMode::Url => {
+            if should_bypass_proxy(base_url, &proxy.no_proxy) {
+                builder = builder.no_proxy();
+            } else {
+                let url = proxy
+                    .url
+                    .as_deref()
+                    .context("proxy.mode = \"url\" 时必须配置 proxy.url")?;
+                builder = builder.proxy(reqwest::Proxy::all(url).context("无法配置模型代理")?);
+            }
+        }
+    }
+    builder.build().context("无法创建模型 HTTP 客户端")
+}
+
+pub(crate) fn should_bypass_proxy(base_url: &str, rules: &[String]) -> bool {
+    let Ok(url) = reqwest::Url::parse(base_url) else {
+        return false;
+    };
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let ip = host.parse::<std::net::IpAddr>().ok();
+    rules.iter().any(|rule| {
+        let rule = rule.trim().to_ascii_lowercase();
+        if rule == "*" {
+            return true;
+        }
+        if rule.starts_with('.') {
+            return host.ends_with(&rule);
+        }
+        if rule.contains('/') {
+            return ip.is_some_and(|ip| ip_matches_cidr(ip, &rule));
+        }
+        host == rule
+    })
+}
+
+fn ip_matches_cidr(ip: std::net::IpAddr, cidr: &str) -> bool {
+    let Some((network, prefix)) = cidr.split_once('/') else {
+        return false;
+    };
+    let Ok(network) = network.parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    let Ok(prefix) = prefix.parse::<u8>() else {
+        return false;
+    };
+    match (ip, network) {
+        (std::net::IpAddr::V4(ip), std::net::IpAddr::V4(network)) if prefix <= 32 => {
+            let mask = u32::MAX.checked_shl((32 - prefix).into()).unwrap_or(0);
+            u32::from(ip) & mask == u32::from(network) & mask
+        }
+        (std::net::IpAddr::V6(ip), std::net::IpAddr::V6(network)) if prefix <= 128 => {
+            let mask = u128::MAX.checked_shl((128 - prefix).into()).unwrap_or(0);
+            u128::from(ip) & mask == u128::from(network) & mask
+        }
+        _ => false,
+    }
+}
+
 #[derive(Clone)]
 pub struct HttpProvider {
     client: reqwest::Client,
@@ -895,6 +973,41 @@ mod tests {
     }
 
     #[test]
+    fn no_proxy_rules_match_hosts_domains_and_cidrs() {
+        let rules = crate::config::ProxyConfig::default().no_proxy;
+        for url in [
+            "http://127.0.0.1:8080/v1",
+            "http://192.168.254.127:8080/v1",
+            "http://10.1.2.3/v1",
+            "http://172.16.2.3/v1",
+            "http://localhost:8080/v1",
+            "http://mini1.local:8080/v1",
+        ] {
+            assert!(should_bypass_proxy(url, &rules), "应绕过代理：{url}");
+        }
+        for url in [
+            "https://api.openai.com/v1",
+            "https://www.example.com/v1",
+            "not a url",
+        ] {
+            assert!(!should_bypass_proxy(url, &rules), "不应绕过代理：{url}");
+        }
+        assert!(should_bypass_proxy(
+            "http://service.internal/v1",
+            &[".internal".to_owned()]
+        ));
+        assert!(should_bypass_proxy(
+            "http://10.1.2.3/v1",
+            &["10.1.0.0/16".to_owned()]
+        ));
+        assert!(!should_bypass_proxy(
+            "http://10.2.2.3/v1",
+            &["10.1.0.0/16".to_owned()]
+        ));
+        assert!(!should_bypass_proxy("http://127.0.0.1/v1", &[]));
+    }
+
+    #[test]
     fn tool_result_preserves_call_id() -> anyhow::Result<()> {
         let message = Message::tool_result("call_123".to_owned(), "file content".to_owned());
         let value = serde_json::to_value(message)?;
@@ -1018,6 +1131,7 @@ mod tests {
             tools: Default::default(),
             mcp: Default::default(),
             skills: Default::default(),
+            proxy: Default::default(),
             orchestration: Default::default(),
             lanes: Default::default(),
         };
@@ -1098,6 +1212,7 @@ mod tests {
             tools: Default::default(),
             mcp: Default::default(),
             skills: Default::default(),
+            proxy: Default::default(),
             orchestration: Default::default(),
             lanes: Default::default(),
         };

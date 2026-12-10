@@ -145,7 +145,34 @@ max_output_chars = 12000
 
 Lane 级 `mcp` 是 Server 名称白名单：省略表示继承，`mcp = ["remote"]` 只开放指定 Server，`mcp = []` 禁用 MCP。内置工具不受该字段影响。
 
-## 9. 安全与本地文件
+## 9. 模型代理
+
+`[proxy]` 显式控制模型请求的网络代理，不改变 GitHub Release 更新或 MCP 的代理行为：
+
+```toml
+[proxy]
+mode = "system"
+# url = "http://127.0.0.1:7890"
+no_proxy = [
+  "localhost",
+  ".local",
+  "127.0.0.0/8",
+  "10.0.0.0/8",
+  "172.16.0.0/12",
+  "192.168.0.0/16",
+  "169.254.0.0/16",
+  "::1/128",
+  "fe80::/10",
+]
+```
+
+- `mode = "system"`：使用系统代理，命中 `no_proxy` 的模型地址直连；
+- `mode = "off"`：所有模型请求直连，不读取系统代理；
+- `mode = "url"`：使用 `url` 指定的 HTTP／HTTPS 代理，命中 `no_proxy` 的地址仍直连；
+- `no_proxy` 支持精确 host、以点开头的域名后缀和 IPv4／IPv6 CIDR，空数组表示没有例外；
+- 配置向导可修改模式、代理地址和绕过列表，`config show` 会显示生效值并隐藏代理 URL 中的认证信息。
+
+## 10. 安全与本地文件
 
 `run_command` 仅开放受控 Cargo 命令、只读 Git 操作，以及 `go build` / `go test` / `go vet`、只读 `gofmt -l`、`npm test` / `npm run test`（含 unit/integration 脚本）和 `python -m pytest` / `pytest`。命令白名单与 Evidence 共用同一测试命令判定，任意构建脚本、Python 模块或 Shell 命令不能借测试名义执行。
 

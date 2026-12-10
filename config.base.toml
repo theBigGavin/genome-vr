@@ -20,3 +20,19 @@ builtin = [
 [skills]
 enabled = true
 paths = ["skills"]
+
+[proxy]
+# system 使用系统代理；off 完全直连；url 使用下方显式代理。
+mode = "system"
+# url = "http://127.0.0.1:7890"
+no_proxy = [
+  "localhost",
+  ".local",
+  "127.0.0.0/8",
+  "10.0.0.0/8",
+  "172.16.0.0/12",
+  "192.168.0.0/16",
+  "169.254.0.0/16",
+  "::1/128",
+  "fe80::/10",
+]

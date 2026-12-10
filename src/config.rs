@@ -38,6 +38,9 @@ pub struct Config {
     pub skills: SkillsConfig,
 
     #[serde(default)]
+    pub proxy: ProxyConfig,
+
+    #[serde(default)]
     pub orchestration: OrchestrationConfig,
 
     #[serde(default)]
@@ -89,6 +92,8 @@ struct RawConfig {
     mcp: McpConfig,
     #[serde(default)]
     skills: SkillsConfig,
+    #[serde(default)]
+    proxy: ProxyConfig,
     #[serde(default)]
     orchestration: OrchestrationConfig,
     #[serde(default)]
@@ -218,6 +223,51 @@ impl Default for SkillsConfig {
     }
 }
 
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct ProxyConfig {
+    #[serde(default)]
+    pub mode: ProxyMode,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default = "default_no_proxy")]
+    pub no_proxy: Vec<String>,
+}
+
+impl Default for ProxyConfig {
+    fn default() -> Self {
+        Self {
+            mode: ProxyMode::System,
+            url: None,
+            no_proxy: default_no_proxy(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ProxyMode {
+    #[default]
+    System,
+    Off,
+    Url,
+}
+
+fn default_no_proxy() -> Vec<String> {
+    [
+        "localhost",
+        ".local",
+        "127.0.0.0/8",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "169.254.0.0/16",
+        "::1/128",
+        "fe80::/10",
+    ]
+    .map(str::to_owned)
+    .to_vec()
+}
+
 const fn default_skills_enabled() -> bool {
     true
 }
@@ -332,6 +382,7 @@ impl Config {
             tools: raw.tools,
             mcp: raw.mcp,
             skills: raw.skills,
+            proxy: raw.proxy,
             orchestration: raw.orchestration,
             lanes: raw.lanes,
         };
@@ -344,6 +395,17 @@ impl Config {
         }
         if config.max_tool_calls == 0 {
             bail!("max_tool_calls 必须大于 0");
+        }
+        if config.proxy.mode == ProxyMode::Url {
+            let proxy = config
+                .proxy
+                .url
+                .as_deref()
+                .context("proxy.mode = \"url\" 时必须配置 proxy.url")?;
+            let parsed = reqwest::Url::parse(proxy).context("proxy.url 不是有效 URL")?;
+            if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+                bail!("proxy.url 必须是有效的 http:// 或 https:// 地址");
+            }
         }
         for (name, profile) in &config.lanes {
             if profile
@@ -580,6 +642,37 @@ url = "http://localhost:8000/mcp"
         let config = Config::load_root(directory.path()).unwrap();
         assert_eq!(config.model, "test");
         assert!(config.orchestration.vertical_slicing);
+    }
+
+    #[test]
+    fn proxy_config_is_explicit_and_validated() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("model.toml");
+        fs::write(
+            &path,
+            r#"
+base_url = "http://192.168.1.20:8080/v1"
+api_key = "secret"
+model = "test"
+[proxy]
+mode = "url"
+url = "http://127.0.0.1:7890"
+no_proxy = ["localhost", ".local", "192.168.0.0/16"]
+"#,
+        )
+        .unwrap();
+        let config = Config::load_layers(std::slice::from_ref(&path)).unwrap();
+        assert_eq!(config.proxy.mode, ProxyMode::Url);
+        assert_eq!(config.proxy.url.as_deref(), Some("http://127.0.0.1:7890"));
+        assert_eq!(config.proxy.no_proxy.len(), 3);
+
+        fs::write(
+            &path,
+            "base_url = \"http://localhost:1234\"\napi_key = \"secret\"\nmodel = \"test\"\n[proxy]\nmode = \"url\"",
+        )
+        .unwrap();
+        let result = Config::load_layers(std::slice::from_ref(&path));
+        assert!(matches!(result, Err(error) if error.to_string().contains("proxy.url")));
     }
 
     #[test]
