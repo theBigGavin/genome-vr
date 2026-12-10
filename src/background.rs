@@ -8,6 +8,7 @@ use std::{
     time::Instant,
 };
 
+use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 use crate::{
@@ -24,11 +25,13 @@ use crate::{
 };
 
 /// 后台任务完成事件。结果先落 WorkStore，再通知主循环。
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BackgroundResult {
     pub session_path: PathBuf,
     pub result: Result<OrchestratorResult, String>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum BackgroundEvent {
     Progress {
         session_path: PathBuf,

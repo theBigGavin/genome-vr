@@ -128,7 +128,7 @@ pub struct FunctionCall {
     pub arguments: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum ExecutionStage {
     Routing,
     Confirming,
@@ -226,7 +226,7 @@ impl ExecutionReport {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum StreamEvent {
     Text(String),
     Stage(ExecutionStage),

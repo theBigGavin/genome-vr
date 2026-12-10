@@ -23,7 +23,7 @@ pub struct ModelSettings {
 }
 
 impl ModelSettings {
-    pub(crate) fn current(paths: &AppPaths) -> Self {
+    pub fn current(paths: &AppPaths) -> Self {
         if let Ok(config) = paths.load_config() {
             return Self {
                 base_url: config.base_url,

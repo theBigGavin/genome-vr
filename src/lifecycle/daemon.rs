@@ -19,6 +19,7 @@ use uuid::Uuid;
 use crate::{
     background::{BackgroundEvent, BackgroundResult},
     context::build_context,
+    discussion::ProposalAction,
     lifecycle::{AppPaths, DaemonRequest, DaemonResponse},
     model::{HttpProvider, Message},
     orchestrator::Orchestrator,
@@ -174,12 +175,18 @@ pub struct DaemonRuntime {
     pub orchestrator: Orchestrator<HttpProvider>,
     pub background_events: tokio::sync::mpsc::UnboundedReceiver<BackgroundEvent>,
     pub approvals: ApprovalHub,
+    pub model: String,
+    pub tool_count: usize,
+    pub max_tool_calls: usize,
 }
 
 struct DaemonState {
     session: Session,
     orchestrator: Orchestrator<HttpProvider>,
-    background_events: tokio::sync::mpsc::UnboundedReceiver<BackgroundEvent>,
+    background_sender: tokio::sync::broadcast::Sender<BackgroundEvent>,
+    model: String,
+    tool_count: usize,
+    max_tool_calls: usize,
 }
 
 struct SocketGuard(PathBuf);
@@ -208,11 +215,21 @@ async fn run_inner(runtime: DaemonRuntime) -> anyhow::Result<()> {
     let listener = UnixListener::bind(&socket)
         .with_context(|| format!("无法监听服务 Socket：{}", socket.display()))?;
     let _guard = SocketGuard(socket.clone());
+    let (background_sender, _) = tokio::sync::broadcast::channel(256);
     let state = Arc::new(AsyncMutex::new(DaemonState {
         session: runtime.session,
         orchestrator: runtime.orchestrator,
-        background_events: runtime.background_events,
+        background_sender: background_sender.clone(),
+        model: runtime.model,
+        tool_count: runtime.tool_count,
+        max_tool_calls: runtime.max_tool_calls,
     }));
+    let mut background_events = runtime.background_events;
+    tokio::task::spawn_local(async move {
+        while let Some(event) = background_events.recv().await {
+            let _ = background_sender.send(event);
+        }
+    });
     let approvals = runtime.approvals;
     let stop = Arc::new(Notify::new());
     println!("Genome 服务已启动：{}", socket.display());
@@ -247,6 +264,13 @@ async fn handle_connection(
     let mut line = String::new();
     reader.read_line(&mut line).await?;
     let request: DaemonRequest = serde_json::from_str(&line).context("无效的服务请求")?;
+    match request {
+        DaemonRequest::Events => return stream_background_events(&state, &mut writer).await,
+        DaemonRequest::StreamPrompt { text } => {
+            return stream_prompt_events(&state, &text, &mut writer).await;
+        }
+        _ => {}
+    }
     let mut stop_after_response = false;
     let result: anyhow::Result<DaemonResponse> = async {
         let response = match request {
@@ -266,6 +290,21 @@ async fn handle_connection(
                 let state = state.lock().await;
                 let lanes = state.orchestrator.store().list_lanes()?;
                 let pending = state.orchestrator.store().pending_proposals()?.len();
+                let proposal = state.orchestrator.pending_proposal()?;
+                let proposal_detail = match proposal {
+                    Some(proposal) => {
+                        let target = state.orchestrator.store().proposal_target(&proposal.id)?;
+                        let action = match proposal.action {
+                            ProposalAction::NewLane => "新建任务 Lane",
+                            ProposalAction::ContinueLane => "继续已有任务 Lane",
+                        };
+                        Some(format!(
+                            "目标：{}\n目标版本：v{}\n执行方式：{action}\n\n最新执行内容：\n{}",
+                            target.objective, target.version, target.execution_input
+                        ))
+                    }
+                    None => None,
+                };
                 DaemonResponse {
                     ok: true,
                     message: format!(
@@ -278,6 +317,11 @@ async fn handle_connection(
                         "lanes": lanes.len(),
                         "pending_proposals": pending,
                         "pending_approvals": approvals.list(),
+                        "model": state.model,
+                        "session": session_id(&state.session),
+                        "tool_count": state.tool_count,
+                        "max_tool_calls": state.max_tool_calls,
+                        "proposal": proposal_detail,
                     }),
                 }
             }
@@ -346,6 +390,9 @@ async fn handle_connection(
                     data: serde_json::Value::Null,
                 }
             }
+            DaemonRequest::Events | DaemonRequest::StreamPrompt { .. } => {
+                unreachable!("流式请求已在普通响应匹配前处理")
+            }
         };
         Ok(response)
     }
@@ -365,6 +412,84 @@ async fn handle_connection(
     if stop_after_response {
         stop.notify_one();
     }
+    Ok(())
+}
+
+async fn stream_background_events(
+    state: &Arc<AsyncMutex<DaemonState>>,
+    writer: &mut tokio::net::unix::OwnedWriteHalf,
+) -> anyhow::Result<()> {
+    let sender = {
+        let state = state.lock().await;
+        state.background_sender.clone()
+    };
+    let mut receiver = sender.subscribe();
+    loop {
+        match receiver.recv().await {
+            Ok(event) => {
+                write_stream_event(
+                    writer,
+                    crate::lifecycle::DaemonStreamEvent::Background(event),
+                )
+                .await?;
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => return Ok(()),
+        }
+    }
+}
+
+async fn stream_prompt_events(
+    state: &Arc<AsyncMutex<DaemonState>>,
+    text: &str,
+    writer: &mut tokio::net::unix::OwnedWriteHalf,
+) -> anyhow::Result<()> {
+    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+    let mut on_event = move |event| {
+        let _ = sender.send(event);
+    };
+    let task = run_prompt(state, text, &mut on_event);
+    tokio::pin!(task);
+    let result = loop {
+        tokio::select! {
+            result = &mut task => break result,
+            event = receiver.recv() => {
+                if let Some(event) = event {
+                    write_stream_event(writer, event).await?;
+                }
+            }
+        }
+    };
+    while let Ok(event) = receiver.try_recv() {
+        write_stream_event(writer, event).await?;
+    }
+    let response = match result {
+        Ok(response) => response,
+        Err(error) => crate::lifecycle::DaemonResponse {
+            ok: false,
+            message: format!("{error:#}"),
+            data: serde_json::Value::Null,
+        },
+    };
+    write_stream_event(
+        writer,
+        crate::lifecycle::DaemonStreamEvent::Finished {
+            ok: response.ok,
+            message: response.message,
+            data: response.data,
+        },
+    )
+    .await
+}
+
+async fn write_stream_event(
+    writer: &mut tokio::net::unix::OwnedWriteHalf,
+    event: crate::lifecycle::DaemonStreamEvent,
+) -> anyhow::Result<()> {
+    let body = serde_json::to_string(&event)?;
+    writer.write_all(body.as_bytes()).await?;
+    writer.write_all(b"\n").await?;
+    writer.flush().await?;
     Ok(())
 }
 
@@ -470,6 +595,14 @@ async fn prompt(
     state: &Arc<AsyncMutex<DaemonState>>,
     text: &str,
 ) -> anyhow::Result<DaemonResponse> {
+    run_prompt(state, text, &mut |_| {}).await
+}
+
+async fn run_prompt(
+    state: &Arc<AsyncMutex<DaemonState>>,
+    text: &str,
+    on_event: &mut dyn FnMut(crate::lifecycle::DaemonStreamEvent),
+) -> anyhow::Result<DaemonResponse> {
     if text.trim().is_empty() {
         bail!("输入不能为空");
     }
@@ -481,13 +614,37 @@ async fn prompt(
         .session
         .messages_mut()
         .push(Message::text("user", text));
-    let result = state
-        .orchestrator
-        .handle_with_context(text, &history, &mut |_| {})
-        .await;
-    let mut background = Vec::new();
-    while let Ok(event) = state.background_events.try_recv() {
-        background.push(event);
+    let mut background = state.background_sender.subscribe();
+    let (event_sender, mut event_receiver) = tokio::sync::mpsc::unbounded_channel();
+    let mut forward = move |event| {
+        let _ = event_sender.send(event);
+    };
+    let mut completed = Vec::new();
+    let result = {
+        let task = state
+            .orchestrator
+            .handle_with_context(text, &history, &mut forward);
+        tokio::pin!(task);
+        loop {
+            tokio::select! {
+                result = &mut task => break result,
+                event = background.recv() => {
+                    match event {
+                        Ok(BackgroundEvent::Finished(result)) => completed.push(result),
+                        Ok(event) => on_event(crate::lifecycle::DaemonStreamEvent::Background(event)),
+                        Err(_) => {}
+                    }
+                },
+                event = event_receiver.recv() => {
+                    if let Some(event) = event {
+                        on_event(crate::lifecycle::DaemonStreamEvent::Event(event));
+                    }
+                }
+            }
+        }
+    };
+    while let Ok(event) = event_receiver.try_recv() {
+        on_event(crate::lifecycle::DaemonStreamEvent::Event(event));
     }
     let response = match result {
         Ok(result) => {
@@ -511,8 +668,8 @@ async fn prompt(
             }
         }
     };
-    for event in background {
-        handle_background(state, event)?;
+    for result in completed {
+        handle_background(state, BackgroundEvent::Finished(result))?;
     }
     Ok(response)
 }

@@ -8,7 +8,8 @@ use std::{
 };
 
 use genome_vr::lifecycle::{
-    AppPaths, ConfigInitOptions, DaemonRequest, config_init, copy_directory, daemon_request,
+    AppPaths, ConfigInitOptions, DaemonEventReader, DaemonRequest, DaemonStreamEvent, config_init,
+    copy_directory, daemon_request,
 };
 use sha2::{Digest, Sha256};
 
@@ -157,6 +158,92 @@ async fn daemon_health_status_and_stop_work_through_the_real_socket() -> anyhow:
         assert!(std::time::Instant::now() < deadline, "服务未优雅退出");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn stream_prompt_emits_model_text_and_finished_events() -> anyhow::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    tokio::spawn(async move {
+        for index in 0..2 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0_u8; 2048];
+            let _ = socket.read(&mut request).await.unwrap();
+            let body = if index == 0 {
+                concat!(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"action\\\":\\\"direct\\\"}\"},\"finish_reason\":null}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                )
+                .to_owned()
+            } else {
+                concat!(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"},\"finish_reason\":null}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                )
+                .to_owned()
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        }
+    });
+    let fixture = Fixture::new()?;
+    let mut settings = genome_vr::lifecycle::config_wizard::ModelSettings::current(&fixture.paths);
+    settings.base_url = format!("http://{address}/v1");
+    genome_vr::lifecycle::config_wizard::write_model_settings(&fixture.paths, &settings)?;
+    let child = Command::new(fixture.prefix.join("bin/genomed"))
+        .env("GENOME_HOME", fixture.paths.root())
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let _child = ChildGuard(Some(child));
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if daemon_request(&fixture.paths, DaemonRequest::Health)
+            .await
+            .is_ok()
+        {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "服务启动超时");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let mut reader = DaemonEventReader::connect(
+        &fixture.paths,
+        DaemonRequest::StreamPrompt {
+            text: "hello".to_owned(),
+        },
+    )
+    .await?;
+    let mut text = String::new();
+    let mut finished = false;
+    while let Some(event) = reader.next().await? {
+        match event {
+            DaemonStreamEvent::Event(genome_vr::model::StreamEvent::Text(delta)) => {
+                text.push_str(&delta);
+            }
+            DaemonStreamEvent::Finished { ok, message, .. } => {
+                assert!(ok, "{message}");
+                finished = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(finished);
+    assert_eq!(text, "hello");
+    let stop = daemon_request(&fixture.paths, DaemonRequest::Stop).await?;
+    assert!(stop.ok);
     Ok(())
 }
 

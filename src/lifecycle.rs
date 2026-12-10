@@ -267,6 +267,8 @@ pub fn set_private_permissions(_path: &Path) -> anyhow::Result<()> {
 pub enum DaemonRequest {
     Health,
     Status,
+    Events,
+    StreamPrompt { text: String },
     Sessions,
     NewSession,
     UseSession { id: String },
@@ -283,6 +285,51 @@ pub struct DaemonResponse {
     pub message: String,
     #[serde(default)]
     pub data: serde_json::Value,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum DaemonStreamEvent {
+    Event(crate::model::StreamEvent),
+    Background(crate::background::BackgroundEvent),
+    Finished {
+        ok: bool,
+        message: String,
+        #[serde(default)]
+        data: serde_json::Value,
+    },
+}
+
+pub struct DaemonEventReader {
+    reader: BufReader<tokio::net::unix::OwnedReadHalf>,
+}
+
+impl DaemonEventReader {
+    pub async fn connect(paths: &AppPaths, request: DaemonRequest) -> anyhow::Result<Self> {
+        let stream = UnixStream::connect(paths.socket_path())
+            .await
+            .with_context(|| format!("无法连接 Genome 服务：{}", paths.socket_path().display()))?;
+        let (reader, mut writer) = stream.into_split();
+        let body = serde_json::to_string(&request).context("无法编码服务请求")?;
+        writer.write_all(body.as_bytes()).await?;
+        writer.write_all(b"\n").await?;
+        writer.shutdown().await?;
+        Ok(Self {
+            reader: BufReader::new(reader),
+        })
+    }
+
+    pub async fn next(&mut self) -> anyhow::Result<Option<DaemonStreamEvent>> {
+        let mut line = String::new();
+        let read = self.reader.read_line(&mut line).await?;
+        if read == 0 {
+            return Ok(None);
+        }
+        let event = serde_json::from_str(&line).context(
+            "无法解析服务事件；客户端与服务版本可能不兼容，请执行 genome-vr service restart 后重试",
+        )?;
+        Ok(Some(event))
+    }
 }
 
 pub async fn daemon_request(

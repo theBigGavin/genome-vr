@@ -33,7 +33,7 @@ use crate::{
     work::{LaneTurnCommit, NewEvidence, WorkItem, WorkStatus, WorkStore},
 };
 
-#[derive(Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct OrchestratorResult {
     pub answer: String,
     pub lane_id: Option<String>,

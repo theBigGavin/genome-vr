@@ -4,7 +4,7 @@ use genome_vr::{
     discussion::ProposalAction,
     input::Input,
     lifecycle::{
-        AppPaths, DaemonRequest,
+        AppPaths, DaemonEventReader, DaemonRequest, DaemonStreamEvent,
         daemon::{
             ApprovalHub, DaemonRuntime, ServiceCommandApprover, ServiceMcpApprover,
             ServiceWriteApprover,
@@ -316,6 +316,9 @@ async fn main() -> anyhow::Result<()> {
             orchestrator,
             background_events,
             approvals: approval_hub.context("服务审批 broker 未初始化")?,
+            model: model_name,
+            tool_count,
+            max_tool_calls: limits.max_tool_calls,
         })
         .await;
     }
@@ -612,84 +615,202 @@ async fn run_service_client(paths: &AppPaths) -> anyhow::Result<()> {
     if !io::stdin().is_terminal() {
         bail!("Genome 服务正在运行；非交互环境请使用 genome-vr chat <文本>");
     }
-    println!("已连接 Genome 服务。输入内容对话，/help 查看客户端命令，/exit 退出。");
-    let mut editor = rustyline::DefaultEditor::new().context("无法初始化命令行编辑器")?;
-    let history_path = paths.agent_dir().join("input_history.txt");
-    let _ = editor.load_history(&history_path);
+    let input = Input::open(&paths.agent_dir().join("input_history.txt"))?;
+    let mut terminal = Tui::new(input, TuiHandle::detect())?;
+    terminal.show_welcome();
+    terminal.set_terminal_log_level(logging::LogLevel::Info);
+    sync_attached_status(paths, &mut terminal).await?;
+
+    let (background_sender, mut background_events) = tokio::sync::mpsc::unbounded_channel();
+    let event_paths = paths.clone();
+    tokio::spawn(async move {
+        let mut reader = DaemonEventReader::connect(&event_paths, DaemonRequest::Events).await?;
+        while let Some(event) = reader.next().await? {
+            if let DaemonStreamEvent::Background(event) = event {
+                let _ = background_sender.send(event);
+            }
+        }
+        Ok::<(), anyhow::Error>(())
+    });
+
     loop {
-        let line = match editor.readline("你> ") {
-            Ok(line) => line,
-            Err(rustyline::error::ReadlineError::Eof) => break,
-            Err(rustyline::error::ReadlineError::Interrupted) => continue,
-            Err(error) => return Err(error).context("读取用户输入失败"),
+        let prompt = terminal.user_prompt_text();
+        let (line, proposal_decision) = match terminal.read_line(&prompt, &mut background_events)? {
+            TuiInput::Line(line) => (line, None),
+            TuiInput::ProposalDecision(approved) => (String::new(), Some(approved)),
+            TuiInput::Background(event) => {
+                handle_attached_background(&mut terminal, event)?;
+                continue;
+            }
+            TuiInput::Exit => break,
         };
-        let text = line.trim();
+        let text = match proposal_decision {
+            Some(true) => "用户已通过 TUI 快捷键确认执行提案",
+            Some(false) => "用户已通过 TUI 快捷键取消提案",
+            None => line.trim(),
+        };
         if text.is_empty() {
             continue;
         }
         if matches!(text, "/exit" | "/quit") {
             break;
         }
-        let _ = editor.add_history_entry(text);
-        if text == "/help" {
-            println!(
-                "/status 查看状态；/sessions 列出会话；/new 新建会话；/use <id> 切换；/history 查看历史；/approvals 查看审批；/approve <id> <yes|no>；/exit 退出"
-            );
+        if handle_attached_command(paths, &mut terminal, text).await? {
             continue;
         }
-        let request = if text == "/status" {
-            DaemonRequest::Status
-        } else if text == "/sessions" {
-            DaemonRequest::Sessions
-        } else if text == "/new" {
-            DaemonRequest::NewSession
-        } else if text == "/history" {
-            DaemonRequest::History
-        } else if let Some(id) = text.strip_prefix("/use ") {
-            if id.trim().is_empty() {
-                bail!("用法：/use <会话 ID>");
-            }
-            DaemonRequest::UseSession {
-                id: id.trim().to_owned(),
-            }
-        } else if text == "/approvals" {
-            DaemonRequest::Approvals
-        } else if let Some(arguments) = text.strip_prefix("/approve ") {
-            let mut parts = arguments.split_whitespace();
-            let id = parts.next().context("用法：/approve <id> <yes|no>")?;
-            let approved = match parts.next() {
-                Some("yes" | "true" | "approve") => true,
-                Some("no" | "false" | "deny") => false,
-                _ => bail!("用法：/approve <id> <yes|no>"),
-            };
-            if parts.next().is_some() {
-                bail!("用法：/approve <id> <yes|no>");
-            }
-            DaemonRequest::Approve {
-                id: id.to_owned(),
-                approved,
-            }
-        } else if text.starts_with('/') {
-            bail!("未知客户端命令：{text}；输入 /help 查看可用命令");
-        } else {
-            DaemonRequest::Prompt {
-                text: text.to_owned(),
-            }
+
+        terminal.begin_turn();
+        let result =
+            stream_attached_prompt(paths, &mut terminal, &mut background_events, text).await;
+        terminal.finish_turn()?;
+        result?;
+        sync_attached_status(paths, &mut terminal).await?;
+    }
+    Ok(())
+}
+
+async fn sync_attached_status(paths: &AppPaths, terminal: &mut Tui) -> anyhow::Result<()> {
+    let response = daemon_request(paths, DaemonRequest::Status).await?;
+    let data = response.data;
+    terminal.set_model(data["model"].as_str().unwrap_or("default"));
+    terminal.set_session(data["session"].as_str().unwrap_or("default"));
+    terminal.set_tools(
+        data["tool_count"].as_u64().unwrap_or_default() as usize,
+        data["max_tool_calls"].as_u64().unwrap_or(32) as usize,
+    );
+    terminal.set_pending_proposal(data["proposal"].as_str().map(str::to_owned));
+    Ok(())
+}
+
+async fn handle_attached_command(
+    paths: &AppPaths,
+    terminal: &mut Tui,
+    text: &str,
+) -> anyhow::Result<bool> {
+    if text == "/help" {
+        terminal.system_message(
+            "/status 查看状态；/sessions 列出会话；/new 新建会话；/use <id> 切换；/history 查看历史；/approvals 查看审批；/approve <id> <yes|no>；/exit 退出",
+        )?;
+        return Ok(true);
+    }
+    if terminal.queue_command(text)? {
+        return Ok(true);
+    }
+    let request = if text == "/status" {
+        DaemonRequest::Status
+    } else if text == "/sessions" {
+        DaemonRequest::Sessions
+    } else if text == "/new" {
+        DaemonRequest::NewSession
+    } else if text == "/history" {
+        DaemonRequest::History
+    } else if let Some(id) = text.strip_prefix("/use ") {
+        if id.trim().is_empty() {
+            bail!("用法：/use <会话 ID>");
+        }
+        DaemonRequest::UseSession {
+            id: id.trim().to_owned(),
+        }
+    } else if text == "/approvals" {
+        DaemonRequest::Approvals
+    } else if let Some(arguments) = text.strip_prefix("/approve ") {
+        let mut parts = arguments.split_whitespace();
+        let id = parts.next().context("用法：/approve <id> <yes|no>")?;
+        let approved = match parts.next() {
+            Some("yes" | "true" | "approve") => true,
+            Some("no" | "false" | "deny") => false,
+            _ => bail!("用法：/approve <id> <yes|no>"),
         };
-        match daemon_request(paths, request).await {
-            Ok(response) => {
-                if response.data.is_array() {
-                    println!("{}", serde_json::to_string_pretty(&response.data)?);
-                } else {
-                    println!("{}", response.message);
+        if parts.next().is_some() {
+            bail!("用法：/approve <id> <yes|no>");
+        }
+        DaemonRequest::Approve {
+            id: id.to_owned(),
+            approved,
+        }
+    } else if text.starts_with('/') {
+        terminal.error_message(&format!("未知客户端命令：{text}；输入 /help 查看可用命令"))?;
+        return Ok(true);
+    } else {
+        return Ok(false);
+    };
+    let response = daemon_request(paths, request).await?;
+    if response.data.is_array() {
+        terminal.system_message(&serde_json::to_string_pretty(&response.data)?)?;
+    } else {
+        terminal.system_message(&response.message)?;
+    }
+    sync_attached_status(paths, terminal).await?;
+    Ok(true)
+}
+
+async fn stream_attached_prompt(
+    paths: &AppPaths,
+    terminal: &mut Tui,
+    background_events: &mut tokio::sync::mpsc::UnboundedReceiver<BackgroundEvent>,
+    text: &str,
+) -> anyhow::Result<()> {
+    let mut events = DaemonEventReader::connect(
+        paths,
+        DaemonRequest::StreamPrompt {
+            text: text.to_owned(),
+        },
+    )
+    .await?;
+    loop {
+        tokio::select! {
+            event = events.next() => {
+                match event? {
+                    Some(event) => handle_attached_stream_event(terminal, event)?,
+                    None => break Ok(()),
                 }
-            }
-            Err(error) => {
-                return Err(error).context("Genome 服务连接已断开");
+            },
+            event = background_events.recv() => {
+                if let Some(event) = event {
+                    handle_attached_background(terminal, event)?;
+                }
+            },
+            _ = tokio::time::sleep(Duration::from_millis(50)) => {
+                if terminal.poll_view_events()? == TuiControl::Cancel {
+                    break Err(anyhow::anyhow!("用户通过 Ctrl-C 取消了本轮任务"));
+                }
+            },
+            signal = tokio::signal::ctrl_c() => {
+                break match signal {
+                    Ok(()) => Err(anyhow::anyhow!("用户通过 Ctrl-C 取消了本轮任务")),
+                    Err(error) => Err(anyhow::anyhow!("无法监听 Ctrl-C：{error}")),
+                };
             }
         }
     }
-    let _ = editor.save_history(&history_path);
+}
+
+fn handle_attached_stream_event(
+    terminal: &mut Tui,
+    event: DaemonStreamEvent,
+) -> anyhow::Result<()> {
+    match event {
+        DaemonStreamEvent::Event(event) => terminal.handle_event(event)?,
+        DaemonStreamEvent::Background(event) => handle_attached_background(terminal, event)?,
+        DaemonStreamEvent::Finished { ok, message, .. } => {
+            if !ok {
+                terminal.error_message(&message)?;
+            } else if !terminal.has_streamed_text() && !message.is_empty() {
+                terminal.agent_message(&message)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn handle_attached_background(terminal: &mut Tui, event: BackgroundEvent) -> anyhow::Result<()> {
+    match event {
+        BackgroundEvent::Progress { event, .. } => terminal.handle_background_progress(event)?,
+        BackgroundEvent::Finished(BackgroundResult { result, .. }) => match result {
+            Ok(result) => terminal.agent_message(&result.answer)?,
+            Err(error) => terminal.error_message(&format!("后台任务失败：{error}"))?,
+        },
+    }
     Ok(())
 }
 
