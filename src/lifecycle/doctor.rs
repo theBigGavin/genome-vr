@@ -158,9 +158,9 @@ pub async fn run(paths: &AppPaths, options: DoctorOptions) -> anyhow::Result<Doc
 }
 
 async fn check_model(config: &crate::config::Config, report: &mut DoctorReport) {
-    let url = format!("{}/models", config.base_url.trim_end_matches('/'));
+    let url = format!("{}/chat/completions", config.base_url.trim_end_matches('/'));
     let client = match reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(60))
         .build()
     {
         Ok(client) => client,
@@ -169,19 +169,56 @@ async fn check_model(config: &crate::config::Config, report: &mut DoctorReport) 
             return;
         }
     };
-    match client.get(&url).bearer_auth(&config.api_key).send().await {
+    let request = serde_json::json!({
+        "model": config.model,
+        "messages": [{"role": "user", "content": "ping"}],
+        "max_tokens": 8,
+        "stream": false,
+    });
+    match client
+        .post(&url)
+        .bearer_auth(&config.api_key)
+        .json(&request)
+        .send()
+        .await
+    {
         Ok(response) => {
             let status = response.status();
             let body = match response.text().await {
-                Ok(body) => sanitize_model_body(&body, &config.api_key),
-                Err(error) => format!("<无法读取响应体：{error}>"),
+                Ok(body) => body,
+                Err(error) => {
+                    report.push(
+                        "model",
+                        CheckStatus::Fail,
+                        format!("POST {url}\n无法读取响应体：{error}"),
+                    );
+                    return;
+                }
             };
             if status.is_success() {
-                report.push(
-                    "model",
-                    CheckStatus::Pass,
-                    format!("GET {url}\n模型服务认证与连接成功"),
-                );
+                let payload = serde_json::from_str::<serde_json::Value>(&body);
+                let has_choice = payload
+                    .as_ref()
+                    .ok()
+                    .and_then(|value| value.get("choices"))
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|choices| !choices.is_empty());
+                if has_choice {
+                    report.push(
+                        "model",
+                        CheckStatus::Pass,
+                        format!("POST {url}\n实际模型推理请求成功：{}", config.model),
+                    );
+                } else {
+                    report.push(
+                        "model",
+                        CheckStatus::Fail,
+                        format!(
+                            "POST {url}\nHTTP {status}，但响应缺少 choices，不是有效的 OpenAI 聊天响应\n响应体：{}",
+                            sanitize_model_body(&body, &config.api_key)
+                        ),
+                    );
+                }
                 return;
             }
             let hint = match status {
@@ -189,26 +226,29 @@ async fn check_model(config: &crate::config::Config, report: &mut DoctorReport) 
                     "检查 API Key 是否正确、是否过期，以及账号是否有该模型的访问权限。"
                 }
                 reqwest::StatusCode::NOT_FOUND => {
-                    "服务可能不支持 GET /models，或 base_url 路径错误；检查是否需要 /v1，以及服务商的模型列表接口。"
+                    "检查 base_url 是否包含正确的 /v1，以及服务是否实现 /chat/completions。"
                 }
                 reqwest::StatusCode::TOO_MANY_REQUESTS => {
                     "模型服务正在限流；检查账号配额、并发限制和可用额度。"
                 }
                 status if status.is_server_error() => {
-                    "模型服务商内部错误；保留响应体用于排查，并检查服务状态或稍后重试。"
+                    "模型服务商或网关上游错误；保留响应体用于排查，并检查推理服务和网关日志。"
                 }
-                _ => "检查 OpenAI 兼容协议、请求路径和服务端返回的具体错误。",
+                _ => "检查模型名称、OpenAI 兼容协议、请求路径和服务端返回的具体错误。",
             };
             report.push(
                 "model",
                 CheckStatus::Fail,
-                format!("GET {url}\nHTTP {status}\n{hint}\n响应体：{body}"),
+                format!(
+                    "POST {url}\nHTTP {status}\n{hint}\n响应体：{}",
+                    sanitize_model_body(&body, &config.api_key)
+                ),
             );
         }
         Err(error) => report.push(
             "model",
             CheckStatus::Fail,
-            format!("GET {url}\n请求失败：{:#}", anyhow::Error::new(error)),
+            format!("POST {url}\n请求失败：{:#}", anyhow::Error::new(error)),
         ),
     }
 }
