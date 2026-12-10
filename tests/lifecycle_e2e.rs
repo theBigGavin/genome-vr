@@ -115,6 +115,11 @@ async fn daemon_health_status_and_stop_work_through_the_real_socket() -> anyhow:
 
     let status = fixture.command().args(["service", "status"]).output()?;
     assert!(status.status.success(), "{status:?}");
+    let doctor = fixture
+        .command()
+        .args(["doctor", "--require-service", "--json"])
+        .output()?;
+    assert!(doctor.status.success(), "{doctor:?}");
     let approvals = daemon_request(&fixture.paths, DaemonRequest::Approvals).await?;
     assert_eq!(approvals.data, serde_json::json!([]));
     let stop = daemon_request(&fixture.paths, DaemonRequest::Stop).await?;
@@ -237,9 +242,10 @@ fn launchd_registration_and_uninstall_use_isolated_plist_and_command() -> anyhow
     let launchd = fixture.paths.root().join("launchagents");
     let fake = fixture.paths.root().join("fake-launchctl");
     let log = fixture.paths.root().join("launchctl.log");
+    let registered = fixture.paths.root().join("launchd-registered");
     fs::write(
         &fake,
-        "#!/bin/sh\necho \"$@\" >> \"$GENOME_FAKE_LAUNCHCTL_LOG\"\nexit 0\n",
+        "#!/bin/sh\necho \"$@\" >> \"$GENOME_FAKE_LAUNCHCTL_LOG\"\nif [ \"$1\" = print ] && [ ! -f \"$GENOME_FAKE_LAUNCHCTL_REGISTERED\" ]; then\n  exit 1\nfi\nif [ \"$1\" = bootstrap ]; then\n  touch \"$GENOME_FAKE_LAUNCHCTL_REGISTERED\"\nfi\nexit 0\n",
     )?;
     fs::set_permissions(&fake, fs::Permissions::from_mode(0o755))?;
     let mut command = fixture.command();
@@ -248,6 +254,7 @@ fn launchd_registration_and_uninstall_use_isolated_plist_and_command() -> anyhow
         .env("GENOME_LAUNCHD_DIR", &launchd)
         .env("GENOME_LAUNCHCTL", &fake)
         .env("GENOME_FAKE_LAUNCHCTL_LOG", &log)
+        .env("GENOME_FAKE_LAUNCHCTL_REGISTERED", &registered)
         .env("GENOME_UID", "501")
         .status()?;
     assert!(status.success());
@@ -258,15 +265,29 @@ fn launchd_registration_and_uninstall_use_isolated_plist_and_command() -> anyhow
 
     let status = fixture
         .command()
+        .args(["service", "install"])
+        .env("GENOME_LAUNCHD_DIR", &launchd)
+        .env("GENOME_LAUNCHCTL", &fake)
+        .env("GENOME_FAKE_LAUNCHCTL_LOG", &log)
+        .env("GENOME_FAKE_LAUNCHCTL_REGISTERED", &registered)
+        .env("GENOME_UID", "501")
+        .status()?;
+    assert!(status.success(), "重复安装应重启而不是再次 bootstrap");
+
+    let status = fixture
+        .command()
         .args(["service", "uninstall"])
         .env("GENOME_LAUNCHD_DIR", &launchd)
         .env("GENOME_LAUNCHCTL", &fake)
         .env("GENOME_FAKE_LAUNCHCTL_LOG", &log)
+        .env("GENOME_FAKE_LAUNCHCTL_REGISTERED", &registered)
         .env("GENOME_UID", "501")
         .status()?;
     assert!(status.success());
     assert!(!plist.exists());
-    assert!(fs::read_to_string(log)?.contains("bootstrap"));
+    let log = fs::read_to_string(log)?;
+    assert!(log.contains("bootstrap"));
+    assert!(log.contains("kickstart"));
     Ok(())
 }
 

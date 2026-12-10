@@ -90,8 +90,29 @@ async fn install(paths: &AppPaths) -> anyhow::Result<()> {
             .to_string()),
     );
     fs::write(&plist, content).with_context(|| format!("无法写入 {}", plist.display()))?;
-    bootstrap(&plist)?;
-    println!("已注册并启动 Genome 服务：{}", plist.display());
+    let validation = Command::new("plutil")
+        .arg("-lint")
+        .arg(&plist)
+        .output()
+        .context("无法使用 plutil 校验服务配置")?;
+    if !validation.status.success() {
+        bail!(
+            "服务 plist 格式错误：{}{}",
+            String::from_utf8_lossy(&validation.stdout),
+            String::from_utf8_lossy(&validation.stderr)
+        );
+    }
+    if launchctl_print().is_ok() {
+        launchctl(&[
+            "kickstart",
+            "-k",
+            &format!("gui/{}/{}", uid()?, SERVICE_LABEL),
+        ])?;
+        println!("Genome 服务已注册，已使用新配置重启：{}", plist.display());
+    } else {
+        bootstrap(&plist)?;
+        println!("已注册并启动 Genome 服务：{}", plist.display());
+    }
     Ok(())
 }
 

@@ -12,7 +12,7 @@ config.base.toml → config.advance.toml → config.extends.toml
 - `config.advance.toml`：必须存在，入库或由 Release 安装，描述高级编排和内置 Lane；
 - `config.extends.toml`：可选，本地文件，包含模型、密钥和项目扩展，不提交到 Git。
 
-源码运行时三层仍位于项目根目录；安装运行时 base 和 advance 位于 `GENOME_HOME/config/`，本地扩展位于 `GENOME_HOME/config.extends.toml`。设置 `GENOME_HOME` 会显式选择安装模式。无论目录如何变化，都没有第四层配置、独立示例入口或递归继承指令。配置中的旧继承指令会被明确拒绝，避免同一设置从多个位置隐式生效。
+源码运行时三层仍位于项目根目录；安装运行时三层统一位于 `GENOME_HOME/config/`。早期安装放在 `GENOME_HOME/config.extends.toml` 的本地扩展会在加载或安装时自动移动到 `GENOME_HOME/config/config.extends.toml`，不会同时加载两个入口。设置 `GENOME_HOME` 会显式选择安装模式。无论目录如何变化，都没有第四层配置、独立示例入口或递归继承指令。配置中的旧继承指令会被明确拒绝，避免同一设置从多个位置隐式生效。
 
 ## 2. 合并规则
 

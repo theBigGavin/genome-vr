@@ -22,10 +22,29 @@ fn installed_layout_keeps_managed_config_and_user_data_separate() -> anyhow::Res
     );
     assert_eq!(
         paths.local_config(),
-        paths.root().join("config.extends.toml")
+        paths.root().join("config/config.extends.toml")
     );
     assert_eq!(paths.socket_path(), paths.root().join("run/genomed.sock"));
     assert!(!paths.is_development());
+    Ok(())
+}
+
+#[test]
+fn legacy_local_config_is_migrated_into_the_config_directory() -> anyhow::Result<()> {
+    let (_directory, paths) = installed_fixture()?;
+    fs::write(
+        paths.legacy_local_config(),
+        "[model]\napi_key = \"legacy-secret\"\n",
+    )?;
+    let config = paths.load_config()?;
+    assert_eq!(config.api_key, "legacy-secret");
+    assert!(paths.local_config().is_file());
+    assert!(!paths.legacy_local_config().exists());
+    assert_eq!(paths.config_layers().len(), 3);
+    assert_eq!(
+        paths.config_layers().last().unwrap(),
+        &paths.root().join("config/config.extends.toml")
+    );
     Ok(())
 }
 
@@ -53,6 +72,24 @@ async fn config_init_and_doctor_validate_a_real_installation() -> anyhow::Result
     assert_eq!(config.model, "test-model");
     assert_eq!(config.api_key, "test-secret");
     Ok(())
+}
+
+#[test]
+fn service_version_mismatch_requires_a_restart() {
+    let outdated = DaemonResponse {
+        ok: true,
+        message: "Genome 服务健康 · v0.0.1".to_owned(),
+        data: serde_json::json!({"version": "0.0.1"}),
+    };
+    let issue = doctor::service_version_issue(&outdated).unwrap();
+    assert!(issue.contains("服务进程版本与当前二进制不一致"));
+    assert!(issue.contains("service restart"));
+    let current = DaemonResponse {
+        ok: true,
+        message: "Genome 服务健康".to_owned(),
+        data: serde_json::json!({"version": env!("CARGO_PKG_VERSION")}),
+    };
+    assert!(doctor::service_version_issue(&current).is_none());
 }
 
 #[tokio::test]

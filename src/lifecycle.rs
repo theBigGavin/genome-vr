@@ -94,7 +94,36 @@ impl AppPaths {
     }
 
     pub fn local_config(&self) -> PathBuf {
+        if self.development {
+            self.root.join("config.extends.toml")
+        } else {
+            self.config_dir.join("config.extends.toml")
+        }
+    }
+
+    pub fn legacy_local_config(&self) -> PathBuf {
         self.root.join("config.extends.toml")
+    }
+
+    /// 将早期根目录配置迁移到统一 config 目录；不保留两个有效配置入口。
+    pub fn migrate_legacy_local_config(&self) -> anyhow::Result<()> {
+        if self.development {
+            return Ok(());
+        }
+        let current = self.local_config();
+        let legacy = self.legacy_local_config();
+        if current.exists() || !legacy.is_file() {
+            return Ok(());
+        }
+        fs::create_dir_all(&self.config_dir)?;
+        fs::rename(&legacy, &current).with_context(|| {
+            format!(
+                "无法迁移本地配置：{} → {}",
+                legacy.display(),
+                current.display()
+            )
+        })?;
+        Ok(())
     }
 
     pub fn config_layers(&self) -> Vec<PathBuf> {
@@ -106,6 +135,7 @@ impl AppPaths {
     }
 
     pub fn load_config(&self) -> anyhow::Result<Config> {
+        self.migrate_legacy_local_config()?;
         Config::load_layers(&self.config_layers())
     }
 
@@ -158,7 +188,7 @@ impl AppPaths {
             fs::create_dir_all(&directory)
                 .with_context(|| format!("无法创建目录：{}", directory.display()))?;
         }
-        Ok(())
+        self.migrate_legacy_local_config()
     }
 }
 

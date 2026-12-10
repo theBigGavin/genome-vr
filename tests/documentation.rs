@@ -86,7 +86,10 @@ fn release_lifecycle_assets_and_recovery_tests_exist() {
     let installer = fs::read_to_string("scripts/install.sh").unwrap();
     for expected in [
         ".zprofile",
+        ".zshrc",
         ".bash_profile",
+        ".bashrc",
+        "configure_path",
         "Genome PATH",
         "GENOME_NO_PATH",
     ] {

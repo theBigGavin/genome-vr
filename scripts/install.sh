@@ -19,6 +19,30 @@ download() {
   curl --http1.1 --retry 3 --retry-delay 2 --retry-all-errors -fsSL "$@"
 }
 
+PATH_PROFILES=()
+configure_path() {
+  if [[ "${GENOME_NO_PATH:-0}" == "1" ]]; then
+    return
+  fi
+  local profiles
+  case "$(basename "${SHELL:-}")" in
+    zsh) profiles=("$HOME/.zprofile" "$HOME/.zshrc") ;;
+    bash) profiles=("$HOME/.bash_profile" "$HOME/.bashrc") ;;
+    *) profiles=("$HOME/.profile") ;;
+  esac
+  local profile
+  for profile in "${profiles[@]}"; do
+    if [[ ! -f "$profile" ]] || ! grep -Fq ">>> Genome PATH >>>" "$profile"; then
+      {
+        printf '\n# >>> Genome PATH >>>\n'
+        printf 'export PATH=%q:"$PATH"\n' "$GENOME_PREFIX/bin"
+        printf '# <<< Genome PATH <<<\n'
+      } >> "$profile"
+    fi
+    PATH_PROFILES+=("$profile")
+  done
+}
+
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/genome-install.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
 
@@ -91,6 +115,7 @@ mkdir -p "$GENOME_PREFIX/bin" "$GENOME_HOME/config"
 install -m 0755 "$WORK/package/bin/genome-vr" "$GENOME_PREFIX/bin/genome-vr"
 install -m 0755 "$WORK/package/bin/genomed" "$GENOME_PREFIX/bin/genomed"
 ln -sf "genome-vr" "$GENOME_PREFIX/bin/genome"
+configure_path
 install -m 0644 "$WORK/package/config/config.base.toml" "$GENOME_HOME/config/config.base.toml"
 install -m 0644 "$WORK/package/config/config.advance.toml" "$GENOME_HOME/config/config.advance.toml"
 if [[ -d "$WORK/package/skills" ]]; then
@@ -98,7 +123,13 @@ if [[ -d "$WORK/package/skills" ]]; then
   cp -R "$WORK/package/skills/" "$GENOME_HOME/skills/"
 fi
 
-if [[ ! -f "$GENOME_HOME/config.extends.toml" ]]; then
+LEGACY_CONFIG="$GENOME_HOME/config.extends.toml"
+LOCAL_CONFIG="$GENOME_HOME/config/config.extends.toml"
+if [[ -f "$LEGACY_CONFIG" && ! -f "$LOCAL_CONFIG" ]]; then
+  mv "$LEGACY_CONFIG" "$LOCAL_CONFIG"
+fi
+
+if [[ ! -f "$LOCAL_CONFIG" ]]; then
   if [[ -z "${GENOME_API_KEY:-}" ]]; then
     read -r -s -p "请输入模型 API Key（输入不会回显）：" GENOME_API_KEY
     echo
@@ -113,30 +144,14 @@ if [[ "${GENOME_NO_SERVICE:-0}" != "1" ]]; then
   "$GENOME_PREFIX/bin/genome-vr" doctor --require-service
 fi
 
-PATH_PROFILE=""
-if [[ "${GENOME_NO_PATH:-0}" != "1" ]]; then
-  case "$(basename "${SHELL:-}")" in
-    zsh) PATH_PROFILE="$HOME/.zprofile" ;;
-    bash) PATH_PROFILE="$HOME/.bash_profile" ;;
-    *) PATH_PROFILE="$HOME/.profile" ;;
-  esac
-  if [[ ! -f "$PATH_PROFILE" ]] || ! grep -Fq ">>> Genome PATH >>>" "$PATH_PROFILE"; then
-    {
-      printf '\n# >>> Genome PATH >>>\n'
-      printf 'export PATH=%q:"$PATH"\n' "$GENOME_PREFIX/bin"
-      printf '# <<< Genome PATH <<<\n'
-    } >> "$PATH_PROFILE"
-  fi
-fi
-
 cat <<EOF
 安装完成。
 可执行文件：$GENOME_PREFIX/bin/genome
 数据目录：$GENOME_HOME
 EOF
-if [[ -n "$PATH_PROFILE" ]]; then
-  echo "PATH 已写入：$PATH_PROFILE"
-  echo "当前终端请执行：source \"$PATH_PROFILE\"；新终端会直接生效。"
+if (( ${#PATH_PROFILES[@]} > 0 )); then
+  printf 'PATH 已写入：%s\n' "${PATH_PROFILES[@]}"
+  echo "当前终端请执行：source \"${PATH_PROFILES[0]}\"；新终端会直接生效。"
 else
   echo "未修改 shell 配置，请将 $GENOME_PREFIX/bin 加入 PATH。"
 fi

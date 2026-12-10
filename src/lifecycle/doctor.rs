@@ -132,7 +132,11 @@ pub async fn run(paths: &AppPaths, options: DoctorOptions) -> anyhow::Result<Doc
 
     match daemon_request(paths, DaemonRequest::Health).await {
         Ok(response) if response.ok => {
-            report.push("service", CheckStatus::Pass, response.message);
+            if let Some(issue) = service_version_issue(&response) {
+                report.push("service", CheckStatus::Fail, issue);
+            } else {
+                report.push("service", CheckStatus::Pass, response.message);
+            }
         }
         Ok(response) => report.push(
             "service",
@@ -155,6 +159,22 @@ pub async fn run(paths: &AppPaths, options: DoctorOptions) -> anyhow::Result<Doc
     }
 
     Ok(report.finish())
+}
+
+pub(crate) fn service_version_issue(response: &crate::lifecycle::DaemonResponse) -> Option<String> {
+    let version = response
+        .data
+        .get("version")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("未知");
+    if version == env!("CARGO_PKG_VERSION") {
+        return None;
+    }
+    Some(format!(
+        "{}；服务进程版本与当前二进制不一致（服务 {version}，二进制 {}）。请执行 genome-vr service restart",
+        response.message,
+        env!("CARGO_PKG_VERSION")
+    ))
 }
 
 async fn check_model(config: &crate::config::Config, report: &mut DoctorReport) {

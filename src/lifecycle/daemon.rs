@@ -254,7 +254,10 @@ async fn handle_connection(
                 env!("CARGO_PKG_VERSION"),
                 std::process::id()
             ),
-            data: serde_json::Value::Null,
+            data: serde_json::json!({
+                "version": env!("CARGO_PKG_VERSION"),
+                "pid": std::process::id(),
+            }),
         },
         DaemonRequest::Status => {
             let state = state.lock().await;

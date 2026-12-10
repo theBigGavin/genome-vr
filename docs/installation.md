@@ -7,7 +7,7 @@
 `scripts/package_release.sh` 生成当前 macOS 架构的 tar.gz：
 
 ```bash
-scripts/package_release.sh v0.1.2
+scripts/package_release.sh v0.1.3
 ```
 
 产物位于 `dist/`：
@@ -34,7 +34,7 @@ xcrun notarytool store-credentials "genome-notary" \
 
 CODESIGN_IDENTITY="Developer ID Application: 你的团队" \
 NOTARY_PROFILE="genome-notary" \
-scripts/package_release.sh v0.1.2
+scripts/package_release.sh v0.1.3
 ```
 
 脚本先验证代码签名，再将相同内容打成临时 ZIP 提交公证，并用 `spctl` 验证。公证 ZIP 不会混入 Release 资产；最终下载包仍为 tar.gz。只设置 `CODESIGN_IDENTITY` 时会明确警告“已签名但未公证”。
@@ -50,14 +50,14 @@ curl -fsSL https://raw.githubusercontent.com/theBigGavin/genome-vr/master/script
 指定版本或 fork：
 
 ```bash
-export GENOME_VERSION=v0.1.2
+export GENOME_VERSION=v0.1.3
 export GENOME_REPOSITORY=owner/repository
 curl -fsSL https://raw.githubusercontent.com/$GENOME_REPOSITORY/master/scripts/install.sh | bash
 ```
 
 安装器识别当前 CPU，使用 HTTP/1.1 和有界重试下载对应包并验证 SHA256，安装程序、默认配置和 Skills。首次安装会引导输入 API Key；非交互环境应先设置 `GENOME_API_KEY`。
 
-安装器会把 `GENOME_PREFIX/bin` 写入当前 shell 的 PATH 配置：zsh 使用 `~/.zprofile`，bash 使用 `~/.bash_profile`，其他 shell 使用 `~/.profile`。配置使用 `Genome PATH` 标记块，重复安装不会重复追加；设置 `GENOME_NO_PATH=1` 可禁止修改 shell 配置。
+安装器在程序落盘后立即把 `GENOME_PREFIX/bin` 写入 PATH 配置，后续模型或服务失败不会跳过这一步。zsh 同时使用 `~/.zprofile` 和 `~/.zshrc`，bash 同时使用 `~/.bash_profile` 和 `~/.bashrc`，其他 shell 使用 `~/.profile`。配置使用 `Genome PATH` 标记块，重复安装不会重复追加；设置 `GENOME_NO_PATH=1` 可禁止修改 shell 配置。
 
 安装程序无法修改父 shell 的当前环境，因此安装后先执行输出中给出的 `source` 命令，或打开新终端：
 
@@ -73,9 +73,9 @@ genome doctor
 无需 Release 服务器即可验证同一流程：
 
 ```bash
-scripts/package_release.sh v0.1.2
+scripts/package_release.sh v0.1.3
 
-export GENOME_ARCHIVE="$PWD/dist/genome-v0.1.2-darwin-arm64.tar.gz"
+export GENOME_ARCHIVE="$PWD/dist/genome-v0.1.3-darwin-arm64.tar.gz"
 export GENOME_CHECKSUMS="$PWD/dist/SHA256SUMS"
 export GENOME_API_KEY="替换为真实密钥"
 scripts/install.sh
@@ -88,7 +88,7 @@ Intel Mac 使用 `darwin-x86_64` 包。仅验证安装而不注册服务时设�
 - `GENOME_PREFIX`：程序安装根目录，默认 `~/.local`；
 - `GENOME_HOME`：数据根目录，默认 `~/Library/Application Support/Genome`。
 
-重复安装不会覆盖已有的 `config.extends.toml`。
+重复安装不会覆盖已有的 `config/config.extends.toml`。早期位于 `Genome/config.extends.toml` 的文件会在安装或加载时自动迁移到统一 `config/` 目录，保留模型和密钥配置。
 
 ## 4. 安装目录与配置
 
@@ -98,8 +98,10 @@ Intel Mac 使用 `darwin-x86_64` 包。仅验证安装而不注册服务时设�
 ~/.local/bin/genome          # genome-vr 的命令别名
 
 ~/Library/Application Support/Genome/
-  config/                    # Release 管理的 base / advance
-  config.extends.toml        # 用户模型与密钥，升级保留
+  config/                    # 三层配置的统一目录
+    config.base.toml         # Release 管理
+    config.advance.toml      # Release 管理
+    config.extends.toml      # 用户模型与密钥，升级保留
   skills/                    # Release 管理的内置 Skill
   sessions/                  # 主 Session JSONL
   .agent/                    # 工作数据库、证据与恢复状态
@@ -163,7 +165,7 @@ genome service logs
 genome service uninstall
 ```
 
-`install` 把当前项目目录写入服务的 `WorkingDirectory`，并配置 `KeepAlive` 与异常重启间隔。`uninstall` 只移除服务注册，不删除配置、Session 或工作数据。
+`install` 把当前项目目录写入服务的 `WorkingDirectory`，并配置 `KeepAlive` 与异常重启间隔。重复安装会先校验 plist；服务已注册时使用新配置重启，不再重复 bootstrap。更新或安装后，doctor 会比较服务进程与当前二进制的版本，版本不一致会明确提示 `genome service restart`，避免旧进程被误报为健康。`uninstall` 只移除服务注册，不删除配置、Session 或工作数据。
 
 服务与 TUI 使用同一执行核心，支持：
 
@@ -220,7 +222,8 @@ genome service status
 genome service logs
 ```
 
-- 配置错误：检查 `config/` 和 `config.extends.toml`；
+- 配置错误：检查 `config/config.extends.toml`；
+- 升级后仍是旧版本：执行 `genome service restart` 和 `genome doctor --require-service`，不要重复以 root 运行 launchctl；
 - 模型鉴权失败：运行 `genome doctor --model`；
 - 服务 Socket 不存在：检查服务是否安装、是否异常退出；
 - 待审批任务：运行 `genome approvals`，不要重复提交相同任务；
