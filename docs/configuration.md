@@ -190,7 +190,7 @@ default = "/path/to/your/project"
 ```
 
 - `root` 为默认工作区；空值在源码模式使用当前项目目录，在安装模式使用 `GENOME_HOME/workspace`；
-- `roots` 以 Session ID 为键，可覆盖该 Session 的工作区，切换或新建 Session 会同步切换 Orchestrator 与后台执行的工作区；
+- `roots` 以 Session ID 为键，可覆盖该 Session 的工作区，切换或新建 Session 会同步切换 Orchestrator、内置工具和后台执行器的工作区；不同执行器使用独立工具实例，不共享或互相改写根目录；
 - 相对路径解析到上述默认根目录，绝对路径直接使用；
 - `scan_timeout_ms` 必须大于零。项目扫描在独立阻塞线程中执行，超时后当前任务明确失败，不会永久占用 `background_active`；操作系统目录调用不能被安全强杀，因此不承诺底层 I/O 被强制取消。
 

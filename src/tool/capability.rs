@@ -1,13 +1,13 @@
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 
 use anyhow::{Context, bail};
 use serde::Deserialize;
 
-use super::Tool;
+use super::{Tool, WorkspaceRoot};
 
 const MAX_PROBE_NAMES: usize = 16;
 
@@ -85,6 +85,10 @@ impl Tool for CapabilityProbeTool {
                 })
                 .collect::<Vec<_>>(),
         )?)
+    }
+
+    fn clone_for_workspace(&self, _root: &WorkspaceRoot) -> Arc<dyn Tool> {
+        Arc::new(Self::default())
     }
 }
 

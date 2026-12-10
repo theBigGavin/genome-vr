@@ -4,7 +4,7 @@ use serde::Deserialize;
 
 use crate::skill::SkillRegistry;
 
-use super::{Tool, ToolContext};
+use super::{Tool, ToolContext, WorkspaceRoot};
 
 pub struct LoadSkillTool {
     registry: Arc<SkillRegistry>,
@@ -64,6 +64,12 @@ impl Tool for LoadSkillTool {
             skill.instructions,
             skill.source.display()
         ))
+    }
+
+    fn clone_for_workspace(&self, _root: &WorkspaceRoot) -> Arc<dyn Tool> {
+        Arc::new(Self {
+            registry: Arc::clone(&self.registry),
+        })
     }
 }
 

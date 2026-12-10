@@ -123,6 +123,7 @@ impl<P: ModelProvider + Clone + Send + 'static> BackgroundManager<P> {
     }
 
     pub fn with_project_root(mut self, root: PathBuf) -> Self {
+        self.tools = Arc::new(self.tools.scoped_for_workspace(&root));
         self.project_root = Some(root);
         self
     }
@@ -354,6 +355,7 @@ impl<P: ModelProvider + Clone + Send + 'static> BackgroundRunner for BackgroundM
     }
 
     fn set_project_root(&mut self, root: PathBuf) {
+        self.tools = Arc::new(self.tools.scoped_for_workspace(&root));
         self.project_root = Some(root);
     }
 

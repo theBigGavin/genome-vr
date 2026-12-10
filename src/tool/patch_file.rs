@@ -9,21 +9,25 @@ use serde::Deserialize;
 use tracing::debug;
 
 use super::{
-    Tool, ToolContext,
+    Tool, ToolContext, WorkspaceRoot,
     path::resolve_existing,
     process::CancellationToken,
+    workspace_root,
     write_file::{WriteApprover, approved_atomic_write},
 };
 
 /// 基于唯一文本匹配的精确文件修改工具。
 pub struct PatchFileTool {
-    root: PathBuf,
+    root: WorkspaceRoot,
     approver: Arc<dyn WriteApprover>,
 }
 
 impl PatchFileTool {
     pub fn new(root: PathBuf, approver: Arc<dyn WriteApprover>) -> Self {
-        Self { root, approver }
+        Self {
+            root: workspace_root(root),
+            approver,
+        }
     }
 }
 
@@ -83,11 +87,18 @@ impl Tool for PatchFileTool {
         context: &ToolContext,
     ) -> anyhow::Result<String> {
         execute_patch_file_at_with_cancellation(
-            &self.root,
+            &self.root.read().expect("工作区读锁已损坏"),
             self.approver.as_ref(),
             arguments,
             &context.cancellation_token(),
         )
+    }
+
+    fn clone_for_workspace(&self, root: &WorkspaceRoot) -> Arc<dyn Tool> {
+        Arc::new(Self {
+            root: Arc::clone(root),
+            approver: Arc::clone(&self.approver),
+        })
     }
 }
 

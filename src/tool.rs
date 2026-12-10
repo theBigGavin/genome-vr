@@ -18,6 +18,7 @@ pub use list_dir::ListDirTool;
 pub use load_skill::LoadSkillTool;
 pub use mcp::{McpApprover, McpToolProvider};
 pub use patch_file::PatchFileTool;
+pub use path::{WorkspaceRoot, workspace_root};
 pub use read_file::ReadFileTool;
 pub use run_command::{CommandApprover, RunCommandTool};
 pub use search_text::SearchTextTool;
@@ -103,6 +104,12 @@ pub trait Tool: Send + Sync {
     fn parameters(&self) -> serde_json::Value;
 
     fn execute(&self, arguments: &str) -> anyhow::Result<String>;
+
+    /// 本地文件工具必须创建独立工作区实例，不能修改原工具的根目录。
+    /// MCP 不经过工作区克隆，远程连接继续共享。
+    fn clone_for_workspace(&self, _root: &WorkspaceRoot) -> Arc<dyn Tool> {
+        panic!("本地工具必须实现独立工作区克隆")
+    }
 
     /// 需要支持取消的工具可覆盖此方法；其他工具保留简单同步接口。
     fn execute_with_context(
@@ -305,6 +312,30 @@ impl ToolRegistry {
             .read()
             .map(|tools| tools.contains_key(name))
             .unwrap_or(false)
+    }
+
+    /// 为单个 Orchestrator 或后台执行器创建独立的工作区根目录快照。
+    pub fn scoped_for_workspace(&self, root: &std::path::Path) -> Self {
+        let source = self.tools.read().expect("工具注册表读锁已损坏");
+        let root = workspace_root(root.to_path_buf());
+        let mut scoped = Self::new();
+        for loaded in source.values() {
+            let tool = if loaded.source.starts_with("mcp:") {
+                Arc::clone(&loaded.tool)
+            } else {
+                loaded.tool.clone_for_workspace(&root)
+            };
+            scoped
+                .register_loaded(LoadedTool {
+                    name: loaded.name.clone(),
+                    description: loaded.description.clone(),
+                    parameters: loaded.parameters.clone(),
+                    tool,
+                    source: loaded.source.clone(),
+                })
+                .expect("工作区工具快照注册失败");
+        }
+        scoped
     }
 
     /// 规划阶段仅暴露无副作用读取工具；未知副作用的 MCP 默认不开放。
@@ -527,6 +558,35 @@ mod tests {
         assert!(error.to_string().contains("冲突"));
         assert!(registry.contains("write_file"));
         assert!(registry.contains("list_dir"));
+        Ok(())
+    }
+
+    #[test]
+    fn workspace_clones_do_not_share_or_mutate_roots() -> anyhow::Result<()> {
+        let first = tempfile::tempdir()?;
+        let second = tempfile::tempdir()?;
+        std::fs::write(first.path().join("fact.txt"), "first")?;
+        std::fs::write(second.path().join("fact.txt"), "second")?;
+        let mut registry = ToolRegistry::new();
+        registry.register(ReadFileTool::new(first.path().to_path_buf()))?;
+        let first_scoped = registry.scoped_for_workspace(first.path());
+        let second_scoped = registry.scoped_for_workspace(second.path());
+        let call = ToolCall {
+            id: "read-fact".to_owned(),
+            function: crate::model::FunctionCall {
+                name: "read_file".to_owned(),
+                arguments: r#"{"path":"fact.txt"}"#.to_owned(),
+            },
+        };
+        assert_eq!(
+            first_scoped.execute(&call, &ToolContext::default()),
+            "first"
+        );
+        assert_eq!(
+            second_scoped.execute(&call, &ToolContext::default()),
+            "second"
+        );
+        assert_eq!(registry.execute(&call, &ToolContext::default()), "first");
         Ok(())
     }
 }

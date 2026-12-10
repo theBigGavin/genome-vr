@@ -1,13 +1,14 @@
-use std::{path::PathBuf, process::Command, time::Duration};
+use std::{path::PathBuf, process::Command, sync::Arc, time::Duration};
 
 use anyhow::{Context, bail};
 use serde::Deserialize;
 use tracing::debug;
 
 use super::{
-    Tool, ToolContext,
+    Tool, ToolContext, WorkspaceRoot,
     path::resolve_existing,
     process::{MAX_OUTPUT_BYTES, ProcessOutput, run_bounded},
+    workspace_root,
 };
 
 const PROCESS_TIMEOUT: Duration = Duration::from_secs(5);
@@ -24,7 +25,7 @@ struct SearchTextArgs {
 /// 使用系统 ripgrep 的受控文本搜索工具。
 pub struct SearchTextTool {
     program: PathBuf,
-    root: PathBuf,
+    root: WorkspaceRoot,
 }
 
 impl SearchTextTool {
@@ -32,7 +33,7 @@ impl SearchTextTool {
     pub fn detect(root: PathBuf) -> anyhow::Result<Self> {
         let tool = Self {
             program: PathBuf::from("rg"),
-            root,
+            root: workspace_root(root),
         };
 
         let mut command = Command::new(&tool.program);
@@ -107,7 +108,7 @@ impl Tool for SearchTextTool {
 
         let max_results = args.max_results.unwrap_or(100).clamp(1, MAX_RESULTS);
         let requested_path = args.path.as_deref().unwrap_or(".");
-        let path = resolve_existing(&self.root, requested_path)?;
+        let path = resolve_existing(&self.root.read().expect("工作区读锁已损坏"), requested_path)?;
 
         debug!(
             query_chars = args.query.chars().count(),
@@ -145,6 +146,13 @@ impl Tool for SearchTextTool {
             }
         }
     }
+
+    fn clone_for_workspace(&self, root: &WorkspaceRoot) -> Arc<dyn Tool> {
+        Arc::new(Self {
+            program: self.program.clone(),
+            root: Arc::clone(root),
+        })
+    }
 }
 
 fn format_matches(output: ProcessOutput, max_results: usize) -> String {
@@ -179,7 +187,7 @@ mod tests {
     fn rejects_empty_query_before_starting_a_process() {
         let tool = SearchTextTool {
             program: PathBuf::from("rg"),
-            root: PathBuf::from("."),
+            root: workspace_root(PathBuf::from(".")),
         };
 
         let error = tool.execute(r#"{"query":""}"#).unwrap_err();
@@ -191,7 +199,7 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let tool = SearchTextTool {
             program: directory.path().join("definitely-missing-rg"),
-            root: directory.path().to_path_buf(),
+            root: workspace_root(directory.path().to_path_buf()),
         };
 
         let error = tool

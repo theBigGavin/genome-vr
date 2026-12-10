@@ -94,6 +94,7 @@ impl<P: ModelProvider> Orchestrator<P> {
     }
 
     pub fn with_project_root(mut self, root: PathBuf) -> Self {
+        self.tools = Arc::new(self.tools.scoped_for_workspace(&root));
         self.project_root = Some(root);
         self
     }
@@ -107,6 +108,7 @@ impl<P: ModelProvider> Orchestrator<P> {
         if let Some(background) = self.background.as_mut() {
             background.set_project_root(root.clone());
         }
+        self.tools = Arc::new(self.tools.scoped_for_workspace(&root));
         self.project_root = Some(root);
     }
 

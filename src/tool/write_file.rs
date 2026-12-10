@@ -10,7 +10,10 @@ use serde::Deserialize;
 use tempfile::NamedTempFile;
 use tracing::debug;
 
-use super::{Tool, ToolContext, path::resolve_for_write, process::CancellationToken};
+use super::{
+    Tool, ToolContext, WorkspaceRoot, path::resolve_for_write, process::CancellationToken,
+    workspace_root,
+};
 
 const MAX_CONTENT_BYTES: usize = 64 * 1024;
 
@@ -21,13 +24,16 @@ pub trait WriteApprover: Send + Sync {
 
 /// 经用户批准后原子写入 UTF-8 文件的工具。
 pub struct WriteFileTool {
-    root: PathBuf,
+    root: WorkspaceRoot,
     approver: Arc<dyn WriteApprover>,
 }
 
 impl WriteFileTool {
     pub fn new(root: PathBuf, approver: Arc<dyn WriteApprover>) -> Self {
-        Self { root, approver }
+        Self {
+            root: workspace_root(root),
+            approver,
+        }
     }
 }
 
@@ -76,7 +82,7 @@ impl Tool for WriteFileTool {
     ) -> anyhow::Result<String> {
         let args: WriteFileArgs =
             serde_json::from_str(arguments).context("write_file 的参数不是有效 JSON")?;
-        let path = resolve_for_write(&self.root, &args.path)?;
+        let path = resolve_for_write(&self.root.read().expect("工作区读锁已损坏"), &args.path)?;
         let existing = read_existing_for_write(&path)?;
 
         approved_atomic_write(
@@ -86,6 +92,13 @@ impl Tool for WriteFileTool {
             &args.content,
             &context.cancellation_token(),
         )
+    }
+
+    fn clone_for_workspace(&self, root: &WorkspaceRoot) -> Arc<dyn Tool> {
+        Arc::new(Self {
+            root: Arc::clone(root),
+            approver: Arc::clone(&self.approver),
+        })
     }
 }
 

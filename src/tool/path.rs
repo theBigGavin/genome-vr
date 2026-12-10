@@ -1,4 +1,14 @@
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, RwLock},
+};
+
+/// 同一执行器共享的工作区根目录快照；不同 Session 和后台执行器互不修改。
+pub type WorkspaceRoot = Arc<RwLock<PathBuf>>;
+
+pub fn workspace_root(root: PathBuf) -> WorkspaceRoot {
+    Arc::new(RwLock::new(root))
+}
 
 use anyhow::{Context, bail};
 use tracing::debug;

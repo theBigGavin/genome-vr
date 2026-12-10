@@ -1,13 +1,14 @@
 use std::{
     fs,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use anyhow::{Context, bail};
 use serde::Deserialize;
 use tracing::debug;
 
-use super::{Tool, path::resolve_existing};
+use super::{Tool, WorkspaceRoot, path::resolve_existing, workspace_root};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -18,12 +19,14 @@ struct ListDirArgs {
 
 /// 有界、只读的目录列举工具。
 pub struct ListDirTool {
-    root: PathBuf,
+    root: WorkspaceRoot,
 }
 
 impl ListDirTool {
     pub fn new(root: PathBuf) -> Self {
-        Self { root }
+        Self {
+            root: workspace_root(root),
+        }
     }
 }
 
@@ -51,7 +54,13 @@ impl Tool for ListDirTool {
     }
 
     fn execute(&self, arguments: &str) -> anyhow::Result<String> {
-        execute_list_dir_at(&self.root, arguments)
+        execute_list_dir_at(&self.root.read().expect("工作区读锁已损坏"), arguments)
+    }
+
+    fn clone_for_workspace(&self, root: &WorkspaceRoot) -> Arc<dyn Tool> {
+        Arc::new(Self {
+            root: Arc::clone(root),
+        })
     }
 }
 

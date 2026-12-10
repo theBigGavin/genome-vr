@@ -4,7 +4,7 @@ use anyhow::{Context, bail};
 use serde::Deserialize;
 use tracing::debug;
 
-use super::{Tool, ToolContext, process::run_bounded};
+use super::{Tool, ToolContext, WorkspaceRoot, process::run_bounded, workspace_root};
 
 const MAX_ARGS: usize = 32;
 const MAX_TIMEOUT_SECS: u64 = 60;
@@ -16,13 +16,16 @@ pub trait CommandApprover: Send + Sync {
 
 /// 只允许受控 Cargo/只读 Git 操作、Go 构建检查和项目测试，以及只读 gofmt 的命令工具。
 pub struct RunCommandTool {
-    root: PathBuf,
+    root: WorkspaceRoot,
     approver: Arc<dyn CommandApprover>,
 }
 
 impl RunCommandTool {
     pub fn new(root: PathBuf, approver: Arc<dyn CommandApprover>) -> Self {
-        Self { root, approver }
+        Self {
+            root: workspace_root(root),
+            approver,
+        }
     }
 }
 
@@ -86,7 +89,12 @@ impl Tool for RunCommandTool {
             bail!("命令已取消，不再请求审批或启动进程");
         }
 
-        let root = self.root.canonicalize().context("无法解析命令工作目录")?;
+        let root = self
+            .root
+            .read()
+            .expect("工作区读锁已损坏")
+            .canonicalize()
+            .context("无法解析命令工作目录")?;
         let timeout_secs = args.timeout_secs.unwrap_or(30).clamp(1, MAX_TIMEOUT_SECS);
 
         // 白名单通过后仍需真实用户批准，模型无法自行提升权限。
@@ -111,6 +119,13 @@ impl Tool for RunCommandTool {
         let output = run_bounded(command, Duration::from_secs(timeout_secs), &cancellation)?;
 
         Ok(format_command_result(output))
+    }
+
+    fn clone_for_workspace(&self, root: &WorkspaceRoot) -> Arc<dyn Tool> {
+        Arc::new(Self {
+            root: Arc::clone(root),
+            approver: Arc::clone(&self.approver),
+        })
     }
 }
 
