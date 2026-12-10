@@ -190,7 +190,7 @@ python3 scripts/check_release.py
 ```bash
 cargo test --locked lifecycle:: -- --test-threads=1
 cargo test --locked --test lifecycle_e2e -- --test-threads=1
-scripts/package_release.sh v0.1.1
+scripts/package_release.sh v0.1.2
 ```
 
 `tests/lifecycle_e2e.rs` 使用真实二进制和临时目录验证服务 Socket、launchd plist、正常更新、手动回滚和损坏包自动恢复，不访问真实模型。launchd 测试通过隔离目录与虚假 `launchctl` 验证命令和文件，不操作用户真实服务。
