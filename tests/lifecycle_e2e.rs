@@ -122,6 +122,15 @@ async fn daemon_health_status_and_stop_work_through_the_real_socket() -> anyhow:
     assert!(doctor.status.success(), "{doctor:?}");
     let approvals = daemon_request(&fixture.paths, DaemonRequest::Approvals).await?;
     assert_eq!(approvals.data, serde_json::json!([]));
+    let empty = daemon_request(
+        &fixture.paths,
+        DaemonRequest::Prompt {
+            text: String::new(),
+        },
+    )
+    .await?;
+    assert!(!empty.ok);
+    assert!(empty.message.contains("输入不能为空"));
     let stop = daemon_request(&fixture.paths, DaemonRequest::Stop).await?;
     assert!(stop.ok);
     let deadline = std::time::Instant::now() + Duration::from_secs(5);

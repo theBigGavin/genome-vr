@@ -7,7 +7,7 @@
 `scripts/package_release.sh` 生成当前 macOS 架构的 tar.gz：
 
 ```bash
-scripts/package_release.sh v0.1.4
+scripts/package_release.sh v0.1.5
 ```
 
 产物位于 `dist/`：
@@ -34,7 +34,7 @@ xcrun notarytool store-credentials "genome-notary" \
 
 CODESIGN_IDENTITY="Developer ID Application: 你的团队" \
 NOTARY_PROFILE="genome-notary" \
-scripts/package_release.sh v0.1.4
+scripts/package_release.sh v0.1.5
 ```
 
 脚本先验证代码签名，再将相同内容打成临时 ZIP 提交公证，并用 `spctl` 验证。公证 ZIP 不会混入 Release 资产；最终下载包仍为 tar.gz。只设置 `CODESIGN_IDENTITY` 时会明确警告“已签名但未公证”。
@@ -50,7 +50,7 @@ curl -fsSL https://raw.githubusercontent.com/theBigGavin/genome-vr/master/script
 指定版本或 fork：
 
 ```bash
-export GENOME_VERSION=v0.1.4
+export GENOME_VERSION=v0.1.5
 export GENOME_REPOSITORY=owner/repository
 curl -fsSL https://raw.githubusercontent.com/$GENOME_REPOSITORY/master/scripts/install.sh | bash
 ```
@@ -73,9 +73,9 @@ genome doctor
 无需 Release 服务器即可验证同一流程：
 
 ```bash
-scripts/package_release.sh v0.1.4
+scripts/package_release.sh v0.1.5
 
-export GENOME_ARCHIVE="$PWD/dist/genome-v0.1.4-darwin-arm64.tar.gz"
+export GENOME_ARCHIVE="$PWD/dist/genome-v0.1.5-darwin-arm64.tar.gz"
 export GENOME_CHECKSUMS="$PWD/dist/SHA256SUMS"
 export GENOME_API_KEY="替换为真实密钥"
 scripts/install.sh
@@ -179,7 +179,7 @@ genome approve <请求ID> no
 
 `chat` 通过本地 Unix Socket 提交一轮请求并返回最终回答，当前不提供流式输出。需要工具审批时，服务把请求放入 broker；客户端可查询并明确批准或拒绝。十分钟无人处理、审批 ID 不存在或连接失败都不会被解释为批准。
 
-当前 TUI 仍是独立前台宿主，不是服务附着界面；`chat` 是服务客户端入口。安装模式下检测到服务已运行时，独立前台会拒绝启动，第二个服务实例也会被拒绝，避免多个宿主同时写入同一数据目录。
+安装模式下，无参数执行 `genome` 且服务已运行时会自动附着为交互式客户端，支持对话、`/status`、`/approvals`、`/approve` 和 `/exit`，不会启动第二个写数据的宿主；服务未运行时仍启动完整 TUI。`chat` 用于非交互式单次请求，空输入会在客户端直接提示用法。
 
 ## 7. 更新与回滚
 

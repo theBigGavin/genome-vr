@@ -281,18 +281,19 @@ pub trait ModelProvider {
 
 #[derive(Debug, Error)]
 enum ModelError {
-    #[error("模型请求超时：{0}")]
-    Timeout(reqwest::Error),
+    #[error("模型请求超时：{url}\n{message}")]
+    Timeout { url: String, message: String },
 
-    #[error("无法连接模型服务：{0}")]
-    Connect(reqwest::Error),
+    #[error("无法连接模型服务：{url}\n{message}")]
+    Connect { url: String, message: String },
 
-    #[error("模型请求传输失败：{0}")]
-    Transport(reqwest::Error),
+    #[error("模型请求传输失败：{url}\n{message}")]
+    Transport { url: String, message: String },
 
-    #[error("模型服务返回 HTTP {status}：{body}")]
+    #[error("模型服务返回 HTTP {status}：{url}\n{body}")]
     Http {
         status: StatusCode,
+        url: String,
         body: String,
         retry_after: Option<Duration>,
     },
@@ -307,7 +308,7 @@ enum ModelError {
 impl ModelError {
     fn is_retryable(&self) -> bool {
         match self {
-            Self::Timeout(_) | Self::Connect(_) | Self::Transport(_) => true,
+            Self::Timeout { .. } | Self::Connect { .. } | Self::Transport { .. } => true,
             Self::Http { status, .. } => {
                 matches!(status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504)
             }
@@ -610,12 +611,12 @@ async fn chat(
 
     let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
     let response = client
-        .post(url)
+        .post(url.clone())
         .bearer_auth(api_key)
         .json(&request)
         .send()
         .await
-        .map_err(classify_request_error)?;
+        .map_err(|error| classify_request_error(error, url.clone()))?;
 
     let status = response.status();
     debug!(
@@ -627,18 +628,25 @@ async fn chat(
 
     if !status.is_success() {
         let retry_after = parse_retry_after(response.headers());
-        let text = response.text().await.map_err(ModelError::Transport)?;
-        let body = text.chars().take(2_000).collect();
+        let text = response
+            .text()
+            .await
+            .map_err(|error| ModelError::Transport {
+                url: url.clone(),
+                message: request_error_message(error),
+            })?;
+        let body = sanitize_model_response(&text, api_key);
 
         return Err(ModelError::Http {
             status,
+            url: url.clone(),
             body,
             retry_after,
         });
     }
 
     let (reply, usage) = if stream {
-        parse_stream(response, on_event).await?
+        parse_stream(response, on_event, &url).await?
     } else {
         let response: ChatResponse = response.json().await.map_err(ModelError::Decode)?;
         let ChatResponse { choices, usage } = response;
@@ -711,6 +719,7 @@ struct ToolCallBuilder {
 async fn parse_stream(
     response: reqwest::Response,
     on_event: &mut dyn FnMut(StreamEvent),
+    url: &str,
 ) -> Result<(AssistantMessage, Option<TokenUsage>), ModelError> {
     let mut stream = response.bytes_stream();
     let mut buffer = Vec::new();
@@ -722,7 +731,10 @@ async fn parse_stream(
     let mut finish_reason = None;
 
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(ModelError::Transport)?;
+        let chunk = chunk.map_err(|error| ModelError::Transport {
+            url: url.to_owned(),
+            message: request_error_message(error),
+        })?;
         buffer.extend_from_slice(&chunk);
 
         while let Some(newline) = buffer.iter().position(|byte| *byte == b'\n') {
@@ -924,13 +936,37 @@ fn validate_reply(reply: &AssistantMessage) -> Result<(), ModelError> {
     Ok(())
 }
 
-fn classify_request_error(error: reqwest::Error) -> ModelError {
+fn classify_request_error(error: reqwest::Error, url: String) -> ModelError {
     if error.is_timeout() {
-        ModelError::Timeout(error)
+        let message = request_error_message(error);
+        ModelError::Timeout { url, message }
     } else if error.is_connect() {
-        ModelError::Connect(error)
+        let message = request_error_message(error);
+        ModelError::Connect { url, message }
     } else {
-        ModelError::Transport(error)
+        let message = request_error_message(error);
+        ModelError::Transport { url, message }
+    }
+}
+
+fn request_error_message(error: reqwest::Error) -> String {
+    format!("{:#}", anyhow::Error::new(error))
+}
+
+fn sanitize_model_response(body: &str, api_key: &str) -> String {
+    let redacted = if api_key.is_empty() {
+        body.to_owned()
+    } else {
+        body.replace(api_key, "[REDACTED]")
+    };
+    const MAX_CHARS: usize = 4_000;
+    if redacted.chars().count() > MAX_CHARS {
+        format!(
+            "{}……<响应体已截断>",
+            redacted.chars().take(MAX_CHARS).collect::<String>()
+        )
+    } else {
+        redacted
     }
 }
 
@@ -1079,9 +1115,25 @@ mod tests {
     }
 
     #[test]
+    fn model_response_diagnostics_redact_keys_and_keep_the_url() {
+        let error = ModelError::Http {
+            status: StatusCode::BAD_GATEWAY,
+            url: "http://192.168.1.20/v1/chat/completions".to_owned(),
+            body: sanitize_model_response("gateway failed: test-key", "test-key"),
+            retry_after: None,
+        };
+        let message = error.to_string();
+        assert!(message.contains("502 Bad Gateway"));
+        assert!(message.contains("http://192.168.1.20/v1/chat/completions"));
+        assert!(message.contains("[REDACTED]"));
+        assert!(!message.contains("test-key"));
+    }
+
+    #[test]
     fn permanent_http_errors_are_not_retryable() {
         let error = ModelError::Http {
             status: StatusCode::UNAUTHORIZED,
+            url: "https://example.invalid/chat/completions".to_owned(),
             body: "invalid key".to_owned(),
             retry_after: None,
         };

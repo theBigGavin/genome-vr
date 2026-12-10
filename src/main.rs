@@ -26,7 +26,7 @@ use genome_vr::{
 
 use std::{
     fs,
-    io::{self, Write},
+    io::{self, IsTerminal, Write},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -158,9 +158,7 @@ async fn main() -> anyhow::Result<()> {
         }
     } else if !paths.is_development() && daemon_request(&paths, DaemonRequest::Health).await.is_ok()
     {
-        bail!(
-            "Genome 服务正在运行，请使用 genome-vr chat 或先停止服务，避免两个宿主同时写入同一数据目录"
-        );
+        return run_service_client(&paths).await;
     }
     paths.ensure_directories()?;
     let log_directory = paths.log_dir();
@@ -610,6 +608,72 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+async fn run_service_client(paths: &AppPaths) -> anyhow::Result<()> {
+    if !io::stdin().is_terminal() {
+        bail!("Genome 服务正在运行；非交互环境请使用 genome-vr chat <文本>");
+    }
+    println!("已连接 Genome 服务。输入内容对话，/help 查看客户端命令，/exit 退出。");
+    let stdin = io::stdin();
+    loop {
+        print!("你> ");
+        io::stdout().flush().context("无法显示输入提示")?;
+        let mut line = String::new();
+        if stdin.read_line(&mut line).context("读取用户输入失败")? == 0 {
+            break;
+        }
+        let text = line.trim();
+        if text.is_empty() {
+            continue;
+        }
+        if matches!(text, "/exit" | "/quit") {
+            break;
+        }
+        if text == "/help" {
+            println!(
+                "/status 查看服务状态；/approvals 查看审批；/approve <id> <yes|no> 审批；/exit 退出"
+            );
+            continue;
+        }
+        let request = if text == "/status" {
+            DaemonRequest::Status
+        } else if text == "/approvals" {
+            DaemonRequest::Approvals
+        } else if let Some(arguments) = text.strip_prefix("/approve ") {
+            let mut parts = arguments.split_whitespace();
+            let id = parts.next().context("用法：/approve <id> <yes|no>")?;
+            let approved = match parts.next() {
+                Some("yes" | "true" | "approve") => true,
+                Some("no" | "false" | "deny") => false,
+                _ => bail!("用法：/approve <id> <yes|no>"),
+            };
+            if parts.next().is_some() {
+                bail!("用法：/approve <id> <yes|no>");
+            }
+            DaemonRequest::Approve {
+                id: id.to_owned(),
+                approved,
+            }
+        } else {
+            DaemonRequest::Prompt {
+                text: text.to_owned(),
+            }
+        };
+        match daemon_request(paths, request).await {
+            Ok(response) => {
+                if response.data.is_array() {
+                    println!("{}", serde_json::to_string_pretty(&response.data)?);
+                } else {
+                    println!("{}", response.message);
+                }
+            }
+            Err(error) => {
+                return Err(error).context("Genome 服务连接已断开");
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn handle_lifecycle_command() -> anyhow::Result<bool> {
     let arguments = std::env::args().skip(1).collect::<Vec<_>>();
     let Some(command) = arguments.first().map(String::as_str) else {
@@ -699,6 +763,9 @@ async fn handle_lifecycle_command() -> anyhow::Result<bool> {
         }
         "chat" => {
             let text = arguments[1..].join(" ");
+            if text.trim().is_empty() {
+                bail!("用法：genome-vr chat <文本>");
+            }
             let response = daemon_request(&paths, DaemonRequest::Prompt { text }).await?;
             println!("{}", response.message);
             if !response.ok {

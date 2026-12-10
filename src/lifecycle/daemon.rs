@@ -246,65 +246,77 @@ async fn handle_connection(
     reader.read_line(&mut line).await?;
     let request: DaemonRequest = serde_json::from_str(&line).context("无效的服务请求")?;
     let mut stop_after_response = false;
-    let response = match request {
-        DaemonRequest::Health => DaemonResponse {
-            ok: true,
-            message: format!(
-                "Genome 服务健康 · v{} · pid {}",
-                env!("CARGO_PKG_VERSION"),
-                std::process::id()
-            ),
-            data: serde_json::json!({
-                "version": env!("CARGO_PKG_VERSION"),
-                "pid": std::process::id(),
-            }),
-        },
-        DaemonRequest::Status => {
-            let state = state.lock().await;
-            let lanes = state.orchestrator.store().list_lanes()?;
-            let pending = state.orchestrator.store().pending_proposals()?.len();
-            DaemonResponse {
+    let result: anyhow::Result<DaemonResponse> = async {
+        let response = match request {
+            DaemonRequest::Health => DaemonResponse {
                 ok: true,
                 message: format!(
-                    "Genome 服务运行中 · {} 个 Lane · {pending} 个待确认提案",
-                    lanes.len()
+                    "Genome 服务健康 · v{} · pid {}",
+                    env!("CARGO_PKG_VERSION"),
+                    std::process::id()
                 ),
                 data: serde_json::json!({
                     "version": env!("CARGO_PKG_VERSION"),
                     "pid": std::process::id(),
-                    "lanes": lanes.len(),
-                    "pending_proposals": pending,
-                    "pending_approvals": approvals.list(),
                 }),
-            }
-        }
-        DaemonRequest::Approvals => DaemonResponse {
-            ok: true,
-            message: "待审批请求".to_owned(),
-            data: serde_json::to_value(approvals.list())?,
-        },
-        DaemonRequest::Approve { id, approved } => {
-            let resolved = approvals.resolve(&id, approved);
-            DaemonResponse {
-                ok: resolved,
-                message: if resolved {
-                    "审批已提交"
-                } else {
-                    "审批不存在或已处理"
+            },
+            DaemonRequest::Status => {
+                let state = state.lock().await;
+                let lanes = state.orchestrator.store().list_lanes()?;
+                let pending = state.orchestrator.store().pending_proposals()?.len();
+                DaemonResponse {
+                    ok: true,
+                    message: format!(
+                        "Genome 服务运行中 · {} 个 Lane · {pending} 个待确认提案",
+                        lanes.len()
+                    ),
+                    data: serde_json::json!({
+                        "version": env!("CARGO_PKG_VERSION"),
+                        "pid": std::process::id(),
+                        "lanes": lanes.len(),
+                        "pending_proposals": pending,
+                        "pending_approvals": approvals.list(),
+                    }),
                 }
-                .to_owned(),
-                data: serde_json::Value::Null,
             }
-        }
-        DaemonRequest::Prompt { text } => prompt(&state, &text).await?,
-        DaemonRequest::Stop => {
-            stop_after_response = true;
-            DaemonResponse {
+            DaemonRequest::Approvals => DaemonResponse {
                 ok: true,
-                message: "Genome 服务正在停止".to_owned(),
-                data: serde_json::Value::Null,
+                message: "待审批请求".to_owned(),
+                data: serde_json::to_value(approvals.list())?,
+            },
+            DaemonRequest::Approve { id, approved } => {
+                let resolved = approvals.resolve(&id, approved);
+                DaemonResponse {
+                    ok: resolved,
+                    message: if resolved {
+                        "审批已提交"
+                    } else {
+                        "审批不存在或已处理"
+                    }
+                    .to_owned(),
+                    data: serde_json::Value::Null,
+                }
             }
-        }
+            DaemonRequest::Prompt { text } => prompt(&state, &text).await?,
+            DaemonRequest::Stop => {
+                stop_after_response = true;
+                DaemonResponse {
+                    ok: true,
+                    message: "Genome 服务正在停止".to_owned(),
+                    data: serde_json::Value::Null,
+                }
+            }
+        };
+        Ok(response)
+    }
+    .await;
+    let response = match result {
+        Ok(response) => response,
+        Err(error) => DaemonResponse {
+            ok: false,
+            message: format!("{error:#}"),
+            data: serde_json::Value::Null,
+        },
     };
     let body = serde_json::to_string(&response)?;
     writer.write_all(body.as_bytes()).await?;
