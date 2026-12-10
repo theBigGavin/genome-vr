@@ -267,6 +267,10 @@ pub fn set_private_permissions(_path: &Path) -> anyhow::Result<()> {
 pub enum DaemonRequest {
     Health,
     Status,
+    Sessions,
+    NewSession,
+    UseSession { id: String },
+    History,
     Prompt { text: String },
     Approvals,
     Approve { id: String, approved: bool },
@@ -302,7 +306,9 @@ pub async fn daemon_request(
     tokio::time::timeout(response_timeout, reader.read_line(&mut response))
         .await
         .context("等待 Genome 服务响应超时")??;
-    let response: DaemonResponse = serde_json::from_str(&response).context("无法解析服务响应")?;
+    let response: DaemonResponse = serde_json::from_str(&response).context(
+        "无法解析服务响应；客户端与服务版本可能不兼容，请执行 genome-vr service restart 后重试",
+    )?;
     Ok(response)
 }
 

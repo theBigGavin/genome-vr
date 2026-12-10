@@ -613,14 +613,16 @@ async fn run_service_client(paths: &AppPaths) -> anyhow::Result<()> {
         bail!("Genome 服务正在运行；非交互环境请使用 genome-vr chat <文本>");
     }
     println!("已连接 Genome 服务。输入内容对话，/help 查看客户端命令，/exit 退出。");
-    let stdin = io::stdin();
+    let mut editor = rustyline::DefaultEditor::new().context("无法初始化命令行编辑器")?;
+    let history_path = paths.agent_dir().join("input_history.txt");
+    let _ = editor.load_history(&history_path);
     loop {
-        print!("你> ");
-        io::stdout().flush().context("无法显示输入提示")?;
-        let mut line = String::new();
-        if stdin.read_line(&mut line).context("读取用户输入失败")? == 0 {
-            break;
-        }
+        let line = match editor.readline("你> ") {
+            Ok(line) => line,
+            Err(rustyline::error::ReadlineError::Eof) => break,
+            Err(rustyline::error::ReadlineError::Interrupted) => continue,
+            Err(error) => return Err(error).context("读取用户输入失败"),
+        };
         let text = line.trim();
         if text.is_empty() {
             continue;
@@ -628,14 +630,28 @@ async fn run_service_client(paths: &AppPaths) -> anyhow::Result<()> {
         if matches!(text, "/exit" | "/quit") {
             break;
         }
+        let _ = editor.add_history_entry(text);
         if text == "/help" {
             println!(
-                "/status 查看服务状态；/approvals 查看审批；/approve <id> <yes|no> 审批；/exit 退出"
+                "/status 查看状态；/sessions 列出会话；/new 新建会话；/use <id> 切换；/history 查看历史；/approvals 查看审批；/approve <id> <yes|no>；/exit 退出"
             );
             continue;
         }
         let request = if text == "/status" {
             DaemonRequest::Status
+        } else if text == "/sessions" {
+            DaemonRequest::Sessions
+        } else if text == "/new" {
+            DaemonRequest::NewSession
+        } else if text == "/history" {
+            DaemonRequest::History
+        } else if let Some(id) = text.strip_prefix("/use ") {
+            if id.trim().is_empty() {
+                bail!("用法：/use <会话 ID>");
+            }
+            DaemonRequest::UseSession {
+                id: id.trim().to_owned(),
+            }
         } else if text == "/approvals" {
             DaemonRequest::Approvals
         } else if let Some(arguments) = text.strip_prefix("/approve ") {
@@ -653,6 +669,8 @@ async fn run_service_client(paths: &AppPaths) -> anyhow::Result<()> {
                 id: id.to_owned(),
                 approved,
             }
+        } else if text.starts_with('/') {
+            bail!("未知客户端命令：{text}；输入 /help 查看可用命令");
         } else {
             DaemonRequest::Prompt {
                 text: text.to_owned(),
@@ -671,6 +689,7 @@ async fn run_service_client(paths: &AppPaths) -> anyhow::Result<()> {
             }
         }
     }
+    let _ = editor.save_history(&history_path);
     Ok(())
 }
 

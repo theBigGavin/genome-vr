@@ -7,6 +7,7 @@ use std::{
 };
 
 use anyhow::{Context, bail};
+use chrono::Utc;
 use serde::Serialize;
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -23,6 +24,7 @@ use crate::{
     orchestrator::Orchestrator,
     session::Session,
     tool::{CommandApprover, McpApprover, WriteApprover},
+    work::WorkStore,
 };
 
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(600);
@@ -297,6 +299,44 @@ async fn handle_connection(
                     data: serde_json::Value::Null,
                 }
             }
+            DaemonRequest::Sessions => {
+                let state = state.lock().await;
+                let current = session_id(&state.session);
+                let sessions = list_sessions(&state.session)?;
+                DaemonResponse {
+                    ok: true,
+                    message: sessions.join("\n"),
+                    data: serde_json::json!({ "current": current, "sessions": sessions }),
+                }
+            }
+            DaemonRequest::NewSession => {
+                let mut state = state.lock().await;
+                let session = create_session(&state.session)?;
+                let id = activate_session(&mut state, session)?;
+                DaemonResponse {
+                    ok: true,
+                    message: format!("已创建并切换到会话：{id}"),
+                    data: serde_json::json!({ "id": id }),
+                }
+            }
+            DaemonRequest::UseSession { id } => {
+                let mut state = state.lock().await;
+                let session = open_session(&state.session, &id)?;
+                let id = activate_session(&mut state, session)?;
+                DaemonResponse {
+                    ok: true,
+                    message: format!("已切换到会话：{id}"),
+                    data: serde_json::json!({ "id": id }),
+                }
+            }
+            DaemonRequest::History => {
+                let state = state.lock().await;
+                DaemonResponse {
+                    ok: true,
+                    message: session_history(&state.session),
+                    data: serde_json::Value::Null,
+                }
+            }
             DaemonRequest::Prompt { text } => prompt(&state, &text).await?,
             DaemonRequest::Stop => {
                 stop_after_response = true;
@@ -326,6 +366,104 @@ async fn handle_connection(
         stop.notify_one();
     }
     Ok(())
+}
+
+fn session_id(session: &Session) -> String {
+    session
+        .path()
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn session_path(current: &Session, id: &str) -> anyhow::Result<PathBuf> {
+    if id.is_empty()
+        || !id
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'))
+    {
+        bail!("会话 ID 只能包含 ASCII 字母、数字、- 和 _");
+    }
+    let directory = current.path().parent().context("Session 缺少目录")?;
+    Ok(directory.join(format!("{id}.jsonl")))
+}
+
+fn create_session(current: &Session) -> anyhow::Result<Session> {
+    let id = format!(
+        "{}-{}",
+        Utc::now().format("%Y%m%dT%H%M%S%9fZ"),
+        std::process::id()
+    );
+    Session::load_or_create(
+        &session_path(current, &id)?,
+        crate::role::main_agent::SESSION_PROMPT,
+    )
+}
+
+fn open_session(current: &Session, id: &str) -> anyhow::Result<Session> {
+    let path = session_path(current, id)?;
+    if !path.is_file() {
+        bail!("会话不存在：{id}");
+    }
+    Session::load_or_create(&path, crate::role::main_agent::SESSION_PROMPT)
+}
+
+fn work_db_path(session: &Session) -> anyhow::Result<PathBuf> {
+    let sessions = session.path().parent().context("Session 缺少目录")?;
+    let root = sessions.parent().context("Session 缺少数据根目录")?;
+    Ok(root
+        .join(".agent")
+        .join(session_id(session))
+        .join("work.db"))
+}
+
+fn activate_session(state: &mut DaemonState, session: Session) -> anyhow::Result<String> {
+    let mut store = WorkStore::open(&work_db_path(&session)?)?;
+    let recovery = store.recover_interrupted_work(Utc::now())?;
+    tracing::info!(?recovery, "Session 切换中断恢复检查完成");
+    let id = session_id(&session);
+    state.orchestrator.replace_store(store);
+    state.session = session;
+    Ok(id)
+}
+
+fn list_sessions(current: &Session) -> anyhow::Result<Vec<String>> {
+    let current_id = session_id(current);
+    let directory = current.path().parent().context("Session 缺少目录")?;
+    let mut sessions = Vec::new();
+    for entry in fs::read_dir(directory)? {
+        let path = entry?.path();
+        if path.extension().and_then(|value| value.to_str()) != Some("jsonl") {
+            continue;
+        }
+        let Some(id) = path.file_stem().and_then(|value| value.to_str()) else {
+            continue;
+        };
+        sessions.push(if id == current_id {
+            format!("* {id}")
+        } else {
+            format!("  {id}")
+        });
+    }
+    sessions.sort();
+    Ok(sessions)
+}
+
+fn session_history(session: &Session) -> String {
+    let messages = session.messages();
+    let start = messages.len().saturating_sub(20);
+    messages[start..]
+        .iter()
+        .map(|message| {
+            format!(
+                "{}：{}",
+                message.role,
+                message.content.as_deref().unwrap_or_default()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }
 
 async fn prompt(

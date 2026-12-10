@@ -131,6 +131,22 @@ async fn daemon_health_status_and_stop_work_through_the_real_socket() -> anyhow:
     .await?;
     assert!(!empty.ok);
     assert!(empty.message.contains("输入不能为空"));
+    let sessions = daemon_request(&fixture.paths, DaemonRequest::Sessions).await?;
+    assert!(sessions.message.contains("default"));
+    let created = daemon_request(&fixture.paths, DaemonRequest::NewSession).await?;
+    assert!(created.ok);
+    let new_id = created.data["id"].as_str().unwrap().to_owned();
+    assert_ne!(new_id, "default");
+    let history = daemon_request(&fixture.paths, DaemonRequest::History).await?;
+    assert!(!history.message.is_empty());
+    let restored = daemon_request(
+        &fixture.paths,
+        DaemonRequest::UseSession {
+            id: "default".to_owned(),
+        },
+    )
+    .await?;
+    assert!(restored.ok);
     let stop = daemon_request(&fixture.paths, DaemonRequest::Stop).await?;
     assert!(stop.ok);
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
