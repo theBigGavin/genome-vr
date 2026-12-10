@@ -1529,12 +1529,33 @@ async fn invalid_structured_plan_is_not_silently_downgraded() -> anyhow::Result<
     let provider = ScriptedProvider::from_text(vec![
         r#"{"action":"new","objective":"不能静默降级"}"#,
         "not-json",
+        "still-not-json",
     ]);
     let mut orchestrator = Orchestrator::new(provider, store).with_vertical_slicing(true);
     let error = orchestrator.handle("生成无效规划").await.unwrap_err();
     assert!(format!("{error:#}").contains("结构化规划"));
     assert!(orchestrator.pending_proposal()?.is_none());
     assert!(orchestrator.store.list_lanes()?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn invalid_structured_plan_is_repaired_once() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = WorkStore::open(&directory.path().join("work.db"))?;
+    let provider = ScriptedProvider::from_text(vec![
+        r#"{"action":"new","objective":"修复被截断的规划"}"#,
+        "not-json",
+        r#"{"task_class":"code_change","summary":"紧凑规划","facts":[],"unknowns":[],"capability_gaps":[],"alternatives":[],"selected_approach":"交付闭环","slices":[{"id":"slice-1","title":"最小闭环","value":"可验证行为","execution_input":"实现闭环","acceptance_criteria":["行为验证"],"test_seam":null,"dependencies":[],"lane_type":"default"}],"risks":[],"budget":"一次修复"}"#,
+        "闭环已实现",
+    ]);
+    let mut orchestrator = Orchestrator::new(provider, store).with_vertical_slicing(true);
+    let proposal = orchestrator.handle("修复被截断的规划").await?;
+    assert!(proposal.answer.contains("紧凑规划"));
+    let result = orchestrator
+        .resolve_pending_proposal(true, &mut |_| {})
+        .await?;
+    assert!(result.answer.contains("闭环已实现"));
     Ok(())
 }
 

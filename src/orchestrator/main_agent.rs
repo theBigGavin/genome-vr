@@ -250,9 +250,33 @@ impl<P: ModelProvider> Orchestrator<P> {
             },
         )
         .await?;
-        let json = extract_json_object(answer.trim()).unwrap_or(answer.trim());
-        let plan: TaskPlan = serde_json::from_str(json).context("结构化规划不是有效 JSON")?;
-        plan.validate()?;
+        let parse = |raw: &str| {
+            let json = extract_json_object(raw.trim()).unwrap_or(raw.trim());
+            let plan: TaskPlan = serde_json::from_str(json).context("结构化规划不是有效 JSON")?;
+            plan.validate()?;
+            Ok::<TaskPlan, anyhow::Error>(plan)
+        };
+        let plan = match parse(&answer) {
+            Ok(plan) => plan,
+            Err(first_error) => {
+                warn!(error = %format!("{first_error:#}"), "结构化规划无效，进行一次紧凑 JSON 修复");
+                messages.push(Message::text("assistant", answer));
+                messages.push(Message::text(
+                    "user",
+                    "上次输出无法解析或被截断。只返回一个完整、紧凑的 TaskPlan JSON，不要 Markdown、解释或代码块；总长度不超过 3000 字符，facts/unknowns/capability_gaps/risks 各不超过 3 条，备选方案不超过 2 个，切片不超过 4 个，每条文字保持简短。".to_owned(),
+                ));
+                let reply = self
+                    .provider
+                    .complete_streaming(&messages, &[], &mut |event| {
+                        if !matches!(&event, StreamEvent::Text(_) | StreamEvent::Finished) {
+                            on_event(event);
+                        }
+                    })
+                    .await?;
+                let repaired = reply.content.context("规划修复没有返回文本")?;
+                parse(&repaired).context("结构化规划修复后仍不是有效 JSON")?
+            }
+        };
         Ok(plan)
     }
 

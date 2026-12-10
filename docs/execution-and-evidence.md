@@ -105,6 +105,6 @@ Worker 使用工具后，主 Agent 根据用户目标、Worker 回答、工作�
 
 新垂直切片任务在确认前生成 `TaskPlan`，不是把 objective 固定复述给用户。规划包含事实、未决问题、能力缺口、备选方案、选定路径、切片、风险和有界预算。事实只能来自真实项目文件、工具输出或宿主能力清单；缺失能力必须显式列出，不能为了完整外观补写。
 
-规划原始 JSON 是 `AssistantAnalysis` 类型的 Discussion 笔记，参与 ProposalTarget 的版本与内容哈希。执行使用最新确认笔记中的切片，避免重复规划；无效规划 JSON 明确失败，不静默退化为单切片。只有旧提案缺少该笔记时才使用兼容的一次性规划器。
+规划原始 JSON 是 `AssistantAnalysis` 类型的 Discussion 笔记，参与 ProposalTarget 的版本与内容哈希。执行使用最新确认笔记中的切片，避免重复规划；无效或截断的规划 JSON 最多进行一次紧凑修复，修复后仍无效则明确失败，不静默退化为单切片。只有旧提案缺少该笔记时才使用兼容的一次性规划器。
 
 规划只允许 `read_file`、`list_dir`、`search_text` 和 `probe_capability`。后者只查询 PATH，不启动程序。写工具、命令执行和未知副作用的 MCP 均不进入规划权限边界。
