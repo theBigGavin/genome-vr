@@ -199,7 +199,7 @@ cargo test --locked --test lifecycle_e2e -- --test-threads=1
 scripts/package_release.sh v0.1.7
 ```
 
-`tests/lifecycle_e2e.rs` 使用真实二进制和临时目录验证服务 Socket、SSE 流式模型事件、会话命令、launchd plist、正常更新、手动回滚和损坏包自动恢复，不访问真实模型。launchd 测试通过隔离目录与虚假 `launchctl` 验证命令和文件，不操作用户真实服务。
+`tests/lifecycle_e2e.rs` 使用真实二进制和临时目录验证服务 Socket、SSE 流式模型事件、会话命令、客户端断开后后台续跑、跨 Session 结果写回、无 Lane 失败留痕、launchd plist、正常更新、手动回滚和损坏包自动恢复，不访问真实模型。启动恢复还覆盖 accepted 提案尚未形成 Lane 的反例。launchd 测试通过隔离目录与虚假 `launchctl` 验证命令和文件，不操作用户真实服务。
 
 本地 Release 包安装与更新方法见[安装、服务与更新](installation.md)。修改包结构时必须同步打包脚本、安装器、更新器、端到端测试和安装文档。
 

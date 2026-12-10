@@ -31,7 +31,7 @@ genome service status
 genome chat "你好"
 ```
 
-需要后台执行时，服务与前台使用同一 Orchestrator 和 WorkStore；工具审批通过 `genome approvals` 和 `genome approve` 完成，不会默认批准。更新与回滚使用 `genome update`、`genome update --rollback`。完整安装、目录、服务和安全边界见[安装、服务与更新](docs/installation.md)。
+需要后台执行时，服务与前台使用同一 Orchestrator 和 WorkStore；附着服务期间退出 TUI 不会取消后台任务，完成或失败结果会写回发起任务的 Session。工具审批通过 `genome approvals` 和 `genome approve` 完成，不会默认批准。更新与回滚使用 `genome update`、`genome update --rollback`。完整安装、目录、服务和安全边界见[安装、服务与更新](docs/installation.md)。
 
 ### 源码开发
 

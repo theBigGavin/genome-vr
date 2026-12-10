@@ -247,6 +247,214 @@ async fn stream_prompt_emits_model_text_and_finished_events() -> anyhow::Result<
     Ok(())
 }
 
+#[tokio::test]
+async fn background_lane_survives_client_disconnect_and_persists_result() -> anyhow::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let (execution_started, mut execution_notification) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        for index in 0..3 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0_u8; 4096];
+            let _ = socket.read(&mut request).await.unwrap();
+            if index == 2 {
+                let _ = execution_started.send(());
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            let content = match index {
+                0 => "{\\\"action\\\":\\\"new\\\",\\\"objective\\\":\\\"断开后续跑\\\"}",
+                1 => "{\\\"decision\\\":\\\"confirm\\\"}",
+                _ => "background done",
+            };
+            let body = format!(
+                "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{content}\"}},\"finish_reason\":null}}]}}\n\ndata: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n"
+            );
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        }
+    });
+    let fixture = Fixture::new()?;
+    let advance = fs::read_to_string(fixture.paths.advance_config())?
+        .replace("vertical_slicing = true", "vertical_slicing = false");
+    fs::write(fixture.paths.advance_config(), advance)?;
+    let mut settings = genome_vr::lifecycle::config_wizard::ModelSettings::current(&fixture.paths);
+    settings.base_url = format!("http://{address}/v1");
+    genome_vr::lifecycle::config_wizard::write_model_settings(&fixture.paths, &settings)?;
+    let child = Command::new(fixture.prefix.join("bin/genomed"))
+        .env("GENOME_HOME", fixture.paths.root())
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let _child = ChildGuard(Some(child));
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if daemon_request(&fixture.paths, DaemonRequest::Health)
+            .await
+            .is_ok()
+        {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "服务启动超时");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let proposal = daemon_request(
+        &fixture.paths,
+        DaemonRequest::Prompt {
+            text: "实现后台断连续跑测试".to_owned(),
+        },
+    )
+    .await?;
+    assert!(proposal.ok, "{}", proposal.message);
+    let confirmation = DaemonEventReader::connect(
+        &fixture.paths,
+        DaemonRequest::StreamPrompt {
+            text: "确认".to_owned(),
+        },
+    )
+    .await?;
+    drop(confirmation);
+
+    tokio::time::timeout(Duration::from_secs(10), execution_notification.recv())
+        .await
+        .expect("客户端断开后后台 Lane 未请求模型")
+        .expect("后台模型请求通道提前关闭");
+    let switched = daemon_request(&fixture.paths, DaemonRequest::NewSession).await?;
+    assert!(switched.ok, "{}", switched.message);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let session_path = fixture.paths.sessions_dir().join("default.jsonl");
+    loop {
+        let work =
+            genome_vr::work::WorkStore::open(&fixture.paths.agent_dir().join("default/work.db"))?;
+        let persisted = fs::read_to_string(&session_path)?.contains("background done");
+        if work.execution_report_count()? == 1 && persisted {
+            assert_eq!(work.list_lanes()?.len(), 1);
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "后台结果未持久化：lanes={} reports={} session={}",
+            work.list_lanes()?.len(),
+            work.execution_report_count()?,
+            fs::read_to_string(&session_path)?
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn background_failure_is_reported_and_persisted_without_a_lane() -> anyhow::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let (execution_started, mut execution_notification) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        for index in 0..5 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0_u8; 4096];
+            let _ = socket.read(&mut request).await.unwrap();
+            let response = if index < 2 {
+                let content = if index == 0 {
+                    "{\\\"action\\\":\\\"new\\\",\\\"objective\\\":\\\"失败通知测试\\\"}"
+                } else {
+                    "{\\\"decision\\\":\\\"confirm\\\"}"
+                };
+                let body = format!(
+                    "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{content}\"}},\"finish_reason\":null}}]}}\n\ndata: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n"
+                );
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+            } else {
+                if index == 2 {
+                    let _ = execution_started.send(());
+                }
+                let body = "forced model failure";
+                format!(
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+            };
+            socket.write_all(response.as_bytes()).await.unwrap();
+        }
+    });
+    let fixture = Fixture::new()?;
+    let mut settings = genome_vr::lifecycle::config_wizard::ModelSettings::current(&fixture.paths);
+    settings.base_url = format!("http://{address}/v1");
+    genome_vr::lifecycle::config_wizard::write_model_settings(&fixture.paths, &settings)?;
+    let child = Command::new(fixture.prefix.join("bin/genomed"))
+        .env("GENOME_HOME", fixture.paths.root())
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let _child = ChildGuard(Some(child));
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if daemon_request(&fixture.paths, DaemonRequest::Health)
+            .await
+            .is_ok()
+        {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "服务启动超时");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let proposal = daemon_request(
+        &fixture.paths,
+        DaemonRequest::Prompt {
+            text: "触发后台失败通知".to_owned(),
+        },
+    )
+    .await?;
+    assert!(proposal.ok, "{}", proposal.message);
+    let confirmation = DaemonEventReader::connect(
+        &fixture.paths,
+        DaemonRequest::StreamPrompt {
+            text: "确认".to_owned(),
+        },
+    )
+    .await?;
+    drop(confirmation);
+
+    tokio::time::timeout(Duration::from_secs(10), execution_notification.recv())
+        .await
+        .expect("客户端断开后后台任务未启动")
+        .expect("后台模型请求通道提前关闭");
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let session_path = fixture.paths.sessions_dir().join("default.jsonl");
+    loop {
+        let work =
+            genome_vr::work::WorkStore::open(&fixture.paths.agent_dir().join("default/work.db"))?;
+        let persisted = fs::read_to_string(&session_path)?.contains("后台任务失败");
+        if work.execution_report_count()? == 1 && persisted {
+            assert!(work.list_lanes()?.is_empty());
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "后台失败未持久化：reports={} session={}",
+            work.execution_report_count()?,
+            fs::read_to_string(&session_path)?
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Ok(())
+}
+
 #[test]
 fn update_rollback_and_failed_update_recovery_preserve_user_data() -> anyhow::Result<()> {
     let fixture = Fixture::new()?;

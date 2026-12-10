@@ -225,8 +225,15 @@ async fn run_inner(runtime: DaemonRuntime) -> anyhow::Result<()> {
         max_tool_calls: runtime.max_tool_calls,
     }));
     let mut background_events = runtime.background_events;
+    let background_state = Arc::clone(&state);
     tokio::task::spawn_local(async move {
         while let Some(event) = background_events.recv().await {
+            if matches!(event, BackgroundEvent::Finished(_)) {
+                let mut state = background_state.lock().await;
+                if let Err(error) = handle_background(&mut state, event.clone()) {
+                    tracing::warn!(error = %format!("{error:#}"), "后台结果写入会话失败");
+                }
+            }
             let _ = background_sender.send(event);
         }
     });
@@ -305,16 +312,22 @@ async fn handle_connection(
                     }
                     None => None,
                 };
+                let background_active = state
+                    .orchestrator
+                    .background_activity()
+                    .map(|activity| activity.load(std::sync::atomic::Ordering::SeqCst))
+                    .unwrap_or(0);
                 DaemonResponse {
                     ok: true,
                     message: format!(
-                        "Genome 服务运行中 · {} 个 Lane · {pending} 个待确认提案",
+                        "Genome 服务运行中 · {} 个 Lane · {background_active} 个后台 · {pending} 个待确认提案",
                         lanes.len()
                     ),
                     data: serde_json::json!({
                         "version": env!("CARGO_PKG_VERSION"),
                         "pid": std::process::id(),
                         "lanes": lanes.len(),
+                        "background_active": background_active,
                         "pending_proposals": pending,
                         "pending_approvals": approvals.list(),
                         "model": state.model,
@@ -450,18 +463,26 @@ async fn stream_prompt_events(
     };
     let task = run_prompt(state, text, &mut on_event);
     tokio::pin!(task);
+    let mut write_error = None;
     let result = loop {
         tokio::select! {
             result = &mut task => break result,
             event = receiver.recv() => {
-                if let Some(event) = event {
-                    write_stream_event(writer, event).await?;
+                if let Some(event) = event
+                    && write_error.is_none()
+                    && let Err(error) = write_stream_event(writer, event).await
+                {
+                    write_error = Some(error);
                 }
             }
         }
     };
     while let Ok(event) = receiver.try_recv() {
-        write_stream_event(writer, event).await?;
+        if write_error.is_none()
+            && let Err(error) = write_stream_event(writer, event).await
+        {
+            write_error = Some(error);
+        }
     }
     let response = match result {
         Ok(response) => response,
@@ -471,6 +492,9 @@ async fn stream_prompt_events(
             data: serde_json::Value::Null,
         },
     };
+    if let Some(error) = write_error {
+        return Err(error);
+    }
     write_stream_event(
         writer,
         crate::lifecycle::DaemonStreamEvent::Finished {
@@ -619,7 +643,6 @@ async fn run_prompt(
     let mut forward = move |event| {
         let _ = event_sender.send(event);
     };
-    let mut completed = Vec::new();
     let result = {
         let task = state
             .orchestrator
@@ -630,7 +653,7 @@ async fn run_prompt(
                 result = &mut task => break result,
                 event = background.recv() => {
                     match event {
-                        Ok(BackgroundEvent::Finished(result)) => completed.push(result),
+                        Ok(BackgroundEvent::Finished(_)) => {},
                         Ok(event) => on_event(crate::lifecycle::DaemonStreamEvent::Background(event)),
                         Err(_) => {}
                     }
@@ -668,9 +691,6 @@ async fn run_prompt(
             }
         }
     };
-    for result in completed {
-        handle_background(state, BackgroundEvent::Finished(result))?;
-    }
     Ok(response)
 }
 
@@ -682,16 +702,56 @@ fn handle_background(state: &mut DaemonState, event: BackgroundEvent) -> anyhow:
     else {
         return Ok(());
     };
-    if session_path.as_path() != state.orchestrator.store().path() {
-        return Ok(());
-    }
-    if let Ok(result) = result {
+    let message = match result {
+        Ok(result) => result.answer,
+        Err(error) => {
+            tracing::warn!(
+                session_path = %session_path.display(),
+                error = %error,
+                "后台任务执行失败"
+            );
+            format!("后台任务失败：{error}")
+        }
+    };
+    if session_path.as_path() == state.orchestrator.store().path() {
         let checkpoint = state.session.messages().len();
         state
             .session
             .messages_mut()
-            .push(Message::text("assistant", result.answer));
+            .push(Message::text("assistant", message));
         state.session.commit_or_rollback(checkpoint)?;
+        return Ok(());
     }
+
+    let path = session_file_for_work_db(&session_path)?;
+    if !path.is_file() {
+        bail!("后台任务对应的 Session 不存在：{}", path.display());
+    }
+    let mut session = Session::load_or_create(&path, crate::role::main_agent::SESSION_PROMPT)?;
+    let checkpoint = session.messages().len();
+    session
+        .messages_mut()
+        .push(Message::text("assistant", message));
+    session.commit_or_rollback(checkpoint)?;
     Ok(())
+}
+
+fn session_file_for_work_db(work_db: &Path) -> anyhow::Result<PathBuf> {
+    let lane_directory = work_db.parent().context("后台工作库缺少 Session 目录")?;
+    let id = lane_directory
+        .file_name()
+        .and_then(|value| value.to_str())
+        .context("后台工作库 Session ID 无效")?;
+    if id.is_empty()
+        || !id
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'))
+    {
+        bail!("后台工作库 Session ID 不安全");
+    }
+    let root = lane_directory
+        .parent()
+        .and_then(Path::parent)
+        .context("后台工作库缺少数据根目录")?;
+    Ok(root.join("sessions").join(format!("{id}.jsonl")))
 }

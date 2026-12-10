@@ -8,6 +8,7 @@ use std::{
     time::Instant,
 };
 
+use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
@@ -207,6 +208,7 @@ impl<P: ModelProvider + Clone + Send + 'static> BackgroundManager<P> {
     pub fn spawn(&self, proposal: ProposalRecord) -> anyhow::Result<OrchestratorResult> {
         let provider = self.provider.clone();
         let work_db = self.work_db.clone();
+        WorkStore::open(&work_db).context("无法打开后台工作库")?;
         let tools = Arc::clone(&self.tools);
         let limits = self.limits;
         let skills = self.skills.clone();
@@ -241,6 +243,7 @@ impl<P: ModelProvider + Clone + Send + 'static> BackgroundManager<P> {
                 runtime.block_on(async move {
                     let started = Instant::now();
                     let execution_id = proposal.id.clone();
+                    tracing::info!(execution_id, "后台任务开始执行");
                     let mut execution_events = Vec::new();
                     let result = async {
                         let store = WorkStore::open(&work_db)
@@ -280,6 +283,12 @@ impl<P: ModelProvider + Clone + Send + 'static> BackgroundManager<P> {
                             .map_err(|error| format!("后台 Lane 执行失败：{error:#}"))
                     }
                     .await;
+                    match &result {
+                        Ok(_) => tracing::info!(execution_id, "后台任务执行完成"),
+                        Err(error) => {
+                            tracing::warn!(execution_id, error = %error, "后台任务执行失败")
+                        }
+                    }
 
                     let lane_id = result
                         .as_ref()
@@ -314,7 +323,7 @@ impl<P: ModelProvider + Clone + Send + 'static> BackgroundManager<P> {
 
         Ok(OrchestratorResult {
             answer: format!(
-                "已创建后台执行任务 {proposal_id}。你可以继续聊天；完成后会在这里通知你。"
+                "后台执行任务 {proposal_id} 已受理。你可以继续聊天；完成后会在这里通知你。"
             ),
             lane_id: None,
         })

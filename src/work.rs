@@ -1983,6 +1983,34 @@ mod tests {
     }
 
     #[test]
+    fn startup_recovery_reopens_accepted_proposal_without_lane() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut store = WorkStore::open(&directory.path().join("work.db"))?;
+        let discussion = store.create_discussion("尚未形成 Lane 的后台任务")?;
+        let proposal = store.create_proposal(
+            &discussion.id,
+            crate::discussion::ProposalAction::NewLane,
+            None,
+            "unspecified",
+            None,
+        )?;
+        store.confirm_proposal(&proposal.id, &proposal.content_hash)?;
+
+        let recovery = store.recover_interrupted_work(Utc::now())?;
+        assert_eq!(recovery.reopened_proposals, 1);
+        assert!(store.list_lanes()?.is_empty());
+        let pending = store.pending_proposals()?;
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id, proposal.id);
+        assert!(matches!(
+            pending[0].action,
+            crate::discussion::ProposalAction::NewLane
+        ));
+        assert!(pending[0].target_lane_id.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn lane_lease_excludes_another_connection_until_release_or_expiry() -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("work.db");
