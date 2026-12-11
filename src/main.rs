@@ -17,8 +17,8 @@ use genome_vr::{
     session::Session,
     skill::SkillRegistry,
     tool::{
-        BuiltinToolProvider, CommandApprover, McpApprover, McpToolProvider, ToolRegistry,
-        WriteApprover,
+        BuiltinToolProvider, CommandApprover, McpApprover, McpToolProvider, RunRunbookTool, Tool,
+        ToolRegistry, WriteApprover,
     },
     tui::{Tui, TuiControl, TuiHandle, TuiInput, log_writer},
     work::WorkStore,
@@ -867,7 +867,7 @@ async fn handle_lifecycle_command() -> anyhow::Result<bool> {
                  genome-vr approvals         列出服务待审批请求\n\
                  genome-vr approve <id> <yes|no>\n\
                  genome-vr resolve-intervention <lane_id> <处理说明>\n\
-                 genome-vr runbook <清单文件>   无模型调用，直接执行沙箱 Runbook\n\
+                 genome-vr runbook <清单文件> [--local] 无模型调用，直接或本地执行沙箱 Runbook\n\
                  genome-vr update [--check|--rollback|--version <版本>|--archive <包> --checksums <文件>]"
             );
         }
@@ -998,6 +998,31 @@ async fn handle_lifecycle_command() -> anyhow::Result<bool> {
                 .with_context(|| format!("无法读取 Runbook：{path}"))?;
             let book: genome_vr::runbook::Runbook =
                 serde_json::from_str(&text).context("Runbook 不是有效 JSON")?;
+            if arguments
+                .get(2)
+                .is_some_and(|argument| argument == "--local")
+            {
+                let default_path = session_path(DEFAULT_SESSION, &paths)?;
+                let session = Session::load_or_create(&default_path, SYSTEM_PROMPT)?;
+                let work_db = work_store_for(&session)?.path().to_path_buf();
+                let workspace = paths.load_config()?.workspace;
+                let root =
+                    workspace.root_for_session(DEFAULT_SESSION, &paths.root().join("workspace"));
+                let tool = RunRunbookTool::new(
+                    root,
+                    Arc::new(CliCommandApprover {
+                        ui: TuiHandle::detect(),
+                    }),
+                    work_db,
+                );
+                let output = tool.execute(&text)?;
+                println!("{output}");
+                let result: genome_vr::runbook::RunbookResult = serde_json::from_str(&output)?;
+                if result.status != genome_vr::runbook::RunbookStatus::Succeeded {
+                    bail!("Runbook 执行失败");
+                }
+                return Ok(true);
+            }
             let response = daemon_request(&paths, DaemonRequest::Runbook { book }).await?;
             println!("{}", response.message);
             println!("{}", serde_json::to_string_pretty(&response.data)?);
