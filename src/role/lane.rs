@@ -62,6 +62,8 @@ pub fn execution_prompt_with_custom(
          可用 Skill 目录（这里只有元数据，没有完整指令）：\n{catalog}\n\
          任务与某个 Skill 匹配时，必须先通过 load_skill 加载完整指令并遵循；\
          不匹配时不要加载，不得臆造不存在的 Skill 或指令。\n\
+         两个及以上命令必须一次写成 run_runbook 清单执行，不得逐步重复探测或更换解释器；\
+         环境变量只使用白名单，禁止打印密钥或全量环境，不写长篇复盘。\
          项目实时工程模型（按项目文件即时生成）：\n{project_prompt}"
     )
 }

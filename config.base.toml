@@ -15,6 +15,7 @@ builtin = [
     "write_file",
     "patch_file",
     "run_command",
+    "run_runbook",
     "search_text",
     "load_skill",
 ]

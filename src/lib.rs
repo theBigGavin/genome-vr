@@ -16,6 +16,7 @@ pub mod orchestrator;
 pub mod plan;
 pub mod project;
 pub mod role;
+pub mod runbook;
 pub mod session;
 pub mod skill;
 pub mod slice;

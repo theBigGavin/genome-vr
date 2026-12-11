@@ -1,6 +1,6 @@
 use std::{path::PathBuf, sync::Arc};
 
-use anyhow::bail;
+use anyhow::{Context, bail};
 use tracing::warn;
 
 use crate::{
@@ -8,7 +8,7 @@ use crate::{
     skill::SkillRegistry,
     tool::{
         CommandApprover, ListDirTool, LoadSkillTool, LoadedTool, PatchFileTool, ReadFileTool,
-        RunCommandTool, SearchTextTool, ToolProvider, WriteApprover, WriteFileTool,
+        RunCommandTool, RunRunbookTool, SearchTextTool, ToolProvider, WriteApprover, WriteFileTool,
     },
 };
 
@@ -19,6 +19,7 @@ pub struct BuiltinToolProvider {
     command_approver: Arc<dyn CommandApprover>,
     config: ToolsConfig,
     skills: Option<Arc<SkillRegistry>>,
+    work_db: Option<PathBuf>,
 }
 
 impl BuiltinToolProvider {
@@ -34,11 +35,17 @@ impl BuiltinToolProvider {
             command_approver,
             config,
             skills: None,
+            work_db: None,
         }
     }
 
     pub fn with_skills(mut self, skills: Arc<SkillRegistry>) -> Self {
         self.skills = Some(skills);
+        self
+    }
+
+    pub fn with_work_db(mut self, path: PathBuf) -> Self {
+        self.work_db = Some(path);
         self
     }
 }
@@ -70,6 +77,17 @@ impl ToolProvider for BuiltinToolProvider {
                     self.project_root.clone(),
                     Arc::clone(&self.command_approver),
                 ))),
+                "run_runbook" => {
+                    let work_db = self
+                        .work_db
+                        .clone()
+                        .context("Runbook 需要 WorkStore 路径")?;
+                    loaded.push(LoadedTool::new(RunRunbookTool::new(
+                        self.project_root.clone(),
+                        Arc::clone(&self.command_approver),
+                        work_db,
+                    )))
+                }
                 "search_text" => match SearchTextTool::detect(self.project_root.clone()) {
                     Ok(search) => loaded.push(LoadedTool::new(search)),
                     Err(error) => {

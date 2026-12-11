@@ -100,6 +100,14 @@ pub(super) fn tool_evidence_kind(tool_name: &str, arguments: &str, output: &str)
     if !is_project_test(tool_name, arguments) {
         return "tool_result";
     }
+    if tool_name == "run_runbook" {
+        return serde_json::from_str::<crate::runbook::RunbookResult>(output)
+            .ok()
+            .filter(|result| {
+                result.verification && result.status == crate::runbook::RunbookStatus::Succeeded
+            })
+            .map_or("test_failure", |_| "test_success");
+    }
     if command_succeeded(output) {
         "test_success"
     } else {
@@ -126,6 +134,11 @@ fn ordered_tool_evidence_kind(
 }
 
 fn is_project_test(tool_name: &str, arguments: &str) -> bool {
+    if tool_name == "run_runbook" {
+        return serde_json::from_str::<crate::runbook::Runbook>(arguments)
+            .ok()
+            .is_some_and(|book| book.verification());
+    }
     if tool_name != "run_command" {
         return false;
     }

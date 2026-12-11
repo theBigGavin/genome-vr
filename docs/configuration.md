@@ -53,7 +53,7 @@ max_tool_calls = 32
 request_timeout_ms = 180000
 
 [tools]
-builtin = ["read_file", "list_dir", "write_file", "patch_file", "run_command", "search_text", "load_skill"]
+builtin = ["read_file", "list_dir", "write_file", "patch_file", "run_command", "run_runbook", "search_text", "load_skill"]
 
 [skills]
 enabled = true
@@ -176,6 +176,8 @@ no_proxy = [
 ## 10. 安全与本地文件
 
 `run_command` 开放受控 Cargo 命令、只读 Git 操作，以及 `go build` / `go test` / `go vet`、只读 `gofmt -l`、`npm test` / `npm run test`（含 unit/integration 脚本）和 `python -m pytest` / `pytest`。此外，经真实用户审批后，`python` / `python3` 可运行当前工作区内已存在的 `.py` 入口文件及其参数，进程默认 30 秒、最长 300 秒；入口不得是绝对路径或包含 `..`，canonicalize 后的文件及 symlink 目标必须仍位于工作区。`python -c`、非 pytest 的 `python -m` 和 Shell 命令仍被拒绝。Python 脚本不是结构化测试命令，不能借脚本中的测试文本产生成功 Evidence。命令白名单与 Evidence 继续共用 `src/tool/test_command.rs` 的测试判定。审批型写入、补丁和命令工具使用与审批 broker 一致的 600 秒等待上限，普通工具仍使用默认 10 秒超时，避免人工审批尚未完成就被工具超时取消。
+
+`run_runbook` 接收结构化 `id`、`goal` 和最多 16 个步骤，每个步骤包含 argv、超时、声明写入、`host:port` 网络白名单和环境变量。整份清单只审批一次，默认清空环境，审批文本和日志对敏感变量脱敏。macOS 使用 `sandbox-exec` 与 `system.sb`，默认拒绝，开放必要进程与系统只读、工作区及 `/private/tmp` 写入、显式网络端点；解释器真实路径的父目录按需只读开放。其他系统没有 Seatbelt 时明确失败，不降级为非沙箱执行。单步最长 600 秒，总预算最长 3600 秒。运行清单哈希、步骤状态、attempt、退出码、耗时和脱敏日志路径存入 `runbook_runs` / `runbook_steps`，相同 ID 只恢复失败步骤，修改清单必须使用新 ID。最后一步为标准项目测试时，Runbook 整体成功才产生 `test_success`。
 
 `.gitignore` 忽略 `config.extends.toml`，本地密钥不得写入入库的 base 或 advance。配置文件权限、环境变量密钥注入或 Secret Manager 可作为后续增强，但不能以文档承诺代替实际实现。
 

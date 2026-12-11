@@ -133,3 +133,9 @@ Worker 使用工具后，主 Agent 根据用户目标、Worker 回答、工作�
 规划原始 JSON 是 `AssistantAnalysis` 类型的 Discussion 笔记，参与 ProposalTarget 的版本与内容哈希。执行使用最新确认笔记中的切片，避免重复规划；无效或截断的规划 JSON 最多进行一次紧凑修复，修复后仍无效则明确失败，不静默退化为单切片。只有旧提案缺少该笔记时才使用兼容的一次性规划器。
 
 规划只允许 `read_file`、`list_dir`、`search_text` 和 `probe_capability`。后者只查询 PATH，不启动程序。写工具、命令执行和未知副作用的 MCP 均不进入规划权限边界。
+
+## 11. Runbook 执行与恢复
+
+多步骤工程任务使用结构化 Runbook，一次审批后顺序执行，不让模型逐步陪跑。每个步骤都有明确 argv、资源预算、声明产物、网络和环境白名单；进程在 macOS Seatbelt 中运行，默认拒绝文件和网络访问，只有清单允许的范围被放开。日志保存在工作区 `.genome/runbooks/<run_id>/`，敏感环境变量在审批和日志中脱敏，工具结果只包含结构化状态、退出码、耗时和日志路径。
+
+`runbook_runs` 保存清单哈希与终态，`runbook_steps` 保存步骤状态、attempt、退出码、耗时和日志。相同 ID 恢复时跳过 `succeeded` 步骤，只执行失败或未完成步骤；清单发生变化必须使用新 ID，避免误用旧产物。Runbook 最后一步是项目测试时，只有整体成功才产生 `test_success`，失败步骤或部分完成不能作为测试 Evidence。

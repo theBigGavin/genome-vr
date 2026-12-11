@@ -263,13 +263,17 @@ async fn main() -> anyhow::Result<()> {
     } else {
         Arc::new(CliMcpApprover { ui: ui.clone() })
     };
+    let default_path = session_path(DEFAULT_SESSION, &paths)?;
+    let mut session = Session::load_or_create(&default_path, SYSTEM_PROMPT)?;
+    let work_db = work_store_for(&session)?.path().to_path_buf();
     let tools = ToolRegistry::new();
     let mut builtin = BuiltinToolProvider::new(
         project_root.clone(),
         write_approver,
         command_approver,
         tools_config,
-    );
+    )
+    .with_work_db(work_db);
     if skills_config.enabled {
         builtin = builtin.with_skills(Arc::clone(&skills));
     }
@@ -298,8 +302,6 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
-    let default_path = session_path(DEFAULT_SESSION, &paths)?;
-    let mut session = Session::load_or_create(&default_path, SYSTEM_PROMPT)?;
     let mut work_store = work_store_for(&session)?;
     let recovery = work_store.recover_interrupted_work(Utc::now())?;
     info!(?recovery, "启动中断恢复检查完成");

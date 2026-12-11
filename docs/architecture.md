@@ -119,6 +119,7 @@ Genome 解决的是长期协作问题，而不只是单次提示词补全：
 
 ## 6. 并发与恢复
 
+- 多步骤工程命令通过 `run_runbook` 一次审批并在 macOS Seatbelt 中执行，结构化 argv、超时、写入、网络和环境白名单，日志脱敏，WorkStore 持久化步骤恢复；
 - 同一 Lane 通过执行锁和租约互斥；不同 Lane 可以并行；
 - 后台 Worker 使用独立 Tokio 运行时和 SQLite 连接；
 - 并行只发生在依赖已经满足的 frontier 内，按 `max_parallel` 固定窗口领取，不一次性启动全部候选；

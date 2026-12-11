@@ -688,6 +688,44 @@ fn test_evidence_requires_a_real_successful_project_test_result() {
 }
 
 #[test]
+fn runbook_test_step_produces_structured_test_evidence() {
+    let arguments = serde_json::json!({
+        "id": "verify",
+        "goal": "验证",
+        "max_elapsed_seconds": 60,
+        "steps": [{"id": "test", "program": "pytest", "args": ["-q"], "timeout_secs": 60, "writes": [], "network": [], "env": {}}]
+    })
+    .to_string();
+    let result = |status: crate::runbook::RunbookStatus| {
+        serde_json::json!({
+            "run_id": "verify",
+            "status": status,
+            "manifest_hash": "sha256:test",
+            "verification": true,
+            "can_resume": false,
+            "steps": []
+        })
+        .to_string()
+    };
+    assert_eq!(
+        tool_evidence_kind(
+            "run_runbook",
+            &arguments,
+            &result(crate::runbook::RunbookStatus::Succeeded)
+        ),
+        "test_success"
+    );
+    assert_eq!(
+        tool_evidence_kind(
+            "run_runbook",
+            &arguments,
+            &result(crate::runbook::RunbookStatus::Failed)
+        ),
+        "test_failure"
+    );
+}
+
+#[test]
 fn confirmation_parser_accepts_text_around_json() -> anyhow::Result<()> {
     let decision = parse_confirmation_decision("可以按这个方向执行。{\"decision\":\"confirm\"}")?;
 
