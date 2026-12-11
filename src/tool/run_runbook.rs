@@ -280,6 +280,16 @@ impl Tool for RunRunbookTool {
 }
 
 fn sandbox_profile(root: &Path, book: &Runbook) -> String {
+    let ancestors = root
+        .ancestors()
+        .skip(1)
+        .map(|path| {
+            path.display()
+                .to_string()
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"")
+        })
+        .collect::<Vec<_>>();
     let root = root
         .display()
         .to_string()
@@ -288,16 +298,25 @@ fn sandbox_profile(root: &Path, book: &Runbook) -> String {
     let mut profile = format!(
         "(version 1)\n(deny default)\n(import \"system.sb\")\n(allow process-exec process-fork)\n(allow sysctl-read)\n(allow file-read* (subpath \"/usr\") (subpath \"/bin\") (subpath \"/sbin\") (subpath \"/System\") (subpath \"/Library\") (subpath \"/opt/homebrew\") (subpath \"/usr/local\") (subpath \"/Applications\") (subpath \"{root}\"))\n(allow file-write* (subpath \"{root}\") (subpath \"/private/tmp\") (literal \"/dev/null\"))\n"
     );
+    // pytest 等工具会 stat 工作区父目录；仅开放祖先元数据，不开放其文件内容。
+    for ancestor in ancestors {
+        profile.push_str(&format!(
+            "(allow file-read-metadata (literal \"{ancestor}\"))\n"
+        ));
+    }
     for step in &book.steps {
-        if let Some(executable) = executable_path(&step.program)
-            && let Some(parent) = executable.parent()
-        {
-            let parent = parent
-                .display()
-                .to_string()
-                .replace('\\', "\\\\")
-                .replace('"', "\\\"");
-            profile.push_str(&format!("(allow file-read* (subpath \"{parent}\"))\n"));
+        if let Some((candidate, executable)) = executable_paths(&step.program) {
+            // Python 等解释器会 realpath 原始链接与真实路径的祖先目录。
+            push_ancestor_metadata(&mut profile, &candidate);
+            push_ancestor_metadata(&mut profile, &executable);
+            if let Some(parent) = executable.parent() {
+                let parent = parent
+                    .display()
+                    .to_string()
+                    .replace('\\', "\\\\")
+                    .replace('"', "\\\"");
+                profile.push_str(&format!("(allow file-read* (subpath \"{parent}\"))\n"));
+            }
         }
     }
     let endpoints = book
@@ -313,12 +332,26 @@ fn sandbox_profile(root: &Path, book: &Runbook) -> String {
     profile
 }
 
-fn executable_path(program: &str) -> Option<PathBuf> {
+fn push_ancestor_metadata(profile: &mut String, path: &Path) {
+    for ancestor in path.ancestors().skip(1) {
+        let ancestor = ancestor
+            .display()
+            .to_string()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"");
+        profile.push_str(&format!(
+            "(allow file-read-metadata (literal \"{ancestor}\"))\n"
+        ));
+    }
+}
+
+fn executable_paths(program: &str) -> Option<(PathBuf, PathBuf)> {
     let paths = std::env::var_os("PATH")?;
-    std::env::split_paths(&paths)
+    let candidate = std::env::split_paths(&paths)
         .map(|directory| directory.join(program))
-        .find(|candidate| candidate.is_file())
-        .and_then(|candidate| candidate.canonicalize().ok())
+        .find(|candidate| candidate.is_file())?;
+    let executable = candidate.canonicalize().ok()?;
+    Some((candidate, executable))
 }
 
 #[cfg(test)]
@@ -479,6 +512,93 @@ mod tests {
         )?;
         assert!(log.contains("***"));
         assert!(!log.contains("top-secret"));
+        Ok(())
+    }
+
+    #[test]
+    fn sandbox_profile_allows_ancestor_metadata_without_file_content_access() {
+        let root = Path::new("/Users/example/project");
+        let book = Runbook {
+            id: "profile".to_owned(),
+            goal: "检查沙箱规则".to_owned(),
+            steps: Vec::new(),
+            max_elapsed_seconds: 60,
+        };
+        let profile = sandbox_profile(root, &book);
+        assert!(profile.contains("(allow file-read-metadata (literal \"/Users/example\"))"));
+        assert!(!profile.contains("(allow file-read* (literal \"/Users/example\"))"));
+    }
+
+    #[test]
+    fn interpreter_symlink_ancestors_allow_only_metadata() {
+        let mut profile = String::new();
+        push_ancestor_metadata(&mut profile, Path::new("/opt/homebrew/bin/python3"));
+        assert!(profile.contains("(allow file-read-metadata (literal \"/opt/homebrew/bin\"))"));
+        assert!(profile.contains("(allow file-read-metadata (literal \"/opt/homebrew\"))"));
+        assert!(!profile.contains("(allow file-read*"));
+    }
+
+    #[test]
+    fn pytest_checks_only_ancestor_metadata_inside_sandbox() -> anyhow::Result<()> {
+        if !Path::new("/usr/bin/sandbox-exec").is_file() {
+            return Ok(());
+        }
+        let pytest = Command::new("python3")
+            .args(["-m", "pytest", "--version"])
+            .output()?;
+        if !pytest.status.success() {
+            return Ok(());
+        }
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().join("workspace");
+        std::fs::create_dir(&root)?;
+        std::fs::write(
+            directory.path().join("conftest.py"),
+            "raise RuntimeError('工作区外 conftest 不得读取')\n",
+        )?;
+        std::fs::write(root.join("pytest.ini"), "[pytest]\n")?;
+        std::fs::write(root.join("test_ok.py"), "def test_ok():\n    assert True\n")?;
+        let book = Runbook {
+            id: "pytest-boundary".to_owned(),
+            goal: "pytest 只能读取祖先目录元数据".to_owned(),
+            steps: vec![RunbookStep {
+                id: "pytest".to_owned(),
+                program: "python3".to_owned(),
+                args: [
+                    "-m",
+                    "pytest",
+                    "-q",
+                    "-c",
+                    "pytest.ini",
+                    "--rootdir=.",
+                    "--confcutdir=.",
+                    "test_ok.py",
+                ]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+                timeout_secs: Some(60),
+                writes: Vec::new(),
+                network: Vec::new(),
+                env: BTreeMap::new(),
+            }],
+            max_elapsed_seconds: 60,
+        };
+        let parent_rule = format!(
+            "(allow file-read-metadata (literal \"{}\"))",
+            root.parent().context("测试工作区缺少父目录")?.display()
+        );
+        assert!(sandbox_profile(&root, &book).contains(&parent_rule));
+        let tool = RunRunbookTool::new(root.clone(), Arc::new(Allow), root.join("work.db"));
+        let result = tool.execute(&serde_json::to_string(&book)?)?;
+        let stdout = std::fs::read_to_string(
+            root.join(".genome/runbooks/pytest-boundary/step-1-pytest.stdout.log"),
+        )?;
+        let stderr = std::fs::read_to_string(
+            root.join(".genome/runbooks/pytest-boundary/step-1-pytest.stderr.log"),
+        )?;
+        assert!(result.contains("succeeded"), "{result}\n{stdout}\n{stderr}");
+        assert!(stdout.contains("1 passed"), "{stdout}\n{stderr}");
         Ok(())
     }
 

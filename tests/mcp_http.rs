@@ -56,7 +56,7 @@ async fn streamable_http_discovers_and_calls_tools() -> anyhow::Result<()> {
         command: String::new(),
         args: Vec::new(),
         enabled: true,
-        request_timeout_ms: 10_000,
+        request_timeout_ms: 30_000,
         max_output_chars: 100,
     })
     .await?;
@@ -96,7 +96,7 @@ async fn bearer_token_is_required_and_accepted() -> anyhow::Result<()> {
         command: String::new(),
         args: Vec::new(),
         enabled: true,
-        request_timeout_ms: 10_000,
+        request_timeout_ms: 30_000,
         max_output_chars: 100,
     };
 

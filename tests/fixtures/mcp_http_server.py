@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 import json
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
@@ -89,6 +90,7 @@ class McpHandler(BaseHTTPRequestHandler):
             while True:
                 self.wfile.write(b": keepalive\n\n")
                 self.wfile.flush()
+                time.sleep(1)
         except (BrokenPipeError, ConnectionResetError):
             pass
 
