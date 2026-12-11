@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::BTreeSet;
 
 use crate::model::Message;
 
@@ -12,12 +12,15 @@ pub fn build_context(messages: &[Message], max_chars: usize) -> Vec<Message> {
     };
 
     let units = group_messages(rest);
+    let latest_user = units
+        .iter()
+        .rposition(|unit| unit.iter().any(|message| message.role == "user"));
 
-    let mut selected: VecDeque<Vec<Message>> = VecDeque::new();
+    let mut selected = BTreeSet::new();
     let mut used_chars = message_chars(system);
 
     // 从最新内容向旧内容选择，优先保留当前任务附近的信息。
-    for unit in units.iter().rev() {
+    for (index, unit) in units.iter().enumerate().rev() {
         let unit_chars = unit.iter().map(message_chars).sum::<usize>();
 
         let exceeds_budget = used_chars.saturating_add(unit_chars) > max_chars;
@@ -27,17 +30,27 @@ pub fn build_context(messages: &[Message], max_chars: usize) -> Vec<Message> {
                 // 最新一组消息即使超出预算也保留，
                 // 否则可能把用户当前问题完全删掉。
                 // 这表示预算是软限制，而不是硬性 token 保证。
-                selected.push_front(unit.clone());
+                selected.insert(index);
             }
             break;
         }
 
-        selected.push_front(unit.clone());
+        selected.insert(index);
         used_chars += unit_chars;
+    }
+    if let Some(index) = latest_user {
+        // 工具循环中最新消息可能只有 assistant/tool；任何请求仍必须包含真实用户目标。
+        selected.insert(index);
     }
 
     let mut result = vec![system.clone()];
-    result.extend(selected.into_iter().flatten());
+    result.extend(
+        units
+            .into_iter()
+            .enumerate()
+            .filter(|(index, _)| selected.contains(index))
+            .flat_map(|(_, unit)| unit),
+    );
 
     result
 }
@@ -160,8 +173,39 @@ mod tests {
             .map(|message| message.role.as_str())
             .collect();
 
-        assert_eq!(roles, vec!["system", "assistant", "tool"]);
-        assert!(context[1].tool_calls.is_some());
-        assert_eq!(context[2].tool_call_id.as_deref(), Some("call_1"));
+        assert_eq!(roles, vec!["system", "user", "assistant", "tool"]);
+        assert!(context[2].tool_calls.is_some());
+        assert_eq!(context[3].tool_call_id.as_deref(), Some("call_1"));
+    }
+
+    #[test]
+    fn latest_tool_group_never_removes_every_user_message() {
+        let call = ToolCall {
+            id: "call_latest".to_owned(),
+            function: FunctionCall {
+                name: "read_file".to_owned(),
+                arguments: r#"{"path":"large.txt"}"#.to_owned(),
+            },
+        };
+        let messages = vec![
+            Message::text("system", "系统规则"),
+            Message::text("user", "当前工程目标"),
+            Message {
+                role: "assistant".to_owned(),
+                content: None,
+                tool_calls: Some(vec![call]),
+                tool_call_id: None,
+            },
+            Message::tool_result("call_latest".to_owned(), "大结果".repeat(2_000)),
+        ];
+
+        let context = build_context(&messages, 100);
+        let roles: Vec<&str> = context
+            .iter()
+            .map(|message| message.role.as_str())
+            .collect();
+        assert_eq!(roles, vec!["system", "user", "assistant", "tool"]);
+        assert!(context[1].content.as_deref() == Some("当前工程目标"));
+        assert_eq!(context[3].tool_call_id.as_deref(), Some("call_latest"));
     }
 }

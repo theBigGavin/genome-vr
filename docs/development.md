@@ -162,6 +162,7 @@ MCP Server 在 `config.extends.toml` 的 `[[mcp.servers]]` 中声明。`src/tool
 - 固定并行窗口、单切片及总领取预算、恢复和累计耗时预算；
 - 相同错误跨恢复熔断、`needs_intervention`、递归 `blocked_reason` 及恢复解除；
 - 人工处理显式解除、原因审计、错误指纹重置且累计预算不清零；
+- 上下文裁剪后仍至少保留一条真实用户消息，assistant 工具调用与结果不拆组；
 - 旧工作库 `blocked_reason` 迁移和 `plan_runtime` 持久化；
 - 结构化 test／artifact／media 验收的成功、失败、路径逃逸和外部命令上限；
 - 真实模型端到端复验；
