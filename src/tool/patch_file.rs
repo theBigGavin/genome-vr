@@ -2,6 +2,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
 use anyhow::{Context, bail};
@@ -92,6 +93,10 @@ impl Tool for PatchFileTool {
             arguments,
             &context.cancellation_token(),
         )
+    }
+
+    fn execution_timeout(&self) -> Option<Duration> {
+        Some(Duration::from_secs(600))
     }
 
     fn clone_for_workspace(&self, root: &WorkspaceRoot) -> Arc<dyn Tool> {

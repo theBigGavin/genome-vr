@@ -29,6 +29,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
     sync::{Arc, Mutex, RwLock},
+    time::Duration,
 };
 
 use anyhow::bail;
@@ -109,6 +110,11 @@ pub trait Tool: Send + Sync {
     /// MCP 不经过工作区克隆，远程连接继续共享。
     fn clone_for_workspace(&self, _root: &WorkspaceRoot) -> Arc<dyn Tool> {
         panic!("本地工具必须实现独立工作区克隆")
+    }
+
+    /// 审批型工具可覆盖为 broker 的等待上限；None 使用 Agent 的普通工具超时。
+    fn execution_timeout(&self) -> Option<Duration> {
+        None
     }
 
     /// 需要支持取消的工具可覆盖此方法；其他工具保留简单同步接口。
@@ -414,6 +420,16 @@ impl ToolRegistry {
             .read()
             .map(|tools| tools.values().map(LoadedTool::definition).collect())
             .unwrap_or_default()
+    }
+
+    pub fn execution_timeout(&self, call: &ToolCall, default: Duration) -> Duration {
+        match self.tools.read() {
+            Ok(tools) => tools
+                .get(&call.function.name)
+                .and_then(|loaded| loaded.tool.execution_timeout())
+                .unwrap_or(default),
+            Err(_) => default,
+        }
     }
 
     /// 根据模型给出的名称找到工具。

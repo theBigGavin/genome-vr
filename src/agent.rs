@@ -296,6 +296,7 @@ async fn run_agent_inner<P: ModelProvider>(
                 let pending_call = call.clone();
                 let pending_context = tool_context.child();
                 let cancellation = pending_context.cancellation_token();
+                let tool_timeout = registry.execution_timeout(&pending_call, limits.tool_timeout);
 
                 // 文件系统操作是同步的，放进 blocking 线程池，避免阻塞异步 worker。
                 // context 在 Agent future 被丢弃后仍可通知外部进程取消。
@@ -303,8 +304,7 @@ async fn run_agent_inner<P: ModelProvider>(
                     registry.execute_detailed(&pending_call, &pending_context)
                 });
 
-                let (output, outcome) = match tokio::time::timeout(limits.tool_timeout, task).await
-                {
+                let (output, outcome) = match tokio::time::timeout(tool_timeout, task).await {
                     Ok(Ok(execution)) => {
                         let outcome = if execution.succeeded {
                             ToolOutcome::Succeeded
@@ -328,7 +328,7 @@ async fn run_agent_inner<P: ModelProvider>(
                         (
                             format!(
                                 "工具执行超时：超过 {:?}；已请求取消该工具调用",
-                                limits.tool_timeout
+                                tool_timeout
                             ),
                             ToolOutcome::TimedOut,
                         )
@@ -387,7 +387,7 @@ mod tests {
     use super::*;
     use crate::{
         model::{AssistantMessage, FunctionCall, ToolCall, ToolDefinition},
-        tool::{ReadFileTool, Tool},
+        tool::{ReadFileTool, Tool, WriteApprover, WriteFileTool},
     };
 
     #[test]
@@ -448,6 +448,15 @@ mod tests {
             _tools: &[ToolDefinition],
         ) -> anyhow::Result<AssistantMessage> {
             std::future::pending().await
+        }
+    }
+
+    struct SlowApproval;
+
+    impl WriteApprover for SlowApproval {
+        fn approve(&self, _path: &std::path::Path, _existing: Option<&str>, _new: &str) -> bool {
+            std::thread::sleep(Duration::from_millis(50));
+            true
         }
     }
 
@@ -684,6 +693,49 @@ mod tests {
                 ..
             } if name == "slow_tool"
         )));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn approval_wait_uses_broker_timeout_instead_of_generic_tool_timeout()
+    -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("result.txt");
+        let mut provider = MockProvider::new(vec![
+            AssistantMessage {
+                content: None,
+                tool_calls: Some(vec![ToolCall {
+                    id: "call_write".to_owned(),
+                    function: FunctionCall {
+                        name: "write_file".to_owned(),
+                        arguments: r#"{"path":"result.txt","content":"approved"}"#.to_owned(),
+                    },
+                }]),
+            },
+            text_reply("写入完成"),
+        ]);
+        let mut messages = vec![
+            Message::text("system", "测试系统规则"),
+            Message::text("user", "写入审批结果"),
+        ];
+        let mut registry = ToolRegistry::new();
+        registry.register(WriteFileTool::new(
+            directory.path().to_path_buf(),
+            Arc::new(SlowApproval),
+        ))?;
+        let answer = run_agent_with_limits(
+            &mut provider,
+            &mut messages,
+            &Arc::new(registry),
+            AgentLimits {
+                tool_timeout: Duration::from_millis(1),
+                total_timeout: Duration::from_secs(1),
+                ..AgentLimits::default()
+            },
+        )
+        .await?;
+        assert_eq!(answer, "写入完成");
+        assert_eq!(std::fs::read_to_string(path)?, "approved");
         Ok(())
     }
 

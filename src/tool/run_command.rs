@@ -121,6 +121,10 @@ impl Tool for RunCommandTool {
         Ok(format_command_result(output))
     }
 
+    fn execution_timeout(&self) -> Option<Duration> {
+        Some(Duration::from_secs(600))
+    }
+
     fn clone_for_workspace(&self, root: &WorkspaceRoot) -> Arc<dyn Tool> {
         Arc::new(Self {
             root: Arc::clone(root),
