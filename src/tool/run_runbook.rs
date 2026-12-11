@@ -442,9 +442,11 @@ mod tests {
             return Ok(());
         }
         let directory = tempfile::tempdir()?;
+        let forbidden = Path::new("/private/genome-runbook-escape.txt");
+        let _ = std::fs::remove_file(forbidden);
         std::fs::write(
             directory.path().join("escape.py"),
-            "import pathlib,socket\npathlib.Path('../escape.txt').write_text('x')\nsocket.create_connection(('127.0.0.1', 9), 0.2)",
+            "import pathlib,socket\npathlib.Path('/private/genome-runbook-escape.txt').write_text('x')\nsocket.create_connection(('127.0.0.1', 9), 0.2)",
         )?;
         let book = Runbook {
             id: "denied".to_owned(),
@@ -467,7 +469,8 @@ mod tests {
         );
         let result = tool.execute(&serde_json::to_string(&book)?)?;
         assert!(result.contains("failed"));
-        assert!(!directory.path().join("escape.txt").exists());
+        assert!(!forbidden.exists());
+        let _ = std::fs::remove_file(forbidden);
         Ok(())
     }
 }
