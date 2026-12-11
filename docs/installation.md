@@ -57,12 +57,12 @@ curl -fsSL https://raw.githubusercontent.com/$GENOME_REPOSITORY/master/scripts/i
 
 安装器识别当前 CPU，使用 HTTP/1.1 和有界重试下载对应包并验证 SHA256，安装程序、默认配置和 Skills。首次安装会引导输入 API Key；非交互环境应先设置 `GENOME_API_KEY`。
 
-安装器在程序落盘后立即把 `GENOME_PREFIX/bin` 写入 PATH 配置，后续模型或服务失败不会跳过这一步。zsh 同时使用 `~/.zprofile` 和 `~/.zshrc`，bash 同时使用 `~/.bash_profile` 和 `~/.bashrc`，其他 shell 使用 `~/.profile`。配置使用 `Genome PATH` 标记块，重复安装不会重复追加；设置 `GENOME_NO_PATH=1` 可禁止修改 shell 配置。
+安装器在程序落盘后立即把 `GENOME_PREFIX/bin` 和当前架构的 Homebrew `bin` 写入 PATH 配置，后续模型或服务失败不会跳过这一步。zsh 使用 `~/.zshenv` 覆盖非交互与自动化环境，同时使用 `~/.zprofile` 和 `~/.zshrc` 覆盖交互环境；bash 使用 `~/.bash_profile` 和 `~/.bashrc`，其他 shell 使用 `~/.profile`。Apple Silicon 的 Homebrew 路径为 `/opt/homebrew/bin`，Intel 为 `/usr/local/bin`。配置使用 `Genome PATH` 标记块，重复安装不会重复追加；设置 `GENOME_NO_PATH=1` 可禁止修改 shell 配置。
 
 安装程序无法修改父 shell 的当前环境，因此安装后先执行输出中给出的 `source` 命令，或打开新终端：
 
 ```bash
-source "$HOME/.zprofile"
+source "$HOME/.zshenv"
 genome doctor
 ```
 

@@ -211,7 +211,7 @@ scripts/package_release.sh v0.1.7
 
 Runbook 实现位于 `src/runbook.rs`、`src/tool/run_runbook.rs`，恢复记录位于 `runbook_runs` / `runbook_steps`。`genome runbook <清单文件>` 通过 DaemonRequest 直接复用同一执行器，不经过模型；`--local` 则不经过服务，使用同一执行器和人工审批。修改执行或沙箱规则时，必须覆盖真实 Seatbelt 多步执行、一次审批、敏感日志脱敏、成功步骤跳过、失败步骤恢复、越界写入、未声明网络、无 Seatbelt 明确失败、`say` 宿主 TTS 适配器的真实音频、pytest 只读祖先目录元数据且不能加载工作区外 `conftest.py`、解释器符号链接与真实路径的祖先元数据规则，以及最后一步 pytest 的 `test_success` / `test_failure` 分类。
 
-本地 Release 包安装与更新方法见[安装、服务与更新](installation.md)。修改包结构时必须同步打包脚本、安装器、更新器、端到端测试和安装文档。
+本地 Release 包安装与更新方法见[安装、服务与更新](installation.md)。修改包结构时必须同步打包脚本、安装器、更新器、端到端测试和安装文档。修改 PATH 安装逻辑时，还需用临时 HOME 和真实 Release 包验证重复安装、非交互 zsh 的 Genome 与 Homebrew 路径，不得只做字符串检查。
 
 ## 13. 持续集成
 

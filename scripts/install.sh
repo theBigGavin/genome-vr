@@ -10,8 +10,8 @@ GENOME_PREFIX="${GENOME_PREFIX:-$HOME/.local}"
 export GENOME_HOME GENOME_PREFIX
 
 case "$(uname -s)-$(uname -m)" in
-  Darwin-arm64) PLATFORM="darwin-arm64" ;;
-  Darwin-x86_64) PLATFORM="darwin-x86_64" ;;
+  Darwin-arm64) PLATFORM="darwin-arm64"; HOMEBREW_BIN="/opt/homebrew/bin" ;;
+  Darwin-x86_64) PLATFORM="darwin-x86_64"; HOMEBREW_BIN="/usr/local/bin" ;;
   *) echo "仅支持 macOS Apple Silicon 与 Intel。" >&2; exit 1 ;;
 esac
 
@@ -26,7 +26,7 @@ configure_path() {
   fi
   local profiles
   case "$(basename "${SHELL:-}")" in
-    zsh) profiles=("$HOME/.zprofile" "$HOME/.zshrc") ;;
+    zsh) profiles=("$HOME/.zshenv" "$HOME/.zprofile" "$HOME/.zshrc") ;;
     bash) profiles=("$HOME/.bash_profile" "$HOME/.bashrc") ;;
     *) profiles=("$HOME/.profile") ;;
   esac
@@ -35,7 +35,7 @@ configure_path() {
     if [[ ! -f "$profile" ]] || ! grep -Fq ">>> Genome PATH >>>" "$profile"; then
       {
         printf '\n# >>> Genome PATH >>>\n'
-        printf 'export PATH=%q:"$PATH"\n' "$GENOME_PREFIX/bin"
+        printf 'export PATH=%q:%q:"$PATH"\n' "$GENOME_PREFIX/bin" "$HOMEBREW_BIN"
         printf '# <<< Genome PATH <<<\n'
       } >> "$profile"
     fi

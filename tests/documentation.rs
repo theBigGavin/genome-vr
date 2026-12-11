@@ -85,6 +85,7 @@ fn release_lifecycle_assets_and_recovery_tests_exist() {
     }
     let installer = fs::read_to_string("scripts/install.sh").unwrap();
     for expected in [
+        ".zshenv",
         ".zprofile",
         ".zshrc",
         ".bash_profile",
@@ -92,6 +93,9 @@ fn release_lifecycle_assets_and_recovery_tests_exist() {
         "configure_path",
         "Genome PATH",
         "GENOME_NO_PATH",
+        "HOMEBREW_BIN",
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
     ] {
         assert!(
             installer.contains(expected),
