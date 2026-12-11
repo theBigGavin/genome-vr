@@ -164,4 +164,4 @@
 
 **借鉴**：采用 [OpenAI Codex macOS Seatbelt 沙箱](https://openai.com/index/inside-the-codex-sandbox/)的默认拒绝、工作区写入和网络端点限制，以及 Temporal 的确定性重放边界；不引入重型外部执行框架。
 
-**否决**：逐步自由命令和长篇复盘；把应用层路径检查称为完整沙箱；任意 Shell、全量环境注入、未脱敏日志或重跑成功步骤。
+**否决**：逐步自由命令和长篇复盘；把应用层路径检查称为完整沙箱；任意 Shell、全量环境注入、未脱敏日志或重跑成功步骤。`say` 因 Speech Synthesis 扩展与 Seatbelt 不兼容，仅作为经审批的宿主 TTS 适配器例外，其他步骤仍执行 Seatbelt。

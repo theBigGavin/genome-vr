@@ -111,8 +111,14 @@ impl RunRunbookTool {
         let stdout_log = run_root.join(format!("step-{}-{}.stdout.log", index + 1, step.id));
         let stderr_log = run_root.join(format!("step-{}-{}.stderr.log", index + 1, step.id));
         let profile = sandbox_profile(root, &book);
-        let mut command = Command::new("/usr/bin/sandbox-exec");
-        command.arg("-p").arg(profile).arg("--").arg(&step.program);
+        let mut command = if step.program == "say" {
+            // macOS say 的 Speech Synthesis 扩展与 Seatbelt 不兼容；仅作为经审批的宿主 TTS 适配器。
+            Command::new(&step.program)
+        } else {
+            let mut command = Command::new("/usr/bin/sandbox-exec");
+            command.arg("-p").arg(profile).arg("--").arg(&step.program);
+            command
+        };
         command.args(&step.args).current_dir(root);
         command.env_clear();
         for (name, value) in [
@@ -381,6 +387,46 @@ mod tests {
             "zzz",
             "已成功步骤不得重跑"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn say_host_adapter_generates_real_audio() -> anyhow::Result<()> {
+        if !Path::new("/usr/bin/say").is_file() || !Path::new("/usr/bin/sandbox-exec").is_file() {
+            return Ok(());
+        }
+        let directory = tempfile::tempdir()?;
+        let audio = directory.path().join("voice.aiff");
+        let book = Runbook {
+            id: "tts".to_owned(),
+            goal: "真实 TTS".to_owned(),
+            steps: vec![RunbookStep {
+                id: "say".to_owned(),
+                program: "say".to_owned(),
+                args: vec![
+                    "-v".to_owned(),
+                    "Tingting".to_owned(),
+                    "-r".to_owned(),
+                    "270".to_owned(),
+                    "-o".to_owned(),
+                    audio.display().to_string(),
+                    "测试中文语音".to_owned(),
+                ],
+                timeout_secs: Some(30),
+                writes: vec!["voice.aiff".to_owned()],
+                network: Vec::new(),
+                env: BTreeMap::new(),
+            }],
+            max_elapsed_seconds: 30,
+        };
+        let tool = RunRunbookTool::new(
+            directory.path().to_path_buf(),
+            Arc::new(Allow),
+            directory.path().join("work.db"),
+        );
+        let result = tool.execute(&serde_json::to_string(&book)?)?;
+        assert!(result.contains("succeeded"), "{result}");
+        assert!(audio.metadata()?.len() > 1_000);
         Ok(())
     }
 
