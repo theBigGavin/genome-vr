@@ -290,7 +290,7 @@ async fn background_lane_survives_client_disconnect_and_persists_result() -> any
         .env("GENOME_HOME", fixture.paths.root())
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::inherit())
         .spawn()?;
     let _child = ChildGuard(Some(child));
     let deadline = std::time::Instant::now() + Duration::from_secs(10);

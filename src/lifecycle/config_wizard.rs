@@ -19,6 +19,7 @@ pub struct ModelSettings {
     pub max_tokens: u32,
     pub max_steps: usize,
     pub max_tool_calls: usize,
+    pub request_timeout_ms: u64,
     pub proxy: crate::config::ProxyConfig,
 }
 
@@ -32,6 +33,7 @@ impl ModelSettings {
                 max_tokens: config.max_tokens,
                 max_steps: config.max_steps,
                 max_tool_calls: config.max_tool_calls,
+                request_timeout_ms: config.request_timeout_ms,
                 proxy: config.proxy,
             };
         }
@@ -63,6 +65,7 @@ impl ModelSettings {
             max_tokens: number("max_tokens", 4096) as u32,
             max_steps: number("max_steps", 16) as usize,
             max_tool_calls: number("max_tool_calls", 32) as usize,
+            request_timeout_ms: number("request_timeout_ms", 180_000),
             proxy: crate::config::ProxyConfig::default(),
         }
     }
@@ -113,6 +116,10 @@ pub async fn run(paths: &AppPaths) -> anyhow::Result<PathBuf> {
     settings.max_steps = prompt_number("单轮最大模型步数", settings.max_steps as u64)? as usize;
     settings.max_tool_calls =
         prompt_number("单轮最大工具调用数", settings.max_tool_calls as u64)? as usize;
+    settings.request_timeout_ms = prompt_number(
+        "单次模型 HTTP 请求超时（毫秒）",
+        settings.request_timeout_ms,
+    )?;
     let mode = prompt_default(
         "代理模式（system/off/url）",
         proxy_mode_name(settings.proxy.mode),
@@ -152,12 +159,13 @@ pub async fn run(paths: &AppPaths) -> anyhow::Result<PathBuf> {
     };
 
     println!(
-        "\n配置摘要：\n  地址：{}\n  模型：{}\n  API Key：已配置（不回显）\n  max_tokens：{}\n  max_steps：{}\n  max_tool_calls：{}\n  代理模式：{}\n  no_proxy：{:?}\n  保存到：{}",
+        "\n配置摘要：\n  地址：{}\n  模型：{}\n  API Key：已配置（不回显）\n  max_tokens：{}\n  max_steps：{}\n  max_tool_calls：{}\n  请求超时(ms)：{}\n  代理模式：{}\n  no_proxy：{:?}\n  保存到：{}",
         settings.base_url,
         settings.model,
         settings.max_tokens,
         settings.max_steps,
         settings.max_tool_calls,
+        settings.request_timeout_ms,
         proxy_mode_name(settings.proxy.mode),
         settings.proxy.no_proxy,
         paths.local_config().display()
@@ -220,6 +228,10 @@ pub fn write_model_settings(paths: &AppPaths, settings: &ModelSettings) -> anyho
         "max_tool_calls".to_owned(),
         toml::Value::Integer(settings.max_tool_calls as i64),
     );
+    model.insert(
+        "request_timeout_ms".to_owned(),
+        toml::Value::Integer(settings.request_timeout_ms as i64),
+    );
     let mut proxy = toml::map::Map::new();
     proxy.insert(
         "mode".to_owned(),
@@ -254,7 +266,7 @@ pub fn write_model_settings(paths: &AppPaths, settings: &ModelSettings) -> anyho
 pub fn config_summary(paths: &AppPaths) -> anyhow::Result<String> {
     let config = paths.load_config()?;
     let mut output = format!(
-        "配置目录：{}\n本地扩展：{}\n模型地址：{}\n模型名称：{}\nAPI Key：已配置（隐藏）\nmax_tokens：{}\nmax_steps：{}\nmax_tool_calls：{}\n代理模式：{}\n代理地址：{}\nno_proxy：{:?}\n内置工具：{}\nSkill 路径：{:?}\nLane 类型：{:?}\nMCP Server：{:?}",
+        "配置目录：{}\n本地扩展：{}\n模型地址：{}\n模型名称：{}\nAPI Key：已配置（隐藏）\nmax_tokens：{}\nmax_steps：{}\nmax_tool_calls：{}\n请求超时(ms)：{}\n代理模式：{}\n代理地址：{}\nno_proxy：{:?}\n内置工具：{}\nSkill 路径：{:?}\nLane 类型：{:?}\nMCP Server：{:?}",
         paths.root().display(),
         paths.local_config().display(),
         config.base_url,
@@ -262,6 +274,7 @@ pub fn config_summary(paths: &AppPaths) -> anyhow::Result<String> {
         config.max_tokens,
         config.max_steps,
         config.max_tool_calls,
+        config.request_timeout_ms,
         proxy_mode_name(config.proxy.mode),
         proxy_url_for_display(&config.proxy),
         config.proxy.no_proxy,

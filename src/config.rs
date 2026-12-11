@@ -28,6 +28,9 @@ pub struct Config {
     #[serde(default = "default_max_tool_calls")]
     pub max_tool_calls: usize,
 
+    #[serde(default = "default_request_timeout_ms")]
+    pub request_timeout_ms: u64,
+
     #[serde(default)]
     pub tools: ToolsConfig,
 
@@ -157,6 +160,7 @@ struct LimitFields {
     max_tokens: Option<u32>,
     max_steps: Option<usize>,
     max_tool_calls: Option<usize>,
+    request_timeout_ms: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -174,6 +178,7 @@ struct ModelSection {
     max_tokens: Option<u32>,
     max_steps: Option<usize>,
     max_tool_calls: Option<usize>,
+    request_timeout_ms: Option<u64>,
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -346,6 +351,10 @@ const fn default_max_tool_calls() -> usize {
     32
 }
 
+const fn default_request_timeout_ms() -> u64 {
+    180_000
+}
+
 impl Config {
     /// 固定按 base → advance → extends 加载项目配置。
     ///
@@ -389,8 +398,15 @@ impl Config {
             merge_toml(&mut document, layer);
         }
         let raw: RawConfig = document.try_into().context("无法解析合并后的配置结构")?;
-        let (base_url, api_key, model_name, max_tokens, max_steps, max_tool_calls) = match raw.model
-        {
+        let (
+            base_url,
+            api_key,
+            model_name,
+            max_tokens,
+            max_steps,
+            max_tool_calls,
+            request_timeout_ms,
+        ) = match raw.model {
             Some(ModelField::Name(model)) => (
                 raw.connection.base_url,
                 raw.connection.api_key,
@@ -398,6 +414,7 @@ impl Config {
                 raw.limits.max_tokens,
                 raw.limits.max_steps,
                 raw.limits.max_tool_calls,
+                raw.limits.request_timeout_ms,
             ),
             Some(ModelField::Section(section)) => (
                 section.base_url.or(raw.connection.base_url),
@@ -406,6 +423,7 @@ impl Config {
                 section.max_tokens.or(raw.limits.max_tokens),
                 section.max_steps.or(raw.limits.max_steps),
                 section.max_tool_calls.or(raw.limits.max_tool_calls),
+                section.request_timeout_ms.or(raw.limits.request_timeout_ms),
             ),
             None => (
                 raw.connection.base_url,
@@ -414,6 +432,7 @@ impl Config {
                 raw.limits.max_tokens,
                 raw.limits.max_steps,
                 raw.limits.max_tool_calls,
+                raw.limits.request_timeout_ms,
             ),
         };
         let config = Self {
@@ -423,6 +442,7 @@ impl Config {
             max_tokens: max_tokens.unwrap_or_else(default_max_tokens),
             max_steps: max_steps.unwrap_or_else(default_max_steps),
             max_tool_calls: max_tool_calls.unwrap_or_else(default_max_tool_calls),
+            request_timeout_ms: request_timeout_ms.unwrap_or_else(default_request_timeout_ms),
             tools: raw.tools,
             mcp: raw.mcp,
             skills: raw.skills,
@@ -443,6 +463,9 @@ impl Config {
         }
         if config.max_tool_calls == 0 {
             bail!("max_tool_calls 必须大于 0");
+        }
+        if config.request_timeout_ms == 0 {
+            bail!("model.request_timeout_ms 必须大于 0");
         }
         if config.proxy.mode == ProxyMode::Url {
             let proxy = config
@@ -509,6 +532,7 @@ model = "test"
         assert_eq!(defaults.max_tokens, 4096);
         assert_eq!(defaults.max_steps, 16);
         assert_eq!(defaults.max_tool_calls, 32);
+        assert_eq!(defaults.request_timeout_ms, 180_000);
         assert!(defaults.tools.builtin.contains(&"read_file".to_owned()));
         assert!(defaults.tools.builtin.contains(&"search_text".to_owned()));
 
@@ -521,6 +545,7 @@ model = "test"
 max_tokens = 8192
 max_steps = 24
 max_tool_calls = 64
+request_timeout_ms = 240000
 "#,
         )
         .unwrap();
@@ -528,6 +553,7 @@ max_tool_calls = 64
         assert_eq!(custom.max_tokens, 8192);
         assert_eq!(custom.max_steps, 24);
         assert_eq!(custom.max_tool_calls, 64);
+        assert_eq!(custom.request_timeout_ms, 240_000);
     }
 
     #[test]

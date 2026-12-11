@@ -311,6 +311,7 @@ fn config_edit_backups_are_atomic_and_summary_hides_keys() -> anyhow::Result<()>
             max_tokens: 8192,
             max_steps: 20,
             max_tool_calls: 48,
+            request_timeout_ms: 240_000,
             proxy: crate::config::ProxyConfig::default(),
         },
     )?;
@@ -321,6 +322,7 @@ fn config_edit_backups_are_atomic_and_summary_hides_keys() -> anyhow::Result<()>
     assert_eq!(config.max_tokens, 8192);
     assert_eq!(config.max_steps, 20);
     assert_eq!(config.max_tool_calls, 48);
+    assert_eq!(config.request_timeout_ms, 240_000);
     let summary = config_wizard::config_summary(&paths)?;
     assert!(summary.contains("edited-model"));
     assert!(summary.contains("API Key：已配置（隐藏）"));

@@ -50,6 +50,7 @@ model = "your-model-name"
 max_tokens = 4096
 max_steps = 16
 max_tool_calls = 32
+request_timeout_ms = 180000
 
 [tools]
 builtin = ["read_file", "list_dir", "write_file", "patch_file", "run_command", "search_text", "load_skill"]
@@ -59,7 +60,7 @@ enabled = true
 paths = ["skills"]
 ```
 
-入库配置只包含非秘密端点和模型名，不包含 `api_key`。这些值都可以由本地扩展覆盖，限额必须大于零。
+入库配置只包含非秘密端点和模型名，不包含 `api_key`。这些值都可以由本地扩展覆盖，限额必须大于零。`model.request_timeout_ms` 是单次 HTTP 请求超时，默认 180000ms；它不会改变整体模型步骤和重试上限，配置向导会显示并允许调整该值。
 
 ## 5. 高级编排层
 

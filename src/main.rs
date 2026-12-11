@@ -208,7 +208,11 @@ async fn main() -> anyhow::Result<()> {
     // Config 包含 api_key，因此不打印完整配置。
     info!("配置文件加载完成");
 
-    let client = model_http_client(&config.base_url, Duration::from_secs(60), &config.proxy)?;
+    let client = model_http_client(
+        &config.base_url,
+        Duration::from_millis(config.request_timeout_ms),
+        &config.proxy,
+    )?;
 
     let model_name = config.model.clone();
     let mut tools_config = config.tools.clone();

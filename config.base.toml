@@ -5,6 +5,8 @@ model = "deepseek-v4.1-flash"
 max_tokens = 4096
 max_steps = 16
 max_tool_calls = 32
+# 单次 HTTP 请求超时；整体模型步骤仍受有界重试上限约束。
+request_timeout_ms = 180000
 
 [tools]
 builtin = [
