@@ -57,6 +57,7 @@ mod tests {
             ("npm", args(&["run", "test:watch"])),
             ("python", args(&["-m", "http.server"])),
             ("python3", args(&["-c", "print(1)"])),
+            ("python3", args(&["pipeline.py", "topic"])),
             ("sh", args(&["-c", "pytest"])),
         ] {
             assert!(

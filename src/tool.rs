@@ -5,7 +5,7 @@ mod load_skill;
 pub mod mcp;
 mod patch_file;
 mod path;
-mod process;
+pub(crate) mod process;
 mod read_file;
 mod run_command;
 mod search_text;

@@ -295,7 +295,7 @@ impl<P: ModelProvider> Orchestrator<P> {
             let plan: TaskPlan =
                 serde_json::from_str(&note.content).context("讨论中的结构化规划无法解析")?;
             plan.validate()?;
-            return SlicePlan::new(plan.slices);
+            return SlicePlan::new_with_budget(plan.slices, plan.execution_budget);
         }
 
         on_event(StreamEvent::Stage(ExecutionStage::Planning));

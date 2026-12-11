@@ -18,7 +18,7 @@ use uuid::Uuid;
 
 use crate::{
     model::{ExecutionReport, Message},
-    slice::SliceContract,
+    slice::{DagBudget, SliceContract, SlicePlan},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,6 +46,7 @@ pub enum WorkStatus {
     Blocked,
     Succeeded,
     Failed,
+    NeedsIntervention,
     Cancelled,
 }
 
@@ -58,6 +59,7 @@ impl WorkStatus {
             Self::Blocked => "blocked",
             Self::Succeeded => "succeeded",
             Self::Failed => "failed",
+            Self::NeedsIntervention => "needs_intervention",
             Self::Cancelled => "cancelled",
         }
     }
@@ -70,6 +72,7 @@ impl WorkStatus {
             "blocked" => Ok(Self::Blocked),
             "succeeded" => Ok(Self::Succeeded),
             "failed" => Ok(Self::Failed),
+            "needs_intervention" => Ok(Self::NeedsIntervention),
             "cancelled" => Ok(Self::Cancelled),
             _ => bail!("未知 WorkStatus：{value}"),
         }
@@ -80,10 +83,14 @@ impl WorkStatus {
 
         matches!(
             (self, next),
-            (Pending, Ready | Cancelled)
-                | (Ready, Running | Blocked | Cancelled)
-                | (Running, Blocked | Succeeded | Failed | Cancelled)
-                | (Blocked, Ready | Cancelled)
+            (Pending, Ready | Blocked | Cancelled)
+                | (Ready, Running | Blocked | NeedsIntervention | Cancelled)
+                | (
+                    Running,
+                    Blocked | Succeeded | Failed | NeedsIntervention | Cancelled
+                )
+                | (Blocked, Ready | Pending | Cancelled)
+                | (Failed, NeedsIntervention)
         )
     }
 }
@@ -125,6 +132,7 @@ pub struct WorkItem {
     pub status: WorkStatus,
     pub input: Value,
     pub result: Option<Value>,
+    pub blocked_reason: Option<String>,
     pub assigned_worker: Option<String>,
     pub lease_expires_at: Option<DateTime<Utc>>,
     pub attempt: u32,
@@ -176,6 +184,16 @@ pub struct StoredExecutionReport {
     pub report: ExecutionReport,
 }
 
+#[derive(Clone, Debug)]
+pub struct PlanRuntime {
+    pub plan_id: String,
+    pub budget: DagBudget,
+    pub elapsed_ms: u64,
+    pub resume_count: u32,
+    pub last_error_fingerprint: Option<String>,
+    pub repeated_error_count: u32,
+}
+
 pub struct LaneLease {
     lane_id: String,
     owner: String,
@@ -224,6 +242,7 @@ impl WorkStore {
                 status TEXT NOT NULL,
                 input_json TEXT NOT NULL,
                 result_json TEXT,
+                blocked_reason TEXT,
                 assigned_worker TEXT,
                 lease_expires_at TEXT,
                 attempt INTEGER NOT NULL,
@@ -276,8 +295,26 @@ impl WorkStore {
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 report_json TEXT NOT NULL,
                 created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS plan_runtime (
+                plan_id TEXT PRIMARY KEY,
+                budget_json TEXT NOT NULL,
+                elapsed_ms INTEGER NOT NULL,
+                resume_count INTEGER NOT NULL,
+                last_error_fingerprint TEXT,
+                repeated_error_count INTEGER NOT NULL,
+                updated_at TEXT NOT NULL
             );",
         )?;
+        let has_blocked_reason = connection
+            .prepare("PRAGMA table_info(work_items)")?
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .iter()
+            .any(|column| column == "blocked_reason");
+        if !has_blocked_reason {
+            connection.execute("ALTER TABLE work_items ADD COLUMN blocked_reason TEXT", [])?;
+        }
         crate::discussion::migrate(&connection)?;
 
         Ok(Self {
@@ -287,30 +324,7 @@ impl WorkStore {
     }
 
     pub fn create_lane(&self, objective: &str) -> anyhow::Result<LaneRecord> {
-        let now = Utc::now();
-        let lane = LaneRecord {
-            id: Uuid::new_v4().to_string(),
-            objective: objective.to_owned(),
-            status: LaneStatus::Active,
-            summary: None,
-            created_at: now,
-            updated_at: now,
-            version: 1,
-        };
-
-        self.connection.execute(
-            "INSERT INTO lanes
-             (id, objective, status, summary, created_at, updated_at, version)
-             VALUES (?1, ?2, ?3, NULL, ?4, ?4, 1)",
-            params![
-                lane.id,
-                lane.objective,
-                lane.status.as_str(),
-                now.to_rfc3339()
-            ],
-        )?;
-
-        Ok(lane)
+        insert_lane(&self.connection, objective)
     }
 
     pub fn create_work_item(
@@ -319,37 +333,7 @@ impl WorkStore {
         kind: &str,
         input: Value,
     ) -> anyhow::Result<WorkItem> {
-        let now = Utc::now();
-        let item = WorkItem {
-            id: Uuid::new_v4().to_string(),
-            lane_id: lane_id.to_owned(),
-            kind: kind.to_owned(),
-            status: WorkStatus::Pending,
-            input,
-            result: None,
-            assigned_worker: None,
-            lease_expires_at: None,
-            attempt: 0,
-            version: 1,
-            created_at: now,
-            updated_at: now,
-        };
-
-        self.connection.execute(
-            "INSERT INTO work_items
-             (id, lane_id, kind, status, input_json, result_json,
-              assigned_worker, lease_expires_at, attempt, version, created_at, updated_at)
-             VALUES (?1, ?2, ?3, 'pending', ?4, NULL, NULL, NULL, 0, 1, ?5, ?5)",
-            params![
-                item.id,
-                item.lane_id,
-                item.kind,
-                item.input.to_string(),
-                now.to_rfc3339()
-            ],
-        )?;
-
-        Ok(item)
+        insert_work_item(&self.connection, lane_id, kind, input)
     }
 
     pub fn create_vertical_slice(
@@ -368,14 +352,143 @@ impl WorkStore {
         )
     }
 
+    pub fn create_vertical_plan(
+        &mut self,
+        plan_id: &str,
+        objective: &str,
+        plan: &SlicePlan,
+    ) -> anyhow::Result<()> {
+        let plan = SlicePlan::new_with_budget(plan.slices().to_vec(), plan.budget().clone())?;
+        let transaction = self.transaction_with_immediate()?;
+        let mut work_item_by_slice = std::collections::BTreeMap::new();
+        for contract in plan.slices() {
+            let lane = insert_lane(&transaction, &format!("{objective} / {}", contract.title))?;
+            let item = insert_work_item(
+                &transaction,
+                &lane.id,
+                "vertical_slice",
+                serde_json::json!({
+                    "plan_id": plan_id,
+                    "contract": contract,
+                }),
+            )?;
+            work_item_by_slice.insert(contract.id.clone(), item.id);
+        }
+        for contract in plan.slices() {
+            for dependency in &contract.dependencies {
+                transaction.execute(
+                    "INSERT INTO work_item_dependencies (work_item_id, depends_on) VALUES (?1, ?2)",
+                    [
+                        &work_item_by_slice[&contract.id],
+                        &work_item_by_slice[dependency],
+                    ],
+                )?;
+            }
+        }
+        validate_persisted_dependencies(&transaction, plan_id)?;
+        transaction.execute(
+            "INSERT INTO plan_runtime
+             (plan_id, budget_json, elapsed_ms, resume_count, last_error_fingerprint, repeated_error_count, updated_at)
+             VALUES (?1, ?2, 0, 0, NULL, 0, ?3)",
+            params![
+                plan_id,
+                serde_json::to_string(plan.budget())?,
+                Utc::now().to_rfc3339()
+            ],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
     pub fn add_work_item_dependency(
-        &self,
+        &mut self,
         work_item_id: &str,
         depends_on: &str,
     ) -> anyhow::Result<()> {
-        self.connection.execute(
+        let transaction = self.transaction_with_immediate()?;
+        let plan_id = vertical_plan_id(&transaction, work_item_id)?;
+        if vertical_plan_id(&transaction, depends_on)? != plan_id {
+            bail!("依赖不能跨计划或指向非垂直切片");
+        }
+        transaction.execute(
             "INSERT INTO work_item_dependencies (work_item_id, depends_on) VALUES (?1, ?2)",
             [work_item_id, depends_on],
+        )?;
+        validate_persisted_dependencies(&transaction, &plan_id)?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn ensure_plan_runtime(
+        &mut self,
+        plan_id: &str,
+        budget: &DagBudget,
+    ) -> anyhow::Result<PlanRuntime> {
+        self.connection.execute(
+            "INSERT OR IGNORE INTO plan_runtime
+             (plan_id, budget_json, elapsed_ms, resume_count, last_error_fingerprint, repeated_error_count, updated_at)
+             VALUES (?1, ?2, 0, 0, NULL, 0, ?3)",
+            params![
+                plan_id,
+                serde_json::to_string(budget)?,
+                Utc::now().to_rfc3339()
+            ],
+        )?;
+        self.plan_runtime(plan_id)?
+            .context("计划运行状态初始化失败")
+    }
+
+    pub fn plan_runtime(&self, plan_id: &str) -> anyhow::Result<Option<PlanRuntime>> {
+        query_plan_runtime(&self.connection, plan_id)
+    }
+
+    pub fn add_plan_elapsed(
+        &mut self,
+        plan_id: &str,
+        elapsed: Duration,
+    ) -> anyhow::Result<PlanRuntime> {
+        let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+        self.connection.execute(
+            "UPDATE plan_runtime SET elapsed_ms = MIN(elapsed_ms + ?2, 9223372036854775807),
+             updated_at = ?3 WHERE plan_id = ?1",
+            params![plan_id, elapsed_ms, Utc::now().to_rfc3339()],
+        )?;
+        self.plan_runtime(plan_id)?.context("计划运行状态不存在")
+    }
+
+    pub fn register_plan_resume(&mut self, plan_id: &str) -> anyhow::Result<PlanRuntime> {
+        self.connection.execute(
+            "UPDATE plan_runtime SET resume_count = resume_count + 1, updated_at = ?2
+             WHERE plan_id = ?1",
+            params![plan_id, Utc::now().to_rfc3339()],
+        )?;
+        self.plan_runtime(plan_id)?.context("计划运行状态不存在")
+    }
+
+    pub fn record_plan_error(
+        &mut self,
+        plan_id: &str,
+        fingerprint: &str,
+    ) -> anyhow::Result<PlanRuntime> {
+        let current = self.plan_runtime(plan_id)?.context("计划运行状态不存在")?;
+        let repeated = if current.last_error_fingerprint.as_deref() == Some(fingerprint) {
+            current.repeated_error_count.saturating_add(1)
+        } else {
+            1
+        };
+        self.connection.execute(
+            "UPDATE plan_runtime SET last_error_fingerprint = ?2, repeated_error_count = ?3,
+             updated_at = ?4 WHERE plan_id = ?1",
+            params![plan_id, fingerprint, repeated, Utc::now().to_rfc3339()],
+        )?;
+        self.plan_runtime(plan_id)?.context("计划运行状态不存在")
+    }
+
+    pub fn clear_plan_error(&mut self, plan_id: &str) -> anyhow::Result<()> {
+        self.connection.execute(
+            "UPDATE plan_runtime SET last_error_fingerprint = NULL, repeated_error_count = 0,
+             updated_at = ?2 WHERE plan_id = ?1",
+            params![plan_id, Utc::now().to_rfc3339()],
         )?;
         Ok(())
     }
@@ -437,7 +550,7 @@ impl WorkStore {
     pub fn retry_vertical_slice(&self, id: &str) -> anyhow::Result<WorkItem> {
         let changed = self.connection.execute(
             "UPDATE work_items
-             SET status = 'ready', assigned_worker = NULL, lease_expires_at = NULL,
+             SET status = 'ready', blocked_reason = NULL, assigned_worker = NULL, lease_expires_at = NULL,
                  version = version + 1, updated_at = ?2
              WHERE id = ?1 AND status IN ('failed', 'cancelled')",
             params![id, Utc::now().to_rfc3339()],
@@ -461,7 +574,7 @@ impl WorkStore {
             .query_row(
                 "SELECT json_extract(input_json, '$.plan_id') FROM work_items
                  WHERE lane_id = ?1 AND kind = 'vertical_slice'
-                   AND status IN ('pending', 'ready', 'failed', 'cancelled')
+                   AND status IN ('pending', 'ready', 'failed', 'needs_intervention', 'cancelled')
                  ORDER BY updated_at DESC LIMIT 1",
                 [lane_id],
                 |row| row.get::<_, String>(0),
@@ -491,6 +604,16 @@ impl WorkStore {
         {
             bail!("原计划仍有运行中的切片，不能并发恢复");
         }
+        if let Some(item) = items
+            .iter()
+            .find(|item| item.status == WorkStatus::NeedsIntervention)
+        {
+            bail!(
+                "切片 {} 需要人工处理：{}",
+                item.id,
+                item.blocked_reason.as_deref().unwrap_or("未提供原因")
+            );
+        }
         let retry_ids = items
             .iter()
             .filter(|item| matches!(item.status, WorkStatus::Failed | WorkStatus::Cancelled))
@@ -498,7 +621,7 @@ impl WorkStore {
             .collect::<Vec<_>>();
         let changed = transaction.execute(
             "UPDATE work_items
-             SET status = 'ready', assigned_worker = NULL, lease_expires_at = NULL,
+             SET status = 'ready', blocked_reason = NULL, assigned_worker = NULL, lease_expires_at = NULL,
                  version = version + 1, updated_at = ?2
              WHERE kind = 'vertical_slice' AND json_extract(input_json, '$.plan_id') = ?1
                AND status IN ('failed', 'cancelled')",
@@ -507,6 +630,13 @@ impl WorkStore {
         if changed != retry_ids.len() {
             bail!("原计划切片恢复数量发生变化，请重新读取状态");
         }
+        transaction.execute(
+            "UPDATE work_items SET status = 'pending', blocked_reason = NULL,
+             version = version + 1, updated_at = ?2
+             WHERE kind = 'vertical_slice' AND json_extract(input_json, '$.plan_id') = ?1
+               AND status = 'blocked'",
+            params![plan_id, Utc::now().to_rfc3339()],
+        )?;
         transaction.commit()?;
         debug!(
             plan_id,
@@ -517,11 +647,75 @@ impl WorkStore {
         Ok(Some((plan_id, retry_ids)))
     }
 
+    pub fn block_failed_dependents(&mut self, plan_id: &str) -> anyhow::Result<usize> {
+        let transaction = self.transaction_with_immediate()?;
+        let changed = block_failed_dependents_tx(&transaction, plan_id)?;
+        transaction.commit()?;
+        Ok(changed)
+    }
+
+    pub fn mark_plan_needs_intervention(
+        &mut self,
+        plan_id: &str,
+        reason: &str,
+    ) -> anyhow::Result<()> {
+        let transaction = self.transaction_with_immediate()?;
+        let target = transaction
+            .query_row(
+                "SELECT id, version FROM work_items
+                 WHERE kind = 'vertical_slice' AND json_extract(input_json, '$.plan_id') = ?1
+                   AND status IN ('failed', 'ready', 'pending')
+                 ORDER BY CASE status WHEN 'failed' THEN 0 WHEN 'ready' THEN 1 ELSE 2 END,
+                          created_at LIMIT 1",
+                [plan_id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?)),
+            )
+            .optional()?;
+        let Some(target) = target else {
+            let already_marked = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM work_items
+                 WHERE kind = 'vertical_slice' AND json_extract(input_json, '$.plan_id') = ?1
+                   AND status = 'needs_intervention')",
+                [plan_id],
+                |row| row.get::<_, bool>(0),
+            )?;
+            if already_marked {
+                block_failed_dependents_tx(&transaction, plan_id)?;
+                transaction.commit()?;
+                return Ok(());
+            }
+            bail!("没有可标记为需要人工处理的切片");
+        };
+        let changed = transaction.execute(
+            "UPDATE work_items SET status = 'needs_intervention', blocked_reason = ?3,
+             assigned_worker = NULL, lease_expires_at = NULL,
+             version = version + 1, updated_at = ?4
+             WHERE id = ?1 AND version = ?2",
+            params![target.0, target.1, reason, Utc::now().to_rfc3339()],
+        )?;
+        if changed != 1 {
+            bail!("标记需要人工处理时工作单版本冲突");
+        }
+        block_failed_dependents_tx(&transaction, plan_id)?;
+        transaction.commit()?;
+        Ok(())
+    }
+
     pub fn transition_work_item(
         &self,
         id: &str,
         expected_version: u64,
         next: WorkStatus,
+    ) -> anyhow::Result<WorkItem> {
+        self.transition_work_item_with_reason(id, expected_version, next, None)
+    }
+
+    pub fn transition_work_item_with_reason(
+        &self,
+        id: &str,
+        expected_version: u64,
+        next: WorkStatus,
+        blocked_reason: Option<&str>,
     ) -> anyhow::Result<WorkItem> {
         let current = self.work_item(id)?;
 
@@ -538,12 +732,23 @@ impl WorkStore {
                 next.as_str()
             );
         }
+        if matches!(next, WorkStatus::Blocked | WorkStatus::NeedsIntervention)
+            && blocked_reason.is_none_or(|reason| reason.trim().is_empty())
+        {
+            bail!("Blocked 和 NeedsIntervention 必须提供原因");
+        }
 
         let changed = self.connection.execute(
             "UPDATE work_items
-             SET status = ?3, version = version + 1, updated_at = ?4
+             SET status = ?3, blocked_reason = ?4, version = version + 1, updated_at = ?5
              WHERE id = ?1 AND version = ?2",
-            params![id, expected_version, next.as_str(), Utc::now().to_rfc3339()],
+            params![
+                id,
+                expected_version,
+                next.as_str(),
+                blocked_reason,
+                Utc::now().to_rfc3339()
+            ],
         )?;
 
         if changed != 1 {
@@ -586,7 +791,7 @@ impl WorkStore {
 
         let changed = transaction.execute(
             "UPDATE work_items
-             SET status = 'running', assigned_worker = ?2, lease_expires_at = ?3,
+             SET status = 'running', blocked_reason = NULL, assigned_worker = ?2, lease_expires_at = ?3,
                  attempt = attempt + 1, version = version + 1, updated_at = ?4
              WHERE id = ?1 AND status = 'ready'",
             params![id, worker_id, expires.to_rfc3339(), now.to_rfc3339()],
@@ -624,7 +829,7 @@ impl WorkStore {
         let expires = now + lease;
         let changed = transaction.execute(
             "UPDATE work_items
-             SET status = 'running', assigned_worker = ?3, lease_expires_at = ?4,
+             SET status = 'running', blocked_reason = NULL, assigned_worker = ?3, lease_expires_at = ?4,
                  attempt = attempt + 1, version = version + 1, updated_at = ?5
              WHERE id = ?1 AND version = ?2 AND status = 'ready'",
             params![
@@ -724,7 +929,7 @@ impl WorkStore {
 
         let changed = self.connection.execute(
             "UPDATE work_items
-             SET status = 'succeeded', result_json = ?3, lease_expires_at = NULL,
+             SET status = 'succeeded', result_json = ?3, blocked_reason = NULL, lease_expires_at = NULL,
                  version = version + 1, updated_at = ?4
              WHERE id = ?1 AND version = ?2 AND status = 'running'",
             params![
@@ -782,7 +987,7 @@ impl WorkStore {
         }
         let changed = transaction.execute(
             "UPDATE work_items
-             SET status = 'succeeded', result_json = ?3, lease_expires_at = NULL,
+             SET status = 'succeeded', result_json = ?3, blocked_reason = NULL, lease_expires_at = NULL,
                  assigned_worker = NULL, version = version + 1, updated_at = ?4
              WHERE id = ?1 AND version = ?2 AND status = 'running'",
             params![
@@ -1244,7 +1449,7 @@ impl WorkStore {
 
     pub fn lane_work_items(&self, lane_id: &str) -> anyhow::Result<Vec<WorkItem>> {
         let mut statement = self.connection.prepare(
-            "SELECT id, lane_id, kind, status, input_json, result_json,
+            "SELECT id, lane_id, kind, status, input_json, result_json, blocked_reason,
                     assigned_worker, lease_expires_at, attempt, version, created_at, updated_at
              FROM work_items WHERE lane_id = ?1 ORDER BY created_at",
         )?;
@@ -1466,10 +1671,199 @@ fn hash_lane_messages(messages: &[Message]) -> anyhow::Result<String> {
     Ok(format!("sha256:{}", hex::encode(hasher.finalize())))
 }
 
+fn insert_lane(connection: &Connection, objective: &str) -> anyhow::Result<LaneRecord> {
+    let now = Utc::now();
+    let lane = LaneRecord {
+        id: Uuid::new_v4().to_string(),
+        objective: objective.to_owned(),
+        status: LaneStatus::Active,
+        summary: None,
+        created_at: now,
+        updated_at: now,
+        version: 1,
+    };
+    connection.execute(
+        "INSERT INTO lanes
+         (id, objective, status, summary, created_at, updated_at, version)
+         VALUES (?1, ?2, ?3, NULL, ?4, ?4, 1)",
+        params![
+            lane.id,
+            lane.objective,
+            lane.status.as_str(),
+            now.to_rfc3339()
+        ],
+    )?;
+    Ok(lane)
+}
+
+fn insert_work_item(
+    connection: &Connection,
+    lane_id: &str,
+    kind: &str,
+    input: Value,
+) -> anyhow::Result<WorkItem> {
+    let now = Utc::now();
+    let item = WorkItem {
+        id: Uuid::new_v4().to_string(),
+        lane_id: lane_id.to_owned(),
+        kind: kind.to_owned(),
+        status: WorkStatus::Pending,
+        input,
+        result: None,
+        blocked_reason: None,
+        assigned_worker: None,
+        lease_expires_at: None,
+        attempt: 0,
+        version: 1,
+        created_at: now,
+        updated_at: now,
+    };
+    connection.execute(
+        "INSERT INTO work_items
+         (id, lane_id, kind, status, input_json, result_json, blocked_reason,
+          assigned_worker, lease_expires_at, attempt, version, created_at, updated_at)
+         VALUES (?1, ?2, ?3, 'pending', ?4, NULL, NULL, NULL, NULL, 0, 1, ?5, ?5)",
+        params![
+            item.id,
+            item.lane_id,
+            item.kind,
+            item.input.to_string(),
+            now.to_rfc3339()
+        ],
+    )?;
+    Ok(item)
+}
+
+fn block_failed_dependents_tx(connection: &Connection, plan_id: &str) -> anyhow::Result<usize> {
+    let changed = connection.execute(
+        "WITH RECURSIVE descendants(id) AS (
+             SELECT id FROM work_items
+             WHERE kind = 'vertical_slice' AND json_extract(input_json, '$.plan_id') = ?1
+               AND status IN ('failed', 'needs_intervention')
+             UNION
+             SELECT d.work_item_id FROM work_item_dependencies d
+             JOIN descendants parent ON d.depends_on = parent.id
+         )
+         UPDATE work_items SET status = 'blocked',
+             blocked_reason = COALESCE(blocked_reason, '上游切片失败或需要人工处理'),
+             assigned_worker = NULL, lease_expires_at = NULL,
+             version = version + 1, updated_at = ?2
+         WHERE id IN (SELECT id FROM descendants)
+           AND status IN ('pending', 'ready', 'blocked')",
+        params![plan_id, Utc::now().to_rfc3339()],
+    )?;
+    Ok(changed)
+}
+
+fn query_plan_runtime(
+    connection: &Connection,
+    plan_id: &str,
+) -> anyhow::Result<Option<PlanRuntime>> {
+    let row = connection
+        .query_row(
+            "SELECT budget_json, elapsed_ms, resume_count, last_error_fingerprint,
+                    repeated_error_count FROM plan_runtime WHERE plan_id = ?1",
+            [plan_id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, u32>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, u32>(4)?,
+                ))
+            },
+        )
+        .optional()?;
+    row.map(
+        |(budget, elapsed_ms, resume_count, fingerprint, repeated)| {
+            Ok(PlanRuntime {
+                plan_id: plan_id.to_owned(),
+                budget: serde_json::from_str(&budget).context("计划预算 JSON 已损坏")?,
+                elapsed_ms: u64::try_from(elapsed_ms).unwrap_or(u64::MAX),
+                resume_count,
+                last_error_fingerprint: fingerprint,
+                repeated_error_count: repeated,
+            })
+        },
+    )
+    .transpose()
+}
+
+fn vertical_plan_id(connection: &Connection, work_item_id: &str) -> anyhow::Result<String> {
+    connection
+        .query_row(
+            "SELECT json_extract(input_json, '$.plan_id') FROM work_items
+             WHERE id = ?1 AND kind = 'vertical_slice'",
+            [work_item_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .context("垂直切片工作单不存在")
+}
+
+fn validate_persisted_dependencies(connection: &Connection, plan_id: &str) -> anyhow::Result<()> {
+    let ids = connection
+        .prepare(
+            "SELECT id FROM work_items
+             WHERE kind = 'vertical_slice' AND json_extract(input_json, '$.plan_id') = ?1",
+        )?
+        .query_map([plan_id], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<std::collections::BTreeSet<_>>>()?;
+    if ids.is_empty() {
+        bail!("计划 {plan_id} 没有垂直切片");
+    }
+    let mut dependencies = std::collections::BTreeMap::<String, Vec<String>>::new();
+    let mut statement = connection.prepare(
+        "SELECT d.work_item_id, d.depends_on FROM work_item_dependencies d
+         JOIN work_items w ON w.id = d.work_item_id
+         WHERE w.kind = 'vertical_slice' AND json_extract(w.input_json, '$.plan_id') = ?1",
+    )?;
+    let rows = statement.query_map([plan_id], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    for row in rows {
+        let (work_item_id, depends_on) = row?;
+        if work_item_id == depends_on || !ids.contains(&depends_on) {
+            bail!("工作单 {work_item_id} 存在自依赖、跨计划或未知依赖 {depends_on}");
+        }
+        dependencies
+            .entry(work_item_id)
+            .or_default()
+            .push(depends_on);
+    }
+    let mut visiting = std::collections::BTreeSet::new();
+    let mut visited = std::collections::BTreeSet::new();
+    for id in ids {
+        visit_persisted_dependency(&id, &dependencies, &mut visiting, &mut visited)?;
+    }
+    Ok(())
+}
+
+fn visit_persisted_dependency(
+    id: &str,
+    dependencies: &std::collections::BTreeMap<String, Vec<String>>,
+    visiting: &mut std::collections::BTreeSet<String>,
+    visited: &mut std::collections::BTreeSet<String>,
+) -> anyhow::Result<()> {
+    if visited.contains(id) {
+        return Ok(());
+    }
+    if !visiting.insert(id.to_owned()) {
+        bail!("工作单依赖存在环：{id}");
+    }
+    for dependency in dependencies.get(id).into_iter().flatten() {
+        visit_persisted_dependency(dependency, dependencies, visiting, visited)?;
+    }
+    visiting.remove(id);
+    visited.insert(id.to_owned());
+    Ok(())
+}
+
 fn query_work_item(connection: &Connection, id: &str) -> anyhow::Result<Option<WorkItem>> {
     let item = connection
         .query_row(
-            "SELECT id, lane_id, kind, status, input_json, result_json,
+            "SELECT id, lane_id, kind, status, input_json, result_json, blocked_reason,
                     assigned_worker, lease_expires_at, attempt, version, created_at, updated_at
              FROM work_items WHERE id = ?1",
             [id],
@@ -1484,9 +1878,9 @@ fn row_to_work_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<WorkItem> {
     let input = row.get::<_, String>(4)?;
     let result = row.get::<_, Option<String>>(5)?;
     let status = row.get::<_, String>(3)?;
-    let lease = row.get::<_, Option<String>>(7)?;
-    let created_at = row.get::<_, String>(10)?;
-    let updated_at = row.get::<_, String>(11)?;
+    let lease = row.get::<_, Option<String>>(8)?;
+    let created_at = row.get::<_, String>(11)?;
+    let updated_at = row.get::<_, String>(12)?;
 
     let parse_error = |message: String| {
         rusqlite::Error::FromSqlConversionFailure(
@@ -1509,13 +1903,14 @@ fn row_to_work_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<WorkItem> {
             .map(|text| serde_json::from_str(&text))
             .transpose()
             .map_err(|error| parse_error(error.to_string()))?,
-        assigned_worker: row.get(6)?,
+        blocked_reason: row.get(6)?,
+        assigned_worker: row.get(7)?,
         lease_expires_at: lease
             .map(|text| DateTime::parse_from_rfc3339(&text).map(|date| date.with_timezone(&Utc)))
             .transpose()
             .map_err(|error| parse_error(error.to_string()))?,
-        attempt: row.get(8)?,
-        version: row.get(9)?,
+        attempt: row.get(9)?,
+        version: row.get(10)?,
         created_at: DateTime::parse_from_rfc3339(&created_at)
             .map_err(|error| parse_error(error.to_string()))?
             .with_timezone(&Utc),
@@ -2047,8 +2442,14 @@ mod tests {
             value: "端到端价值".to_owned(),
             execution_input: "实现并验证".to_owned(),
             acceptance_criteria: vec!["测试通过".to_owned()],
+            acceptance: Vec::new(),
             test_seam: None,
             dependencies: Vec::new(),
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            exclusive_resources: Vec::new(),
+            retry: crate::slice::RetryPolicy::default(),
+            failure_policy: crate::slice::FailurePolicy::default(),
             lane_type: "default".to_owned(),
         };
         let lane_a = store.create_lane("A")?;
@@ -2076,6 +2477,124 @@ mod tests {
         let recovered = store.retry_vertical_slice(&b.id)?;
         assert_eq!(recovered.status, WorkStatus::Ready);
         assert_eq!(store.vertical_slice_frontier("plan")?[0].id, b.id);
+        Ok(())
+    }
+
+    #[test]
+    fn persisted_dependency_cycle_is_rejected_without_overwriting_graph() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut store = WorkStore::open(&directory.path().join("work.db"))?;
+        let lane_a = store.create_lane("A")?;
+        let lane_b = store.create_lane("B")?;
+        let mut contract_a = SliceContract::single("A", "执行 A");
+        contract_a.id = "a".to_owned();
+        let mut contract_b = SliceContract::single("B", "执行 B");
+        contract_b.id = "b".to_owned();
+        let a = store.create_vertical_slice("plan", &lane_a.id, &contract_a)?;
+        let b = store.create_vertical_slice("plan", &lane_b.id, &contract_b)?;
+        store.add_work_item_dependency(&b.id, &a.id)?;
+        assert!(store.add_work_item_dependency(&a.id, &b.id).is_err());
+        let frontier = store.vertical_slice_frontier("plan")?;
+        assert_eq!(frontier.len(), 1);
+        assert_eq!(frontier[0].id, a.id);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_parent_blocks_descendants_and_resume_clears_block() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut store = WorkStore::open(&directory.path().join("work.db"))?;
+        let mut a = SliceContract::single("A", "执行 A");
+        a.id = "a".to_owned();
+        let mut b = SliceContract::single("B", "执行 B");
+        b.id = "b".to_owned();
+        b.dependencies = vec!["a".to_owned()];
+        let mut c = SliceContract::single("C", "执行 C");
+        c.id = "c".to_owned();
+        c.dependencies = vec!["b".to_owned()];
+        let plan = SlicePlan::new(vec![a, b, c])?;
+        store.create_vertical_plan("plan", "目标", &plan)?;
+        let items = store.vertical_slice_items("plan")?;
+        let running_a = store.start_work_item_by_id(&items[0].id)?;
+        store.complete_work_item(&running_a.id, running_a.version, serde_json::json!({}))?;
+        let running_b = store.start_work_item_by_id(&items[1].id)?;
+        store.transition_work_item(&running_b.id, running_b.version, WorkStatus::Failed)?;
+        store.block_failed_dependents("plan")?;
+        let blocked = store.work_item(&items[2].id)?;
+        assert_eq!(blocked.status, WorkStatus::Blocked);
+        assert!(blocked.blocked_reason.is_some());
+        store.retry_vertical_plan_for_lane(&items[1].lane_id)?;
+        assert_eq!(store.work_item(&items[2].id)?.status, WorkStatus::Pending);
+        assert_eq!(store.work_item(&items[1].id)?.status, WorkStatus::Ready);
+        Ok(())
+    }
+
+    #[test]
+    fn plan_runtime_accumulates_budget_and_error_fingerprint_counts() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut store = WorkStore::open(&directory.path().join("work.db"))?;
+        let plan = SlicePlan::single("目标", "执行");
+        store.create_vertical_plan("plan", "目标", &plan)?;
+        store.add_plan_elapsed("plan", Duration::from_millis(25))?;
+        assert_eq!(store.register_plan_resume("plan")?.resume_count, 1);
+        store.record_plan_error("plan", "same")?;
+        assert_eq!(
+            store
+                .record_plan_error("plan", "same")?
+                .repeated_error_count,
+            2
+        );
+        assert_eq!(
+            store.plan_runtime("plan")?.expect("运行状态").elapsed_ms,
+            25
+        );
+        store.clear_plan_error("plan")?;
+        assert_eq!(
+            store
+                .plan_runtime("plan")?
+                .expect("运行状态")
+                .repeated_error_count,
+            0
+        );
+        store.mark_plan_needs_intervention("plan", "预算耗尽")?;
+        store.mark_plan_needs_intervention("plan", "预算耗尽")?;
+        Ok(())
+    }
+
+    #[test]
+    fn existing_work_db_is_migrated_with_blocked_reason() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("work.db");
+        Connection::open(&path)?.execute_batch(
+            "CREATE TABLE work_items (
+                id TEXT PRIMARY KEY,
+                lane_id TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                status TEXT NOT NULL,
+                input_json TEXT NOT NULL,
+                result_json TEXT,
+                assigned_worker TEXT,
+                lease_expires_at TEXT,
+                attempt INTEGER NOT NULL,
+                version INTEGER NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )",
+        )?;
+        let store = WorkStore::open(&path)?;
+        let columns = store
+            .connection
+            .prepare("PRAGMA table_info(work_items)")?
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert!(columns.iter().any(|column| column == "blocked_reason"));
+        let lane = store.create_lane("迁移")?;
+        assert_eq!(
+            store
+                .create_work_item(&lane.id, "test", serde_json::json!({}))?
+                .blocked_reason,
+            None
+        );
         Ok(())
     }
 }

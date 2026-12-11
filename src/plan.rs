@@ -1,7 +1,7 @@
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::slice::{SliceContract, SlicePlan};
+use crate::slice::{DagBudget, SliceContract, SlicePlan};
 
 pub const PLAN_NOTE_TITLE: &str = "结构化执行规划";
 
@@ -33,6 +33,8 @@ pub struct TaskPlan {
     pub risks: Vec<String>,
     #[serde(default = "default_plan_budget")]
     pub budget: String,
+    #[serde(default)]
+    pub execution_budget: DagBudget,
 }
 
 fn default_task_class() -> String {
@@ -63,7 +65,8 @@ impl TaskPlan {
                 bail!("规划字段 {name} 不能为空");
             }
         }
-        SlicePlan::new(self.slices.clone()).context("规划切片无效")?;
+        SlicePlan::new_with_budget(self.slices.clone(), self.execution_budget.clone())
+            .context("规划切片无效")?;
         Ok(())
     }
 
@@ -82,8 +85,11 @@ impl TaskPlan {
             }
         }
         output.push_str(&format!(
-            "\n**推荐路径**\n{}\n\n**资源预算**\n{}\n",
-            self.selected_approach, self.budget
+            "\n**推荐路径**\n{}\n\n**资源预算**\n{}\n\n**宿主执行预算**\n```json\n{}\n```\n",
+            self.selected_approach,
+            self.budget,
+            serde_json::to_string_pretty(&self.execution_budget)
+                .unwrap_or_else(|_| "预算序列化失败".to_owned())
         ));
         push_list(&mut output, "风险与恢复边界", &self.risks);
         output.push_str("\n**垂直切片**\n");
@@ -141,6 +147,7 @@ mod tests {
             slices: vec![SliceContract::single("视频闭环", "生成并验证 3 秒视频")],
             risks: vec!["外部模型不可用则保留失败".to_owned()],
             budget: "最多 2 次模型修复".to_owned(),
+            execution_budget: DagBudget::default(),
         };
         plan.validate()?;
         let rendered = plan.render_markdown();

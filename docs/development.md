@@ -158,8 +158,13 @@ MCP Server 在 `config.extends.toml` 的 `[[mcp.servers]]` 中声明。`src/tool
 - 串行和并行 DAG 恢复；
 - 工作单 ID、Lane ID 和 attempt 保持；
 - 启动恢复不重新创建 DAG；
+- 产物依赖、共享资源、重复产物、自依赖、未知依赖和环；
+- 固定并行窗口、单切片及总领取预算、恢复和累计耗时预算；
+- 相同错误跨恢复熔断、`needs_intervention`、递归 `blocked_reason` 及恢复解除；
+- 旧工作库 `blocked_reason` 迁移和 `plan_runtime` 持久化；
+- 结构化 test／artifact／media 验收的成功、失败、路径逃逸和外部命令上限；
 - 真实模型端到端复验；
-- `cargo test`、`go test ./...`、npm `test` / `test:unit` / `test:integration`、`python -m pytest` / `pytest` 的命令白名单与 Evidence 分类必须共用 `src/tool/test_command.rs` 的判定，新增测试接缝时同步验证可执行性和证据有效性。
+- `cargo test`、`go test ./...`、npm `test` / `test:unit` / `test:integration`、`python -m pytest` / `pytest` 的命令白名单与 Evidence 分类必须共用 `src/tool/test_command.rs` 的判定，新增测试接缝时同步验证可执行性和证据有效性。工作区内 Python `.py` 脚本只作为经审批的工程入口，最长运行 300 秒，不得加入该测试判定；新增此类入口时必须覆盖真实执行、缺失文件、绝对路径、`..` 和 symlink 逃逸。
 
 同步更新 `docs/execution-and-evidence.md` 和 `docs/decisions.md`。
 

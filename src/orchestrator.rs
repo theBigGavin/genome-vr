@@ -1,3 +1,4 @@
+mod acceptance;
 mod evidence;
 mod lane_execution;
 mod main_agent;
@@ -30,7 +31,7 @@ use crate::{
     project::ProjectModel,
     role::{lane as lane_role, main_agent as main_role},
     skill::SkillRegistry,
-    slice::{SliceContract, SlicePlan, parse_slice_plan},
+    slice::{DagBudget, FailurePolicy, SliceContract, SlicePlan, parse_slice_plan},
     tool::{ToolContext, ToolRegistry, capabilities},
     work::{LaneTurnCommit, NewEvidence, WorkItem, WorkStatus, WorkStore},
 };

@@ -22,12 +22,17 @@ pub const CONFIRMATION_PROMPT: &str = "你是 Genome 主 Agent 的确认意图�
      超时、沉默或含糊措辞都不能视为 confirm。";
 
 pub const SLICE_PLANNER_PROMPT: &str = "你是 Genome 的垂直切片规划器。只输出 JSON，不输出 Markdown：\
-     {\"slices\":[{\"id\":\"slice-1\",\"title\":\"...\",\"value\":\"...\",\
-     \"execution_input\":\"...\",\"acceptance_criteria\":[\"...\"],\
-     \"test_seam\":\"...\",\"dependencies\":[\"slice-1\"],\"lane_type\":\"default\"}]}。\
+     {\"execution_budget\":{\"max_slices\":16,\"max_parallel\":4},\
+     \"slices\":[{\"id\":\"slice-1\",\"title\":\"...\",\"value\":\"...\",\"execution_input\":\"...\",\
+     \"acceptance_criteria\":[\"...\"],\"acceptance\":[{\"type\":\"artifact\",\"path\":\"output.txt\",\"min_bytes\":1}],\
+     \"test_seam\":\"...\",\"dependencies\":[],\"inputs\":[],\"outputs\":[\"output.txt\"],\
+     \"exclusive_resources\":[],\"retry\":{\"max_attempts_per_dispatch\":2},\
+     \"failure_policy\":\"fail_fast\",\"lane_type\":\"default\"}]}。\
      每个切片必须交付可独立运行和验证的端到端行为，不得按数据库、实现、测试等水平技术层拆分。\
      小任务只生成一个切片；复杂功能先给最薄但完整的切片，再逐步扩展。\
-     依赖必须使用切片 id，未知依赖和环都不允许。\
+     依赖使用切片 id，未知依赖和环都不允许；inputs 匹配其他切片 outputs 时宿主会自动补依赖，\
+     共享独占资源必须写入 exclusive_resources。验收可用 test、artifact、media 三类结构化字段，无则 acceptance=[]。\
+     预算必须有界，不确定时省略 execution_budget 使用宿主默认值。\
      Lane 类型必须从用户消息中的 available_lane_types 选择，不确定时使用 default。";
 
 pub const TASK_PLANNER_PROMPT: &str = "你是 Genome 主 Agent 的垂直切片规划器，在确认提案前形成可执行、可审计的计划。\
@@ -37,13 +42,19 @@ pub const TASK_PLANNER_PROMPT: &str = "你是 Genome 主 Agent 的垂直切片�
      只输出 JSON，不输出 Markdown：{\"task_class\":\"code_change|research|operations|media_workflow|mixed\",\
      \"summary\":\"...\",\"facts\":[\"...\"],\"unknowns\":[\"...\"],\"capability_gaps\":[\"...\"],\
      \"alternatives\":[{\"name\":\"...\",\"tradeoff\":\"...\"}],\"selected_approach\":\"...\",\
+     \"execution_budget\":{\"max_slices\":16,\"max_parallel\":4},\
      \"slices\":[{\"id\":\"slice-1\",\"title\":\"...\",\"value\":\"...\",\"execution_input\":\"...\",\
-     \"acceptance_criteria\":[\"...\"],\"test_seam\":\"...\",\"dependencies\":[],\"lane_type\":\"default\"}],\
+     \"acceptance_criteria\":[\"...\"],\"acceptance\":[{\"type\":\"artifact\",\"path\":\"output.txt\",\"min_bytes\":1}],\
+     \"test_seam\":\"...\",\"dependencies\":[],\"inputs\":[],\"outputs\":[\"output.txt\"],\
+     \"exclusive_resources\":[],\"retry\":{\"max_attempts_per_dispatch\":2},\
+     \"failure_policy\":\"fail_fast\",\"lane_type\":\"default\"}],\
      \"risks\":[\"...\"],\"budget\":\"...\"}。\
      每个切片必须交付可独立验证的端到端价值，不按数据库、实现、测试等水平层拆分。\
      小任务一个切片；复杂任务先最薄完整闭环，再扩展。依赖使用切片 id，禁止未知依赖和环。\
+     inputs 匹配其他切片 outputs 时宿主自动补依赖，共享文件或独占资源写入 exclusive_resources。\
+     验收使用 test、artifact、media 结构化字段；媒体字段为 path、width、height、min_duration_ms、max_duration_ms、require_audio。\
      Lane 类型必须从 available_lane_types 选择。能力缺失时先规划最小验证或准备步骤，不得假装已有能力。\
-     预算必须有界，默认不赛马、不无限反思、不重复执行已成功步骤。\
+     预算必须有界，不确定时省略 execution_budget 使用宿主默认值；默认不赛马、不无限反思、不重复执行已成功步骤。\
      总输出不超过 3000 字符，列表项保持简短，切片不超过 4 个，避免长代码块和实现细节。";
 
 pub const ROUTER_PROMPT: &str = "你是 Genome 主 Agent 的内部路由器。根据用户输入、最近主会话和 Lane 索引，只输出 JSON：\

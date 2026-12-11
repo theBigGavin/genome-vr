@@ -76,11 +76,11 @@ impl CancellationToken {
 }
 
 #[derive(Debug)]
-pub(super) struct ProcessOutput {
-    pub(super) status: ExitStatus,
-    pub(super) stdout: Vec<u8>,
-    pub(super) stderr: Vec<u8>,
-    pub(super) output_truncated: bool,
+pub(crate) struct ProcessOutput {
+    pub(crate) status: ExitStatus,
+    pub(crate) stdout: Vec<u8>,
+    pub(crate) stderr: Vec<u8>,
+    pub(crate) output_truncated: bool,
 }
 
 struct Capture {
@@ -89,7 +89,7 @@ struct Capture {
 }
 
 /// 运行子进程，支持输出限制、超时和协作式取消。
-pub(super) fn run_bounded(
+pub(crate) fn run_bounded(
     mut command: Command,
     timeout: Duration,
     cancellation: &CancellationToken,

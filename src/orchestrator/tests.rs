@@ -288,6 +288,55 @@ impl ModelProvider for ParallelProvider {
     }
 }
 
+#[derive(Clone)]
+struct BoundedParallelProvider {
+    active: Arc<AtomicUsize>,
+    maximum_active: Arc<AtomicUsize>,
+}
+
+impl ModelProvider for BoundedParallelProvider {
+    async fn complete(
+        &mut self,
+        messages: &[Message],
+        _tools: &[ToolDefinition],
+    ) -> anyhow::Result<AssistantMessage> {
+        let system = messages
+            .first()
+            .and_then(|message| message.content.as_deref())
+            .unwrap_or_default();
+        if system.contains("内部路由器") {
+            return Ok(text_message(
+                r#"{"action":"new","objective":"限制并行功能"}"#,
+            ));
+        }
+        if system.contains("垂直切片规划器") {
+            return Ok(text_message(
+                r#"{"execution_budget":{"max_parallel":2},"slices":[{"id":"a","title":"窗口第一片","value":"独立行为 A","execution_input":"实现 A","acceptance_criteria":[],"dependencies":[]},{"id":"b","title":"窗口第二片","value":"独立行为 B","execution_input":"实现 B","acceptance_criteria":[],"dependencies":[]},{"id":"c","title":"窗口第三片","value":"独立行为 C","execution_input":"实现 C","acceptance_criteria":[],"dependencies":[]}]}"#,
+            ));
+        }
+        let active = self
+            .active
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        self.maximum_active
+            .fetch_max(active, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        self.active
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        let content = messages
+            .last()
+            .and_then(|message| message.content.as_deref())
+            .unwrap_or_default();
+        if content.contains("窗口第三片") {
+            Ok(text_message("第三片完成"))
+        } else if content.contains("窗口第二片") {
+            Ok(text_message("第二片完成"))
+        } else {
+            Ok(text_message("第一片完成"))
+        }
+    }
+}
+
 #[derive(Default)]
 struct ParallelRecoveryState {
     second_calls: usize,
@@ -523,6 +572,12 @@ fn gate_contract() -> SliceContract {
         acceptance_criteria: vec!["测试通过".to_owned()],
         test_seam: Some("cargo test".to_owned()),
         dependencies: Vec::new(),
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        exclusive_resources: Vec::new(),
+        acceptance: Vec::new(),
+        retry: crate::slice::RetryPolicy::default(),
+        failure_policy: crate::slice::FailurePolicy::default(),
         lane_type: "default".to_owned(),
     }
 }
@@ -1434,6 +1489,12 @@ async fn lane_profile_scopes_role_skills_and_mcp_without_mutating_globals() -> a
         acceptance_criteria: vec!["完成审查".to_owned()],
         test_seam: None,
         dependencies: Vec::new(),
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        exclusive_resources: Vec::new(),
+        acceptance: Vec::new(),
+        retry: crate::slice::RetryPolicy::default(),
+        failure_policy: crate::slice::FailurePolicy::default(),
         lane_type: "review".to_owned(),
     };
     let result = orchestrator
@@ -1592,7 +1653,13 @@ async fn failed_vertical_plan_resumes_original_dag_without_new_lanes() -> anyhow
     assert_eq!(lanes_before.len(), 3);
     assert_eq!(items_before[0].status, WorkStatus::Succeeded);
     assert_eq!(items_before[1].status, WorkStatus::Failed);
-    assert_eq!(items_before[2].status, WorkStatus::Pending);
+    assert_eq!(items_before[2].status, WorkStatus::Blocked);
+    assert!(
+        items_before[2]
+            .blocked_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("上游切片失败"))
+    );
     let original_ids = items_before
         .iter()
         .map(|item| item.id.clone())
@@ -1603,8 +1670,12 @@ async fn failed_vertical_plan_resumes_original_dag_without_new_lanes() -> anyhow
         .recover_interrupted_work(chrono::Utc::now())?;
     assert_eq!(recovery.reopened_proposals, 1);
     assert_eq!(
-        recovery.cancelled_work_items, 1,
-        "未开始切片应保留为可恢复取消状态"
+        recovery.cancelled_work_items, 0,
+        "上游失败的下游切片应保留 blocked 原因，而不是改为取消"
+    );
+    assert_eq!(
+        orchestrator.store.work_item(&items_before[2].id)?.status,
+        WorkStatus::Blocked
     );
     let continuation = orchestrator
         .pending_proposal()?
@@ -1764,6 +1835,185 @@ async fn parallel_partial_failure_resumes_only_the_original_failed_slice() -> an
             .count(),
         3
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn frontier_uses_bounded_parallel_windows() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = WorkStore::open(&directory.path().join("work.db"))?;
+    let active = Arc::new(AtomicUsize::new(0));
+    let maximum_active = Arc::new(AtomicUsize::new(0));
+    let provider = BoundedParallelProvider {
+        active: Arc::clone(&active),
+        maximum_active: Arc::clone(&maximum_active),
+    };
+    let mut orchestrator = Orchestrator::new(provider, store).with_vertical_slicing(true);
+    let _events = orchestrator.enable_background();
+    orchestrator.handle("实现三个独立功能").await?;
+    let proposal = orchestrator.pending_proposal()?.expect("应创建提案");
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        orchestrator.dispatch_proposal(&proposal, &mut |_| {}),
+    )
+    .await??;
+    assert!(result.answer.contains("第三片完成"));
+    assert_eq!(maximum_active.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert!(
+        orchestrator
+            .store
+            .vertical_slice_items(&proposal.id)?
+            .iter()
+            .all(|item| item.status == WorkStatus::Succeeded)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn repeated_error_across_resume_enters_needs_intervention() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = WorkStore::open(&directory.path().join("work.db"))?;
+    let provider = FallibleProvider {
+        replies: VecDeque::from([
+            Ok(text_message(r#"{"action":"new","objective":"重复失败"}"#)),
+            Ok(text_message(
+                r#"{"slices":[{"id":"a","title":"失败片","value":"行为","execution_input":"执行","acceptance_criteria":[],"dependencies":[]}]}"#,
+            )),
+            Err(anyhow::anyhow!("确定性失败")),
+            Err(anyhow::anyhow!("确定性失败")),
+            Err(anyhow::anyhow!("确定性失败")),
+            Err(anyhow::anyhow!("确定性失败")),
+        ]),
+    };
+    let mut orchestrator = Orchestrator::new(provider, store).with_vertical_slicing(true);
+    orchestrator.handle("执行").await?;
+    let original = orchestrator.pending_proposal()?.expect("原提案");
+    orchestrator
+        .resolve_pending_proposal(true, &mut |_| {})
+        .await
+        .unwrap_err();
+    orchestrator.handle("继续").await?;
+    let continuation = orchestrator.pending_proposal()?.expect("恢复提案");
+    let error = orchestrator
+        .dispatch_proposal(&continuation, &mut |_| {})
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("相同错误已连续出现 2 次"));
+    let items = orchestrator.store.vertical_slice_items(&original.id)?;
+    assert_eq!(items[0].status, WorkStatus::NeedsIntervention);
+    assert!(
+        orchestrator
+            .store
+            .retry_vertical_plan_for_lane(&items[0].lane_id)
+            .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn slice_attempt_budget_stops_before_another_model_call() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = WorkStore::open(&directory.path().join("work.db"))?;
+    let provider = FallibleProvider {
+        replies: VecDeque::from([
+            Ok(text_message(r#"{"action":"new","objective":"预算失败"}"#)),
+            Ok(text_message(
+                r#"{"execution_budget":{"max_slice_attempts":1,"max_total_slice_attempts":1,"max_repeated_errors":8},"slices":[{"id":"a","title":"预算片","value":"行为","execution_input":"执行","acceptance_criteria":[],"dependencies":[]}]}"#,
+            )),
+            Err(anyhow::anyhow!("第一次失败")),
+            Err(anyhow::anyhow!("第二次失败")),
+        ]),
+    };
+    let mut orchestrator = Orchestrator::new(provider, store).with_vertical_slicing(true);
+    orchestrator.handle("执行").await?;
+    let original = orchestrator.pending_proposal()?.expect("原提案");
+    orchestrator
+        .resolve_pending_proposal(true, &mut |_| {})
+        .await
+        .unwrap_err();
+    orchestrator.handle("继续").await?;
+    let continuation = orchestrator.pending_proposal()?.expect("恢复提案");
+    let error = orchestrator
+        .dispatch_proposal(&continuation, &mut |_| {})
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("总领取次数将超过预算"));
+    assert_eq!(
+        orchestrator.store.vertical_slice_items(&original.id)?[0].status,
+        WorkStatus::NeedsIntervention
+    );
+    assert_eq!(orchestrator.provider.replies.len(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn elapsed_budget_survives_resume() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = WorkStore::open(&directory.path().join("work.db"))?;
+    let provider = FallibleProvider {
+        replies: VecDeque::from([
+            Ok(text_message(r#"{"action":"new","objective":"耗时预算"}"#)),
+            Ok(text_message(
+                r#"{"execution_budget":{"max_elapsed_seconds":60,"max_repeated_errors":8},"slices":[{"id":"a","title":"耗时片","value":"行为","execution_input":"执行","acceptance_criteria":[],"dependencies":[]}]}"#,
+            )),
+            Err(anyhow::anyhow!("第一次失败")),
+            Err(anyhow::anyhow!("第二次失败")),
+        ]),
+    };
+    let mut orchestrator = Orchestrator::new(provider, store).with_vertical_slicing(true);
+    orchestrator.handle("执行").await?;
+    let original = orchestrator.pending_proposal()?.expect("原提案");
+    orchestrator
+        .resolve_pending_proposal(true, &mut |_| {})
+        .await
+        .unwrap_err();
+    orchestrator
+        .store
+        .add_plan_elapsed(&original.id, std::time::Duration::from_secs(60))?;
+    orchestrator.handle("继续").await?;
+    let continuation = orchestrator.pending_proposal()?.expect("恢复提案");
+    let error = orchestrator
+        .dispatch_proposal(&continuation, &mut |_| {})
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("累计耗时预算已耗尽"));
+    assert_eq!(
+        orchestrator.store.vertical_slice_items(&original.id)?[0].status,
+        WorkStatus::NeedsIntervention
+    );
+    assert_eq!(orchestrator.provider.replies.len(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn continue_independent_finishes_sibling_slices_before_reporting_failure()
+-> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = WorkStore::open(&directory.path().join("work.db"))?;
+    let provider = FallibleProvider {
+        replies: VecDeque::from([
+            Ok(text_message(r#"{"action":"new","objective":"独立分支"}"#)),
+            Ok(text_message(
+                r#"{"slices":[{"id":"a","title":"成功甲","value":"A","execution_input":"执行 A","acceptance_criteria":[],"dependencies":[]},{"id":"b","title":"失败乙","value":"B","execution_input":"执行 B","acceptance_criteria":[],"failure_policy":"continue_independent","dependencies":[]},{"id":"c","title":"成功丙","value":"C","execution_input":"执行 C","acceptance_criteria":[],"dependencies":[]}]}"#,
+            )),
+            Ok(text_message("甲完成")),
+            Err(anyhow::anyhow!("乙失败一")),
+            Err(anyhow::anyhow!("乙失败二")),
+            Ok(text_message("丙完成")),
+        ]),
+    };
+    let mut orchestrator = Orchestrator::new(provider, store).with_vertical_slicing(true);
+    orchestrator.handle("执行").await?;
+    let proposal = orchestrator.pending_proposal()?.expect("原提案");
+    let error = orchestrator
+        .resolve_pending_proposal(true, &mut |_| {})
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("独立分支已执行完毕"));
+    let items = orchestrator.store.vertical_slice_items(&proposal.id)?;
+    assert_eq!(items[0].status, WorkStatus::Succeeded);
+    assert_eq!(items[1].status, WorkStatus::Failed);
+    assert_eq!(items[2].status, WorkStatus::Succeeded);
     Ok(())
 }
 

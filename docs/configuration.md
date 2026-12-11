@@ -175,7 +175,7 @@ no_proxy = [
 
 ## 10. 安全与本地文件
 
-`run_command` 仅开放受控 Cargo 命令、只读 Git 操作，以及 `go build` / `go test` / `go vet`、只读 `gofmt -l`、`npm test` / `npm run test`（含 unit/integration 脚本）和 `python -m pytest` / `pytest`。命令白名单与 Evidence 共用同一测试命令判定，任意构建脚本、Python 模块或 Shell 命令不能借测试名义执行。审批型写入、补丁和命令工具使用与审批 broker 一致的 600 秒等待上限，普通工具仍使用默认 10 秒超时，避免人工审批尚未完成就被工具超时取消。
+`run_command` 开放受控 Cargo 命令、只读 Git 操作，以及 `go build` / `go test` / `go vet`、只读 `gofmt -l`、`npm test` / `npm run test`（含 unit/integration 脚本）和 `python -m pytest` / `pytest`。此外，经真实用户审批后，`python` / `python3` 可运行当前工作区内已存在的 `.py` 入口文件及其参数，进程默认 30 秒、最长 300 秒；入口不得是绝对路径或包含 `..`，canonicalize 后的文件及 symlink 目标必须仍位于工作区。`python -c`、非 pytest 的 `python -m` 和 Shell 命令仍被拒绝。Python 脚本不是结构化测试命令，不能借脚本中的测试文本产生成功 Evidence。命令白名单与 Evidence 继续共用 `src/tool/test_command.rs` 的测试判定。审批型写入、补丁和命令工具使用与审批 broker 一致的 600 秒等待上限，普通工具仍使用默认 10 秒超时，避免人工审批尚未完成就被工具超时取消。
 
 `.gitignore` 忽略 `config.extends.toml`，本地密钥不得写入入库的 base 或 advance。配置文件权限、环境变量密钥注入或 Secret Manager 可作为后续增强，但不能以文档承诺代替实际实现。
 
@@ -195,6 +195,6 @@ default = "/path/to/your/project"
 - 相对路径解析到上述默认根目录，绝对路径直接使用；
 - `scan_timeout_ms` 必须大于零。项目扫描在独立阻塞线程中执行，超时后当前任务明确失败，不会永久占用 `background_active`；操作系统目录调用不能被安全强杀，因此不承诺底层 I/O 被强制取消。
 
-启用 `vertical_slicing` 时，新任务在确认前生成结构化 `TaskPlan`，包含任务类型、事实、未决问题、能力缺口、备选方案、选定路径、切片、风险和预算。规划只开放 `read_file`、`list_dir`、`search_text` 和无副作用的 `probe_capability`，不开放写文件、命令执行或未知副作用的 MCP。规划原始 JSON 作为 Discussion 笔记保存并参与目标版本哈希，执行直接采用已确认切片，不重复调用规划模型；讨论后会更新规划，旧提案没有结构化笔记时保留原有一次性切片规划路径。无效或截断的规划 JSON 最多进行一次紧凑修复，修复后仍无效则明确失败，不静默退化为单切片。
+启用 `vertical_slicing` 时，新任务在确认前生成结构化 `TaskPlan`，包含任务类型、事实、未决问题、能力缺口、备选方案、选定路径、切片、风险、自然语言预算和数值 `execution_budget`。切片同时保留散文说明与产物输入输出、独占资源、结构化验收、重试及失败策略。规划只开放 `read_file`、`list_dir`、`search_text` 和无副作用的 `probe_capability`，不开放写文件、命令执行或未知副作用的 MCP。规划原始 JSON 作为 Discussion 笔记保存并参与目标版本哈希，执行直接采用已确认切片，不重复调用规划模型；讨论后会更新规划，旧提案没有结构化笔记时保留原有一次性切片规划路径。无效或截断的规划 JSON 最多进行一次紧凑修复，修复后仍无效则明确失败，不静默退化为单切片。预算默认值、硬上限、并行窗口、熔断及结构化验收见[执行、恢复与证据](execution-and-evidence.md)。
 
 能力过滤不是操作系统沙箱。文件路径 canonicalize 检查、命令白名单和 TUI 审批共同构成应用层边界；执行不受信任项目时仍应使用操作系统级隔离。

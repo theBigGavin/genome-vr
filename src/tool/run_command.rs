@@ -1,4 +1,10 @@
-use std::{path::PathBuf, process::Command, sync::Arc, time::Duration};
+use std::{
+    ffi::OsStr,
+    path::{Component, Path, PathBuf},
+    process::Command,
+    sync::Arc,
+    time::Duration,
+};
 
 use anyhow::{Context, bail};
 use serde::Deserialize;
@@ -7,14 +13,14 @@ use tracing::debug;
 use super::{Tool, ToolContext, WorkspaceRoot, process::run_bounded, workspace_root};
 
 const MAX_ARGS: usize = 32;
-const MAX_TIMEOUT_SECS: u64 = 60;
+const MAX_TIMEOUT_SECS: u64 = 300;
 
 /// 宿主实现的命令审批接口。
 pub trait CommandApprover: Send + Sync {
     fn approve(&self, program: &str, args: &[String], working_dir: &std::path::Path) -> bool;
 }
 
-/// 只允许受控 Cargo/只读 Git 操作、Go 构建检查和项目测试，以及只读 gofmt 的命令工具。
+/// 经审批运行受控构建检查、项目测试、只读操作和工作区内 Python 脚本的命令工具。
 pub struct RunCommandTool {
     root: WorkspaceRoot,
     approver: Arc<dyn CommandApprover>,
@@ -43,7 +49,7 @@ impl Tool for RunCommandTool {
     }
 
     fn description(&self) -> &'static str {
-        "经用户批准后运行受控项目命令；支持 cargo check/test/fmt/clippy、go build/test/vet/gofmt -l、npm test、pytest 和只读 git status/diff/log"
+        "经用户批准后运行受控项目命令；支持 Cargo/Go/npm 构建检查、pytest、工作区内 Python .py 脚本和只读 Git/gofmt；Python 脚本最长 300 秒，不属于测试证据"
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -57,13 +63,13 @@ impl Tool for RunCommandTool {
                 "args": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "独立参数数组，不经过 Shell"
+                    "description": "独立参数数组，不经过 Shell；Python 脚本首参数必须是工作区内 .py 文件"
                 },
                 "timeout_secs": {
                     "type": "integer",
                     "minimum": 1,
                     "maximum": MAX_TIMEOUT_SECS,
-                    "description": "进程超时秒数，默认 30，最大 60"
+                    "description": "进程超时秒数，默认 30，最大 300"
                 }
             },
             "required": ["program", "args"],
@@ -95,6 +101,7 @@ impl Tool for RunCommandTool {
             .expect("工作区读锁已损坏")
             .canonicalize()
             .context("无法解析命令工作目录")?;
+        validate_python_script(&args.program, &args.args, &root)?;
         let timeout_secs = args.timeout_secs.unwrap_or(30).clamp(1, MAX_TIMEOUT_SECS);
 
         // 白名单通过后仍需真实用户批准，模型无法自行提升权限。
@@ -148,7 +155,10 @@ fn validate_command(program: &str, args: &[String]) -> anyhow::Result<()> {
         "git" => matches!(subcommand, "status" | "diff" | "log"),
         "go" => matches!(subcommand, "build" | "test" | "vet"),
         "gofmt" => subcommand == "-l",
-        "npm" | "pytest" | "python" | "python3" => super::is_project_test(program, args),
+        "npm" | "pytest" => super::is_project_test(program, args),
+        "python" | "python3" => {
+            super::is_project_test(program, args) || python_script_path(program, args).is_some()
+        }
         _ => bail!("不允许执行程序：{program}"),
     };
 
@@ -171,6 +181,35 @@ fn validate_command(program: &str, args: &[String]) -> anyhow::Result<()> {
         bail!("命令包含被禁止的选项");
     }
 
+    Ok(())
+}
+
+fn python_script_path<'a>(program: &str, args: &'a [String]) -> Option<&'a Path> {
+    if !matches!(program, "python" | "python3") {
+        return None;
+    }
+    let path = Path::new(args.first()?);
+    let bounded = !path.is_absolute()
+        && path.extension() == Some(OsStr::new("py"))
+        && path
+            .components()
+            .all(|part| matches!(part, Component::CurDir | Component::Normal(_)));
+    bounded.then_some(path)
+}
+
+fn validate_python_script(program: &str, args: &[String], root: &Path) -> anyhow::Result<()> {
+    if !matches!(program, "python" | "python3") || super::is_project_test(program, args) {
+        return Ok(());
+    }
+    let relative =
+        python_script_path(program, args).context("Python 入口必须是工作区内的 .py 文件")?;
+    let script = root
+        .join(relative)
+        .canonicalize()
+        .context("无法解析 Python 脚本；文件必须已存在")?;
+    if !script.starts_with(root) || !script.is_file() {
+        bail!("Python 脚本必须位于当前工作区内");
+    }
     Ok(())
 }
 
@@ -236,6 +275,7 @@ mod tests {
             ("pytest", vec!["-q".into()]),
             ("python", vec!["-m".into(), "pytest".into(), "-q".into()]),
             ("python3", vec!["-m".into(), "pytest".into(), "-q".into()]),
+            ("python3", vec!["pipeline.py".into(), "量子计算入门".into()]),
         ] {
             assert!(
                 validate_command(program, &args).is_ok(),
@@ -248,6 +288,46 @@ mod tests {
         assert!(validate_command("npm", &["run".into(), "test:watch".into()]).is_err());
         assert!(validate_command("python", &["-m".into(), "http.server".into()]).is_err());
         assert!(validate_command("python3", &["-c".into(), "print(1)".into()]).is_err());
+        assert!(validate_command("python3", &["../outside.py".into()]).is_err());
+        assert!(validate_command("python3", &["/tmp/outside.py".into()]).is_err());
+    }
+
+    #[test]
+    fn approved_python_project_script_runs_a_real_entrypoint() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        std::fs::write(
+            directory.path().join("pipeline.py"),
+            "print('project-script-ok')\n",
+        )?;
+        let tool = RunCommandTool::new(directory.path().to_path_buf(), Arc::new(Allow));
+        let output =
+            tool.execute(r#"{"program":"python3","args":["pipeline.py"],"timeout_secs":10}"#)?;
+        assert!(output.contains("exit status: 0"));
+        assert!(output.contains("project-script-ok"));
+        Ok(())
+    }
+
+    #[test]
+    fn python_project_script_must_exist_inside_workspace() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let tool = RunCommandTool::new(directory.path().to_path_buf(), Arc::new(Allow));
+        let missing = tool
+            .execute(r#"{"program":"python3","args":["missing.py"]}"#)
+            .unwrap_err();
+        assert!(missing.to_string().contains("文件必须已存在"));
+
+        #[cfg(unix)]
+        {
+            let outside = tempfile::tempdir()?;
+            let outside_script = outside.path().join("outside.py");
+            std::fs::write(&outside_script, "print('outside')\n")?;
+            std::os::unix::fs::symlink(&outside_script, directory.path().join("linked.py"))?;
+            let escaped = tool
+                .execute(r#"{"program":"python3","args":["linked.py"]}"#)
+                .unwrap_err();
+            assert!(escaped.to_string().contains("当前工作区内"));
+        }
+        Ok(())
     }
 
     #[test]

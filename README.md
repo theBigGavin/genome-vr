@@ -8,6 +8,7 @@ Genome 是一个纯 Rust 编写的长期工程智能体。它面向“同一会�
 - **Lane 是执行面**：按任务合同使用真实工具，拥有独立消息历史和工作单。
 - **垂直切片交付真实价值**：每个切片都应形成可独立运行、验证和审查的端到端行为，不按数据库、实现、测试等水平层拆任务。
 - **WorkStore 是任务事实来源**：提案、Lane、工作单、DAG、尝试次数、租约和 Evidence 均持久化，可以从失败或进程中断处恢复。
+- **DAG 有硬边界**：产物依赖、共享资源和结构化验收由宿主解析；切片数、固定并行窗口、领取、恢复、累计耗时及重复错误均有预算，熔断后明确标记人工处理。
 - **宿主掌握最终裁决权**：能力过滤、审批、工具执行、测试证据、证据时效和状态迁移由 Rust 实施，模型自述不等于事实。
 - **能力按 Lane 隔离**：角色、Skill 和 MCP 可按类型配置；过滤快照不会影响其他 Lane。
 
@@ -31,7 +32,7 @@ genome service status
 genome chat "你好"
 ```
 
-垂直切片任务在确认前会通过只读工具生成结构化规划，列出能力缺口、备选方案、风险和有界预算；执行采用已确认切片，不重复规划。工作区可按 Session 配置，项目扫描有超时。需要后台执行时，服务与前台使用同一 Orchestrator 和 WorkStore；附着服务期间退出 TUI 不会取消后台任务，完成或失败结果会写回发起任务的 Session。工具审批通过 `genome approvals` 和 `genome approve` 完成，不会默认批准。更新与回滚使用 `genome update`、`genome update --rollback`。完整安装、目录、服务和安全边界见[安装、服务与更新](docs/installation.md)。
+垂直切片任务在确认前会通过只读工具生成结构化规划，列出能力缺口、备选方案、风险和有界预算；执行采用已确认切片，不重复规划。工作区可按 Session 配置，项目扫描有超时。需要后台执行时，服务与前台使用同一 Orchestrator 和 WorkStore；附着服务期间退出 TUI 不会取消后台任务，完成或失败结果会写回发起任务的 Session。工具审批通过 `genome approvals` 和 `genome approve` 完成，不会默认批准。除构建检查和测试外，`run_command` 可经审批运行工作区内已存在的 Python `.py` 脚本，进程最长 300 秒；脚本执行不构成测试 Evidence。更新与回滚使用 `genome update`、`genome update --rollback`。完整安装、目录、服务和安全边界见[安装、服务与更新](docs/installation.md)。
 
 ### 源码开发
 
@@ -95,6 +96,7 @@ cargo test --test real_vertical_slice -- --ignored --nocapture --test-threads=1
 ## 当前边界
 
 - 结构化测试成功证据目前支持 `cargo test`、`go test ./...`、`npm test` / `npm run test`（含 unit/integration 脚本）以及 `python -m pytest` / `pytest`，其他测试接缝仍需扩展；
+- 文件与媒体参数可由宿主结构化验收，但字幕、视觉语义和美观度仍需专门复核；DAG 全局预算不是 Token 预算；
 - 模型规划协议失败会降级为单个完整切片，避免阻塞交付，但不代表规划质量理想；
 - 当前是单宿主 SQLite 架构，不是分布式多机调度系统；
 - `config.extends.toml` 是本地明文配置，生产环境需要额外的密钥管理方式。

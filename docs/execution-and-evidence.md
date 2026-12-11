@@ -14,24 +14,43 @@
   "title": "可独立交付的行为",
   "value": "用户价值",
   "execution_input": "具体执行内容",
-  "acceptance_criteria": ["可核验条件"],
+  "acceptance_criteria": ["可核验条件的自然语言说明"],
+  "acceptance": [
+    {"type": "test", "program": "python3", "args": ["-m", "pytest", "-q"]},
+    {"type": "artifact", "path": "output.mp4", "min_bytes": 1000},
+    {"type": "media", "path": "output.mp4", "width": 1080, "height": 1920, "min_duration_ms": 25000, "max_duration_ms": 35000, "require_audio": true}
+  ],
   "test_seam": "项目现有测试接缝",
   "dependencies": [],
+  "inputs": ["selection-report"],
+  "outputs": ["output.mp4"],
+  "exclusive_resources": ["workspace"],
+  "retry": {"max_attempts_per_dispatch": 2},
+  "failure_policy": "fail_fast",
   "lane_type": "default"
 }
 ```
 
-切片必须形成端到端价值，不能只完成某个技术层。小任务通常只有一个切片，复杂任务先形成最薄但完整的闭环，再扩展。
+切片必须形成端到端价值，不能只完成某个技术层。小任务通常只有一个切片，复杂任务先形成最薄但完整的闭环，再扩展。自然语言说明继续保留；`inputs`、`outputs`、独占资源、结构化验收、重试和失败策略由宿主解析。
 
-依赖使用切片 ID。存储层拒绝未知依赖和环，frontier 只包含依赖已经全部成功的待执行切片。
+显式依赖使用切片 ID；`inputs` 匹配其他切片 `outputs` 时自动补产物依赖，共享 `exclusive_resources` 按规划顺序串行化。重复产物、未知依赖、自依赖和环在派单前拒绝。DAG 在单个 WorkStore 事务中创建，存储层再次拒绝跨计划依赖和环。frontier 只包含依赖已经全部成功的待执行切片。
+
+`execution_budget` 是独立于自然语言 `budget` 的数值合同，默认最多 16 片、并行 4 片、单切片跨恢复领取 4 次、全 DAG 领取 32 次、累计 7200 秒、恢复 8 次、相同错误连续 2 次。硬上限分别为 64 片、并行 16、单切片 16 次、总领取 256 次、累计 86400 秒、恢复 32 次、相同错误 8 次。预算计量真实领取和恢复，不把未执行的 `retry` 说明当作事实；全局 Token 预算目前未实现，模型调用仍受现有 Agent 步骤、工具和请求超时限制。
 
 ## 3. 工作单状态
 
 ```text
 pending → ready → running → succeeded
-                   ├──────→ failed
-                   └──────→ cancelled
+   │        │         ├──────→ failed
+   │        │         ├──────→ needs_intervention
+   │        │         └──────→ cancelled
+   │        └────────→ blocked
+   └───────────────→ blocked
+
+failed 在显式恢复时 → ready；blocked 随原 DAG 恢复 → pending
 ```
+
+`pending` 可以表示等待依赖；`blocked` 只表示上游失败或需要人工处理，并持久化 `blocked_reason`。普通失败仍可恢复；达到领取、耗时、恢复或相同错误预算后，切片转为 `needs_intervention`，不再自动重开。失败切片的所有递归下游标记 `blocked`，独立成功结果保留。`failure_policy = "continue_independent"` 只允许独立分支先执行完毕，失败分支及下游不会被伪装为成功。
 
 实现中还承担以下不变量：
 
@@ -39,11 +58,12 @@ pending → ready → running → succeeded
 - `attempt` 在真实领取时递增，不能靠重试说明伪造；
 - Running 工作单关联执行租约；
 - 成功提交消息、证据、Skill 和终态在同一事务中完成；
-- 失败的执行保留现场，不留下无应答的工具调用。
+- 失败的执行保留现场，不留下无应答的工具调用；
+- 旧工作库打开时非破坏性增加 `blocked_reason`，运行预算保存在 `plan_runtime`，包括预算 JSON、累计耗时、恢复次数和错误指纹。
 
 ## 4. 有界自动修复
 
-切片初次执行失败或验收缺少证据时，诊断反馈会交回同一 Lane，自动修复一次。单个修复循环最多两次执行，不会无限重试。
+切片初次执行失败或验收缺少证据时，诊断反馈会交回同一 Lane，按 `retry.max_attempts_per_dispatch` 有界修复，默认每轮最多两次、上限四次。跨恢复继续受 DAG 数值预算约束；相同错误指纹连续达到阈值后进入 `needs_intervention`，不会因再次“继续”而重置修复循环。
 
 自动修复不是重新开任务。模型被要求诊断根因、最小修改并重新验证；模型仅声称修复或测试通过不算成功。
 
@@ -51,14 +71,15 @@ pending → ready → running → succeeded
 
 失败或进程中断后，恢复流程通过切片输入中的 `plan_id` 找回原计划：
 
-1. 检查是否仍有 Running 切片，避免并发恢复；
-2. 原子重开失败或取消的切片；
+1. 检查是否仍有 Running 或 `needs_intervention` 切片，避免并发恢复或绕过人工处理；
+2. 原子重开失败或取消的切片，并把旧 `blocked` 下游恢复为 `pending`；
 3. 保留 Lane、工作单 ID、依赖、消息和 attempt；
 4. 已成功切片不重跑；
 5. 从失败切片继续，并推进后续依赖；
-6. 启动时把原提案重新打开为 `ContinueLane`，不重新规划整套 DAG。
+6. 启动时把原提案重新打开为 `ContinueLane`，不重新规划整套 DAG；
+7. 恢复次数、累计耗时、单切片及总领取预算继续生效。
 
-并行批次部分成功时，只恢复失败分支。最终结果会合并此前成功切片的交付摘要。
+并行只发生在同一 frontier 的固定窗口内，窗口大小不超过 `max_parallel`。并行批次部分成功时，只恢复失败分支。最终结果会合并此前成功切片的交付摘要。
 
 ## 6. Evidence 类型
 
@@ -70,8 +91,10 @@ pending → ready → running → succeeded
 | `test_success` | 当前有效的真实测试成功证据 |
 | `test_failure` | 最后一次相关测试失败或没有成功状态 |
 | `test_stale` | 被后续源码修改或后续测试取代的过期结果 |
+| `acceptance_success` | 宿主结构化验收通过 |
+| `acceptance_failure` | 宿主结构化验收失败 |
 
-模型文本不能自行创建这些类型。
+模型文本不能自行创建这些类型。结构化 `test` 必须匹配当前工作单的真实成功测试；`artifact` 核验工作区内文件、大小和内容哈希；`media` 通过最长 10 秒的 `ffprobe` 核验尺寸、时长和音轨。验收产物禁止绝对路径、`..` 和 symlink 逃逸。
 
 ## 7. 测试证据时效
 
