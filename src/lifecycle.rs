@@ -277,6 +277,7 @@ pub enum DaemonRequest {
     Approvals,
     Approve { id: String, approved: bool },
     ResolveIntervention { lane_id: String, resolution: String },
+    Runbook { book: crate::runbook::Runbook },
     Stop,
 }
 

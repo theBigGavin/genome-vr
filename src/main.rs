@@ -867,6 +867,7 @@ async fn handle_lifecycle_command() -> anyhow::Result<bool> {
                  genome-vr approvals         列出服务待审批请求\n\
                  genome-vr approve <id> <yes|no>\n\
                  genome-vr resolve-intervention <lane_id> <处理说明>\n\
+                 genome-vr runbook <清单文件>   无模型调用，直接执行沙箱 Runbook\n\
                  genome-vr update [--check|--rollback|--version <版本>|--archive <包> --checksums <文件>]"
             );
         }
@@ -987,6 +988,21 @@ async fn handle_lifecycle_command() -> anyhow::Result<bool> {
             println!("{}", response.message);
             if !response.ok {
                 bail!("人工处理提交失败");
+            }
+        }
+        "runbook" => {
+            let path = arguments
+                .get(1)
+                .context("用法：genome-vr runbook <清单文件>")?;
+            let text = std::fs::read_to_string(path)
+                .with_context(|| format!("无法读取 Runbook：{path}"))?;
+            let book: genome_vr::runbook::Runbook =
+                serde_json::from_str(&text).context("Runbook 不是有效 JSON")?;
+            let response = daemon_request(&paths, DaemonRequest::Runbook { book }).await?;
+            println!("{}", response.message);
+            println!("{}", serde_json::to_string_pretty(&response.data)?);
+            if !response.ok {
+                bail!("Runbook 执行失败");
             }
         }
         "update" => {

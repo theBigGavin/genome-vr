@@ -25,7 +25,7 @@ use crate::{
     model::{HttpProvider, Message, StreamEvent},
     orchestrator::Orchestrator,
     session::Session,
-    tool::{CommandApprover, McpApprover, WriteApprover},
+    tool::{CommandApprover, McpApprover, RunRunbookTool, Tool, WriteApprover},
     work::WorkStore,
 };
 
@@ -388,6 +388,37 @@ async fn handle_connection(
                         "work_item_id": item.id,
                         "status": item.status.as_str(),
                     }),
+                }
+            }
+            DaemonRequest::Runbook { book } => {
+                let (root, work_db) = {
+                    let state = state.lock().await;
+                    (
+                        state.workspace.root_for_session(
+                            &session_id(&state.session),
+                            &state.workspace_fallback,
+                        ),
+                        work_db_path(&state.session)?,
+                    )
+                };
+                let tool = RunRunbookTool::new(
+                    root,
+                    Arc::new(ServiceCommandApprover {
+                        hub: approvals.clone(),
+                    }),
+                    work_db,
+                );
+                let output = tool.execute(&serde_json::to_string(&book)?)?;
+                let result: crate::runbook::RunbookResult = serde_json::from_str(&output)?;
+                let ok = result.status == crate::runbook::RunbookStatus::Succeeded;
+                DaemonResponse {
+                    ok,
+                    message: if ok {
+                        format!("Runbook 执行成功：{}", result.run_id)
+                    } else {
+                        format!("Runbook 执行失败：{}", result.run_id)
+                    },
+                    data: serde_json::to_value(result)?,
                 }
             }
             DaemonRequest::Sessions => {
