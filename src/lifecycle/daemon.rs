@@ -408,7 +408,8 @@ async fn handle_connection(
                     }),
                     work_db,
                 );
-                let output = tool.execute(&serde_json::to_string(&book)?)?;
+                let arguments = serde_json::to_string(&book)?;
+                let output = tokio::task::spawn_blocking(move || tool.execute(&arguments)).await??;
                 let result: crate::runbook::RunbookResult = serde_json::from_str(&output)?;
                 let ok = result.status == crate::runbook::RunbookStatus::Succeeded;
                 DaemonResponse {
