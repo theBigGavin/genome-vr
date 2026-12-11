@@ -175,6 +175,7 @@ genome service status
 genome approvals
 genome approve <请求ID> yes
 genome approve <请求ID> no
+genome resolve-intervention <lane_id> <处理说明>
 ```
 
 `chat` 通过本地 Unix Socket 提交一轮请求并返回最终回答。需要工具审批时，服务把请求放入 broker；客户端可查询并明确批准或拒绝。十分钟无人处理、审批 ID 不存在或连接失败都不会被解释为批准。

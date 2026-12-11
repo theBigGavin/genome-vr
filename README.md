@@ -32,7 +32,7 @@ genome service status
 genome chat "你好"
 ```
 
-垂直切片任务在确认前会通过只读工具生成结构化规划，列出能力缺口、备选方案、风险和有界预算；执行采用已确认切片，不重复规划。工作区可按 Session 配置，项目扫描有超时。需要后台执行时，服务与前台使用同一 Orchestrator 和 WorkStore；附着服务期间退出 TUI 不会取消后台任务，完成或失败结果会写回发起任务的 Session。工具审批通过 `genome approvals` 和 `genome approve` 完成，不会默认批准。除构建检查和测试外，`run_command` 可经审批运行工作区内已存在的 Python `.py` 脚本，进程最长 300 秒；脚本执行不构成测试 Evidence。更新与回滚使用 `genome update`、`genome update --rollback`。完整安装、目录、服务和安全边界见[安装、服务与更新](docs/installation.md)。
+垂直切片任务在确认前会通过只读工具生成结构化规划，列出能力缺口、备选方案、风险和有界预算；执行采用已确认切片，不重复规划。工作区可按 Session 配置，项目扫描有超时。需要后台执行时，服务与前台使用同一 Orchestrator 和 WorkStore；附着服务期间退出 TUI 不会取消后台任务，完成或失败结果会写回发起任务的 Session。工具审批通过 `genome approvals` 和 `genome approve` 完成，不会默认批准；DAG 熔断后通过 `genome resolve-intervention <lane_id> <处理说明>` 显式记录人工处理，再按原 DAG 恢复。除构建检查和测试外，`run_command` 可经审批运行工作区内已存在的 Python `.py` 脚本，进程最长 300 秒；脚本执行不构成测试 Evidence。更新与回滚使用 `genome update`、`genome update --rollback`。完整安装、目录、服务和安全边界见[安装、服务与更新](docs/installation.md)。
 
 ### 源码开发
 

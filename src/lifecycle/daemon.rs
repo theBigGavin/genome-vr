@@ -375,6 +375,21 @@ async fn handle_connection(
                     data: serde_json::Value::Null,
                 }
             }
+            DaemonRequest::ResolveIntervention { lane_id, resolution } => {
+                let mut state = state.lock().await;
+                let item = state
+                    .orchestrator
+                    .resolve_intervention(&lane_id, &resolution)?;
+                DaemonResponse {
+                    ok: true,
+                    message: format!("已记录人工处理，可恢复原 Lane：{}", item.lane_id),
+                    data: serde_json::json!({
+                        "lane_id": item.lane_id,
+                        "work_item_id": item.id,
+                        "status": item.status.as_str(),
+                    }),
+                }
+            }
             DaemonRequest::Sessions => {
                 let state = state.lock().await;
                 let current = session_id(&state.session);

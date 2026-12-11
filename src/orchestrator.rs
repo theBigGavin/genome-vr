@@ -140,6 +140,14 @@ impl<P: ModelProvider> Orchestrator<P> {
         &self.store
     }
 
+    pub fn resolve_intervention(
+        &mut self,
+        lane_id: &str,
+        resolution: &str,
+    ) -> anyhow::Result<WorkItem> {
+        self.store.resolve_needs_intervention(lane_id, resolution)
+    }
+
     /// 切换 Session 时替换工作存储，Provider、工具注册表和后台事件通道保持复用。
     pub fn replace_store(&mut self, store: WorkStore) {
         if let Some(background) = self.background.as_mut() {

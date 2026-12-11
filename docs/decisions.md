@@ -128,7 +128,7 @@
 
 **原因**：单次修复上限无法阻止用户恢复后重复确定性失败，无限 frontier 会放大模型和数据库并发。只有结构化数值和持久化运行状态才能让预算跨恢复生效。
 
-**边界**：领取次数不是模型请求数，累计耗时在每次调度结束时结算，异常退出所在轮次不能提前记账；当前不宣称全局 Token 预算。`continue_independent` 只延后最终失败，不让失败分支成功。
+**边界**：领取次数不是模型请求数，累计耗时在每次调度结束时结算，异常退出所在轮次不能提前记账；当前不宣称全局 Token 预算。`continue_independent` 只延后最终失败，不让失败分支成功。`needs_intervention` 不是不可恢复的死状态，但只能由 `genome resolve-intervention` 显式记录人工处理后回到 `failed`；该操作重置错误指纹，不清除累计预算或直接执行。
 
 **借鉴**：采用 [Airflow DAG 与触发规则](https://airflow.apache.org/docs/apache-airflow/stable/core-concepts/dags.html)的依赖完成后调度、上游失败传播和并发上限思路，以及 [Temporal 超时与 Retry Policy](https://docs.temporal.io/evaluate/features/timeouts-and-retries)的整体超时约束和有界重试原则；不引入外部调度服务。
 

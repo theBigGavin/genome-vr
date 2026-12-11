@@ -276,6 +276,7 @@ pub enum DaemonRequest {
     Prompt { text: String },
     Approvals,
     Approve { id: String, approved: bool },
+    ResolveIntervention { lane_id: String, resolution: String },
     Stop,
 }
 

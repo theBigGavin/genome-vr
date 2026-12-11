@@ -701,6 +701,49 @@ impl WorkStore {
         Ok(())
     }
 
+    pub fn resolve_needs_intervention(
+        &mut self,
+        lane_id: &str,
+        resolution: &str,
+    ) -> anyhow::Result<WorkItem> {
+        if resolution.trim().is_empty() {
+            bail!("人工处理说明不能为空");
+        }
+        let transaction = self.transaction_with_immediate()?;
+        let item = transaction
+            .query_row(
+                "SELECT id, lane_id, kind, status, input_json, result_json, blocked_reason,
+                        assigned_worker, lease_expires_at, attempt, version, created_at, updated_at
+                 FROM work_items WHERE lane_id = ?1 AND kind = 'vertical_slice'
+                   AND status = 'needs_intervention'
+                 ORDER BY updated_at DESC LIMIT 1",
+                [lane_id],
+                row_to_work_item,
+            )
+            .optional()?
+            .context("该 Lane 没有需要人工处理的垂直切片")?;
+        let previous = item.blocked_reason.as_deref().unwrap_or("未提供原因");
+        let plan_id = vertical_plan_id(&transaction, &item.id)?;
+        transaction.execute(
+            "UPDATE work_items SET status = 'failed', blocked_reason = ?3,
+             version = version + 1, updated_at = ?4
+             WHERE id = ?1 AND version = ?2 AND status = 'needs_intervention'",
+            params![
+                item.id,
+                item.version,
+                format!("人工处理完成：{resolution}；原阻塞原因：{previous}"),
+                Utc::now().to_rfc3339()
+            ],
+        )?;
+        transaction.execute(
+            "UPDATE plan_runtime SET last_error_fingerprint = NULL, repeated_error_count = 0,
+             updated_at = ?2 WHERE plan_id = ?1",
+            params![plan_id, Utc::now().to_rfc3339()],
+        )?;
+        transaction.commit()?;
+        self.work_item(&item.id)
+    }
+
     pub fn transition_work_item(
         &self,
         id: &str,
@@ -2558,6 +2601,23 @@ mod tests {
         );
         store.mark_plan_needs_intervention("plan", "预算耗尽")?;
         store.mark_plan_needs_intervention("plan", "预算耗尽")?;
+        let lane_id = store.vertical_slice_items("plan")?[0].lane_id.clone();
+        let resolved = store.resolve_needs_intervention(&lane_id, "已调整模型输出上限")?;
+        assert_eq!(resolved.status, WorkStatus::Failed);
+        assert!(
+            resolved
+                .blocked_reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("人工处理完成"))
+        );
+        assert_eq!(
+            store
+                .plan_runtime("plan")?
+                .expect("运行状态")
+                .repeated_error_count,
+            0
+        );
+        assert!(store.retry_vertical_plan_for_lane(&lane_id)?.is_some());
         Ok(())
     }
 

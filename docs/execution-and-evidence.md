@@ -52,6 +52,8 @@ failed 在显式恢复时 → ready；blocked 随原 DAG 恢复 → pending
 
 `pending` 可以表示等待依赖；`blocked` 只表示上游失败或需要人工处理，并持久化 `blocked_reason`。普通失败仍可恢复；达到领取、耗时、恢复或相同错误预算后，切片转为 `needs_intervention`，不再自动重开。失败切片的所有递归下游标记 `blocked`，独立成功结果保留。`failure_policy = "continue_independent"` 只允许独立分支先执行完毕，失败分支及下游不会被伪装为成功。
 
+人工排除根因后，必须显式执行 `genome resolve-intervention <lane_id> <处理说明>`。宿主把切片恢复为可恢复的 `failed`，保留原阻塞原因和处理说明，并重置错误指纹；累计耗时、恢复次数和真实 attempt 不清零，也不会借此命令直接启动任务。随后仍按原 DAG 确认恢复。
+
 实现中还承担以下不变量：
 
 - `version` 防止过期提交覆盖新状态；

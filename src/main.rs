@@ -864,6 +864,7 @@ async fn handle_lifecycle_command() -> anyhow::Result<bool> {
                  genome-vr service <install|start|stop|restart|status|logs|uninstall>\n\
                  genome-vr approvals         列出服务待审批请求\n\
                  genome-vr approve <id> <yes|no>\n\
+                 genome-vr resolve-intervention <lane_id> <处理说明>\n\
                  genome-vr update [--check|--rollback|--version <版本>|--archive <包> --checksums <文件>]"
             );
         }
@@ -963,6 +964,27 @@ async fn handle_lifecycle_command() -> anyhow::Result<bool> {
             println!("{}", response.message);
             if !response.ok {
                 bail!("审批提交失败");
+            }
+        }
+        "resolve-intervention" => {
+            let lane_id = arguments
+                .get(1)
+                .context("用法：genome-vr resolve-intervention <lane_id> <处理说明>")?;
+            let resolution = arguments[2..].join(" ");
+            if resolution.trim().is_empty() {
+                bail!("用法：genome-vr resolve-intervention <lane_id> <处理说明>");
+            }
+            let response = daemon_request(
+                &paths,
+                DaemonRequest::ResolveIntervention {
+                    lane_id: lane_id.clone(),
+                    resolution,
+                },
+            )
+            .await?;
+            println!("{}", response.message);
+            if !response.ok {
+                bail!("人工处理提交失败");
             }
         }
         "update" => {
