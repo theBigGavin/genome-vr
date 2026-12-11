@@ -165,6 +165,7 @@ MCP Server 在 `config.extends.toml` 的 `[[mcp.servers]]` 中声明。`src/tool
 - 上下文裁剪后仍至少保留一条真实用户消息，assistant 工具调用与结果不拆组；
 - 旧工作库 `blocked_reason` 迁移和 `plan_runtime` 持久化；
 - 结构化 test／artifact／media 验收的成功、失败、路径逃逸和外部命令上限；
+- 规划器与一次 JSON 修复必须给出 test 的 program／args 及其他验收必填字段；
 - 真实模型端到端复验；
 - `cargo test`、`go test ./...`、npm `test` / `test:unit` / `test:integration`、`python -m pytest` / `pytest` 的命令白名单与 Evidence 分类必须共用 `src/tool/test_command.rs` 的判定，新增测试接缝时同步验证可执行性和证据有效性。工作区内 Python `.py` 脚本只作为经审批的工程入口，最长运行 300 秒，不得加入该测试判定；新增此类入口时必须覆盖真实执行、缺失文件、绝对路径、`..` 和 symlink 逃逸。
 

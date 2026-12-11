@@ -263,7 +263,7 @@ impl<P: ModelProvider> Orchestrator<P> {
                 messages.push(Message::text("assistant", answer));
                 messages.push(Message::text(
                     "user",
-                    "上次输出无法解析或被截断。只返回一个完整、紧凑的 TaskPlan JSON，不要 Markdown、解释或代码块；总长度不超过 3000 字符，facts/unknowns/capability_gaps/risks 各不超过 3 条，备选方案不超过 2 个，切片不超过 4 个，每条文字保持简短。".to_owned(),
+                    "上次输出无法解析或被截断。只返回一个完整、紧凑的 TaskPlan JSON，不要 Markdown、解释或代码块；test 验收必须同时包含 program 和 args，例如 {\"type\":\"test\",\"program\":\"python3\",\"args\":[\"-m\",\"pytest\",\"-q\"]}；artifact 必须包含 path 和 min_bytes；media 必须包含 path、width、height、min_duration_ms、max_duration_ms、require_audio。总长度不超过 3000 字符，facts/unknowns/capability_gaps/risks 各不超过 3 条，备选方案不超过 2 个，切片不超过 4 个，每条文字保持简短。".to_owned(),
                 ));
                 let reply = self
                     .provider

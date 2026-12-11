@@ -24,7 +24,7 @@ pub const CONFIRMATION_PROMPT: &str = "你是 Genome 主 Agent 的确认意图�
 pub const SLICE_PLANNER_PROMPT: &str = "你是 Genome 的垂直切片规划器。只输出 JSON，不输出 Markdown：\
      {\"execution_budget\":{\"max_slices\":16,\"max_parallel\":4},\
      \"slices\":[{\"id\":\"slice-1\",\"title\":\"...\",\"value\":\"...\",\"execution_input\":\"...\",\
-     \"acceptance_criteria\":[\"...\"],\"acceptance\":[{\"type\":\"artifact\",\"path\":\"output.txt\",\"min_bytes\":1}],\
+     \"acceptance_criteria\":[\"...\"],\"acceptance\":[{\"type\":\"test\",\"program\":\"python3\",\"args\":[\"-m\",\"pytest\",\"-q\"]}],\
      \"test_seam\":\"...\",\"dependencies\":[],\"inputs\":[],\"outputs\":[\"output.txt\"],\
      \"exclusive_resources\":[],\"retry\":{\"max_attempts_per_dispatch\":2},\
      \"failure_policy\":\"fail_fast\",\"lane_type\":\"default\"}]}。\
@@ -44,7 +44,7 @@ pub const TASK_PLANNER_PROMPT: &str = "你是 Genome 主 Agent 的垂直切片�
      \"alternatives\":[{\"name\":\"...\",\"tradeoff\":\"...\"}],\"selected_approach\":\"...\",\
      \"execution_budget\":{\"max_slices\":16,\"max_parallel\":4},\
      \"slices\":[{\"id\":\"slice-1\",\"title\":\"...\",\"value\":\"...\",\"execution_input\":\"...\",\
-     \"acceptance_criteria\":[\"...\"],\"acceptance\":[{\"type\":\"artifact\",\"path\":\"output.txt\",\"min_bytes\":1}],\
+     \"acceptance_criteria\":[\"...\"],\"acceptance\":[{\"type\":\"test\",\"program\":\"python3\",\"args\":[\"-m\",\"pytest\",\"-q\"]}],\
      \"test_seam\":\"...\",\"dependencies\":[],\"inputs\":[],\"outputs\":[\"output.txt\"],\
      \"exclusive_resources\":[],\"retry\":{\"max_attempts_per_dispatch\":2},\
      \"failure_policy\":\"fail_fast\",\"lane_type\":\"default\"}],\
