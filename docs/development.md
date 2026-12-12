@@ -205,9 +205,12 @@ python3 scripts/check_release.py
 cargo test --locked lifecycle:: -- --test-threads=1
 cargo test --locked --test lifecycle_e2e -- --test-threads=1
 scripts/package_release.sh v0.1.7
+scripts/verify_installed_service.sh /absolute/path/to/runbook.json
 ```
 
 `tests/lifecycle_e2e.rs` 使用真实二进制和临时目录验证服务 Socket、SSE 流式模型事件、会话命令、客户端断开后后台续跑、跨 Session 结果写回、失败留痕、launchd plist、正常更新、手动回滚和损坏包自动恢复，不访问真实模型。编排测试覆盖只读结构化规划、规划持久化、执行不重复规划、截断后一次修复和连续无效拒绝；配置与项目测试覆盖 Session 工作区映射及扫描超时；工具测试还覆盖同名文件在不同工作区独立读取、快照不会修改原工具根目录，以及审批等待不会被普通工具超时提前取消。启动恢复还覆盖 accepted 提案尚未形成 Lane 的反例。launchd 测试通过隔离目录与虚假 `launchctl` 验证命令和文件，不操作用户真实服务。MCP HTTP 测试服务器的 SSE keepalive 使用间隔等待以降低资源占用；本地初始化预算为 30 秒，覆盖完整套件并发调度下的慢启动，两个用例仍并行执行且验收断言保持不变。
+
+`scripts/verify_installed_service.sh` 是发布后的实机验收入口：等待真实 launchd Socket，只审批指定 Runbook ID，执行服务测试并复核 doctor；修改服务启动、审批 broker 或 Runbook 服务路径后必须在安装环境运行，不能只依赖隔离单元测试。
 
 Runbook 实现位于 `src/runbook.rs`、`src/tool/run_runbook.rs`，恢复记录位于 `runbook_runs` / `runbook_steps`。`genome runbook <清单文件>` 通过 DaemonRequest 直接复用同一执行器，不经过模型；`--local` 则不经过服务，使用同一执行器和人工审批。修改执行或沙箱规则时，必须覆盖真实 Seatbelt 多步执行、一次审批、敏感日志脱敏、成功步骤跳过、失败步骤恢复、越界写入、未声明网络、无 Seatbelt 明确失败、`say` 宿主 TTS 适配器的真实音频、pytest 只读祖先目录元数据且不能加载工作区外 `conftest.py`、解释器符号链接与真实路径的祖先元数据规则，以及最后一步 pytest 的 `test_success` / `test_failure` 分类。
 

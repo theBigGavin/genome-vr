@@ -71,6 +71,7 @@ fn release_check_is_available_and_targets_test_only_symbols() {
 fn release_lifecycle_assets_and_recovery_tests_exist() {
     for path in [
         "scripts/install.sh",
+        "scripts/verify_installed_service.sh",
         "scripts/package_release.sh",
         ".github/workflows/release.yml",
         "docs/installation.md",
@@ -100,6 +101,19 @@ fn release_lifecycle_assets_and_recovery_tests_exist() {
         assert!(
             installer.contains(expected),
             "安装器 PATH 配置缺少：{expected}"
+        );
+    }
+    let service_acceptance = fs::read_to_string("scripts/verify_installed_service.sh").unwrap();
+    for expected in [
+        "genomed.sock",
+        "--require-service",
+        "approvals",
+        "approve",
+        "RUNBOOK_ID",
+    ] {
+        assert!(
+            service_acceptance.contains(expected),
+            "服务实机验收缺少：{expected}"
         );
     }
     let package = fs::read_to_string("scripts/package_release.sh").unwrap();

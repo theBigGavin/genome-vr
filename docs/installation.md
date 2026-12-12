@@ -180,6 +180,14 @@ genome resolve-intervention <lane_id> <处理说明>
 
 `chat` 通过本地 Unix Socket 提交一轮请求并返回最终回答。需要工具审批时，服务把请求放入 broker；客户端可查询并明确批准或拒绝。十分钟无人处理、审批 ID 不存在或连接失败都不会被解释为批准。多步骤 `run_runbook` 使用同一份脱敏清单一次审批，macOS 通过 Seatbelt 限制文件和网络；其他系统不会降级为非沙箱执行。`genome runbook <清单文件>` 不经模型直接执行同一路径，在独立阻塞线程中运行，审批和其他服务请求仍可响应；客户端响应上限与审批同为 600 秒。`genome runbook <清单文件> --local` 不经过服务，复用同一工具、工作库、沙箱和人工审批，便于隔离服务故障。
 
+发布实机验收可在源码目录执行：
+
+```bash
+scripts/verify_installed_service.sh /absolute/path/to/runbook.json
+```
+
+脚本通过 `service install` 启动或更新 launchd 服务，最多等待真实 `doctor --require-service` 健康检查通过 30 秒（旧 Socket 文件存在不代表服务已就绪），再提交指定 Runbook。它只批准详情中包含该 Runbook ID 的审批请求，不批准其他待审批项；审批请求最多等待 60 秒，最后再次检查服务健康。使用参数传入清单即表示批准这一份清单，不适用于未经审查的任意命令。
+
 安装模式下，无参数执行 `genome` 且服务已运行时会自动附着为完整 Ratatui TUI，保留欢迎页、输入区、状态栏、滚动区、快捷键和审批界面。服务通过流式事件发送模型文本、阶段、工具事件和后台进度，支持 `/status`、`/sessions`、`/new`、`/use`、`/history`、`/approvals`、`/approve` 和 `/exit`，不会启动第二个写数据的宿主；服务未运行时仍启动本地 TUI。`/exit` 只断开客户端，不取消后台任务；后台完成或失败都会写回发起任务的 Session，状态中的 `background_active` 表示实际后台执行数。客户端输入层处理退格、中文和历史输入，未知 `/` 命令在本地报错，不会发送给模型。`chat` 用于非交互式单次请求，空输入会在客户端直接提示用法。
 
 ## 7. 更新与回滚
