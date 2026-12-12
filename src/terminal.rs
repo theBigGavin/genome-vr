@@ -98,7 +98,11 @@ impl<W: Write> Terminal<W> {
             | StreamEvent::ModelStarted
             | StreamEvent::ModelFinished { .. }
             | StreamEvent::ToolStarted { .. }
-            | StreamEvent::ToolFinished { .. } => Ok(()),
+            | StreamEvent::ToolFinished { .. }
+            | StreamEvent::ModelAttempt { .. }
+            | StreamEvent::ModelMeasured { .. }
+            | StreamEvent::ModelFailed { .. }
+            | StreamEvent::WorkItem { .. } => Ok(()),
         }
     }
 

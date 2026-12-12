@@ -141,7 +141,7 @@ pub enum ExecutionStage {
     WaitingConfirmation,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]
 pub struct TokenUsage {
     #[serde(default)]
     pub prompt_tokens: u64,
@@ -149,6 +149,44 @@ pub struct TokenUsage {
     pub completion_tokens: u64,
     #[serde(default)]
     pub total_tokens: u64,
+    /// 服务商明确返回的缓存输入；None 表示未提供，不等于零。
+    #[serde(default)]
+    pub cached_input_tokens: Option<u64>,
+}
+
+impl<'de> Deserialize<'de> for TokenUsage {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct PromptDetails {
+            cached_tokens: Option<u64>,
+        }
+        #[derive(Deserialize)]
+        struct Wire {
+            #[serde(default)]
+            prompt_tokens: u64,
+            #[serde(default)]
+            completion_tokens: u64,
+            #[serde(default)]
+            total_tokens: u64,
+            #[serde(default)]
+            cached_input_tokens: Option<u64>,
+            #[serde(default)]
+            prompt_tokens_details: Option<PromptDetails>,
+        }
+        let wire = Wire::deserialize(deserializer)?;
+        Ok(Self {
+            prompt_tokens: wire.prompt_tokens,
+            completion_tokens: wire.completion_tokens,
+            total_tokens: wire.total_tokens,
+            cached_input_tokens: wire.cached_input_tokens.or_else(|| {
+                wire.prompt_tokens_details
+                    .and_then(|details| details.cached_tokens)
+            }),
+        })
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -158,11 +196,46 @@ pub enum ToolOutcome {
     TimedOut,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RequestMeasurement {
+    pub model: String,
+    pub message_chars: u64,
+    pub history_chars: u64,
+    pub tool_schema_chars: u64,
+    pub prefix_hash: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ModelRequestRecord {
     pub index: usize,
     pub elapsed_ms: u64,
     pub usage: Option<TokenUsage>,
+    #[serde(default)]
+    pub stage: Option<ExecutionStage>,
+    #[serde(default = "default_request_attempts")]
+    pub attempts: u32,
+    #[serde(default)]
+    pub measurement: Option<RequestMeasurement>,
+    #[serde(default)]
+    pub error_kind: Option<String>,
+}
+
+impl Default for ModelRequestRecord {
+    fn default() -> Self {
+        Self {
+            index: 0,
+            elapsed_ms: 0,
+            usage: None,
+            stage: None,
+            attempts: default_request_attempts(),
+            measurement: None,
+            error_kind: None,
+        }
+    }
+}
+
+const fn default_request_attempts() -> u32 {
+    1
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -173,7 +246,7 @@ pub struct ToolCallRecord {
     pub outcome: ToolOutcome,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ExecutionReport {
     pub elapsed_ms: u64,
     pub model_requests: Vec<ModelRequestRecord>,
@@ -182,6 +255,12 @@ pub struct ExecutionReport {
     pub lane_id: Option<String>,
     #[serde(default)]
     pub execution_id: Option<String>,
+    #[serde(default)]
+    pub work_item_id: Option<String>,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub model: String,
 }
 
 impl ExecutionReport {
@@ -193,14 +272,48 @@ impl ExecutionReport {
     ) -> Self {
         let mut model_requests = Vec::new();
         let mut tool_calls = Vec::new();
+        let mut stage = None;
+        let mut attempts = 0_u32;
+        let mut measurement = None;
+        let mut error_kind = None;
+        let mut work_item_id = None;
+        let mut role = None;
+        let mut model = String::new();
         for event in events {
             match event {
+                StreamEvent::Stage(current) => stage = Some(current),
+                StreamEvent::ModelAttempt { .. } => attempts = attempts.saturating_add(1),
+                StreamEvent::ModelMeasured {
+                    measurement: current,
+                } => {
+                    if !current.model.is_empty() {
+                        model = current.model.clone();
+                    }
+                    measurement = Some(current);
+                }
+                StreamEvent::ModelFailed {
+                    error_kind: current,
+                } => error_kind = Some(current),
+                StreamEvent::WorkItem {
+                    work_item_id: current,
+                    role: current_role,
+                } => {
+                    work_item_id = Some(current);
+                    role = Some(current_role);
+                }
                 StreamEvent::ModelFinished { elapsed_ms, usage } => {
                     model_requests.push(ModelRequestRecord {
                         index: model_requests.len() + 1,
                         elapsed_ms,
                         usage,
+                        stage: stage.clone(),
+                        attempts: if attempts == 0 { 1 } else { attempts },
+                        measurement: measurement.clone(),
+                        error_kind: error_kind.clone(),
                     });
+                    attempts = 0;
+                    measurement = None;
+                    error_kind = None;
                 }
                 StreamEvent::ToolFinished {
                     name,
@@ -216,12 +329,22 @@ impl ExecutionReport {
                 _ => {}
             }
         }
+        let role = role.unwrap_or_else(|| {
+            if lane_id.is_some() {
+                "lane".to_owned()
+            } else {
+                "main".to_owned()
+            }
+        });
         Self {
             elapsed_ms,
             model_requests,
             tool_calls,
             lane_id,
             execution_id,
+            work_item_id,
+            role,
+            model,
         }
     }
 }
@@ -231,6 +354,23 @@ pub enum StreamEvent {
     Text(String),
     Stage(ExecutionStage),
     ModelStarted,
+    /// 每次真实 HTTP 尝试都发送一次，避免重试成本被隐藏。
+    ModelAttempt {
+        attempt: u32,
+    },
+    /// 一次逻辑请求的输入规模与稳定前缀指纹。
+    ModelMeasured {
+        measurement: RequestMeasurement,
+    },
+    /// 仅携带分类，不保存可能含敏感信息的原始错误。
+    ModelFailed {
+        error_kind: String,
+    },
+    /// 将模型调用归属到真实工作单与 Lane 角色。
+    WorkItem {
+        work_item_id: String,
+        role: String,
+    },
     ModelFinished {
         elapsed_ms: u64,
         usage: Option<TokenUsage>,
@@ -320,6 +460,17 @@ impl ModelError {
         match self {
             Self::Http { retry_after, .. } => *retry_after,
             _ => None,
+        }
+    }
+
+    fn kind(&self) -> String {
+        match self {
+            Self::Timeout { .. } => "timeout".to_owned(),
+            Self::Connect { .. } => "connect".to_owned(),
+            Self::Transport { .. } => "transport".to_owned(),
+            Self::Http { status, .. } => format!("http_{}", status.as_u16()),
+            Self::Decode(_) => "decode".to_owned(),
+            Self::Protocol(_) => "protocol".to_owned(),
         }
     }
 }
@@ -466,8 +617,15 @@ impl HttpProvider {
         on_event: &mut dyn FnMut(StreamEvent),
     ) -> anyhow::Result<AssistantMessage> {
         let max_attempts = self.retry_policy.max_attempts.max(1);
+        let started = Instant::now();
+        on_event(StreamEvent::ModelMeasured {
+            measurement: crate::efficiency::measure_request(messages, tools, &self.config.model)?,
+        });
 
         for attempt in 1..=max_attempts {
+            on_event(StreamEvent::ModelAttempt {
+                attempt: u32::try_from(attempt).unwrap_or(u32::MAX),
+            });
             debug!(
                 attempt,
                 max_attempts,
@@ -517,6 +675,14 @@ impl HttpProvider {
                     let can_retry = attempt < max_attempts && error.is_retryable() && !emitted;
 
                     if !can_retry {
+                        on_event(StreamEvent::ModelFailed {
+                            error_kind: error.kind(),
+                        });
+                        on_event(StreamEvent::ModelFinished {
+                            elapsed_ms: u64::try_from(started.elapsed().as_millis())
+                                .unwrap_or(u64::MAX),
+                            usage: None,
+                        });
                         return Err(anyhow::Error::new(error));
                     }
 
@@ -1215,6 +1381,7 @@ mod tests {
                 prompt_tokens: 12,
                 completion_tokens: 4,
                 total_tokens: 16,
+                cached_input_tokens: None,
             })
         );
         Ok(())
@@ -1298,6 +1465,7 @@ mod tests {
                 prompt_tokens: 11,
                 completion_tokens: 7,
                 total_tokens: 18,
+                cached_input_tokens: None,
             })
         );
         let calls = reply.tool_calls.expect("应该包含工具调用");
@@ -1306,5 +1474,60 @@ mod tests {
         assert_eq!(calls[0].function.name, "read_file");
         assert_eq!(calls[0].function.arguments, r#"{"path":"Cargo.toml"}"#);
         Ok(())
+    }
+
+    #[test]
+    fn usage_parses_cached_tokens_without_hiding_missing_details() {
+        let usage: TokenUsage = serde_json::from_str(
+            r#"{"prompt_tokens":100,"completion_tokens":20,"total_tokens":120,"prompt_tokens_details":{"cached_tokens":64}}"#,
+        )
+        .unwrap();
+        assert_eq!(usage.cached_input_tokens, Some(64));
+        let missing: TokenUsage = serde_json::from_str(r#"{"prompt_tokens":10}"#).unwrap();
+        assert_eq!(missing.cached_input_tokens, None);
+    }
+
+    #[test]
+    fn report_keeps_attempts_failures_and_work_item_attribution() {
+        let measurement = RequestMeasurement {
+            model: "test-model".to_owned(),
+            message_chars: 100,
+            history_chars: 80,
+            tool_schema_chars: 20,
+            prefix_hash: "sha256:test".to_owned(),
+        };
+        let report = ExecutionReport::from_events(
+            500,
+            Some("lane-1".to_owned()),
+            Some("execution-1".to_owned()),
+            vec![
+                StreamEvent::Stage(ExecutionStage::Working),
+                StreamEvent::WorkItem {
+                    work_item_id: "work-1".to_owned(),
+                    role: "worker".to_owned(),
+                },
+                StreamEvent::ModelMeasured { measurement },
+                StreamEvent::ModelAttempt { attempt: 1 },
+                StreamEvent::ModelAttempt { attempt: 2 },
+                StreamEvent::ModelFailed {
+                    error_kind: "timeout".to_owned(),
+                },
+                StreamEvent::ModelFinished {
+                    elapsed_ms: 500,
+                    usage: None,
+                },
+            ],
+        );
+        assert_eq!(report.work_item_id.as_deref(), Some("work-1"));
+        assert_eq!(report.role, "worker");
+        assert_eq!(report.model, "test-model");
+        let request = &report.model_requests[0];
+        assert_eq!(request.attempts, 2);
+        assert_eq!(request.stage, Some(ExecutionStage::Working));
+        assert_eq!(request.error_kind.as_deref(), Some("timeout"));
+        assert_eq!(
+            request.measurement.as_ref().map(|item| item.history_chars),
+            Some(80)
+        );
     }
 }

@@ -286,6 +286,10 @@ impl<P: ModelProvider + Clone + Send + 'static> BackgroundManager<P> {
                                         | StreamEvent::ModelFinished { .. }
                                         | StreamEvent::ToolStarted { .. }
                                         | StreamEvent::ToolFinished { .. }
+                                        | StreamEvent::ModelAttempt { .. }
+                                        | StreamEvent::ModelMeasured { .. }
+                                        | StreamEvent::ModelFailed { .. }
+                                        | StreamEvent::WorkItem { .. }
                                 ) {
                                     execution_events.push(event.clone());
                                     let _ = progress_sender.send(BackgroundEvent::Progress {

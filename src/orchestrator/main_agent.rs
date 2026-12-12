@@ -59,8 +59,8 @@ impl<P: ModelProvider> Orchestrator<P> {
             .join("\n");
 
         let mut messages = vec![Message::text("system", main_role::DISCUSSION_PROMPT)];
-        messages.insert(1, runtime_time_message());
         messages.extend_from_slice(history);
+        append_runtime_observation(&mut messages);
         messages.push(Message::text(
             "user",
             format!(
@@ -127,8 +127,8 @@ impl<P: ModelProvider> Orchestrator<P> {
         on_event: &mut dyn FnMut(StreamEvent),
     ) -> anyhow::Result<ConfirmationDecision> {
         let mut messages = vec![Message::text("system", main_role::CONFIRMATION_PROMPT)];
-        messages.insert(1, runtime_time_message());
         messages.extend_from_slice(history);
+        append_runtime_observation(&mut messages);
         messages.push(Message::text(
             "user",
             format!(
@@ -202,7 +202,6 @@ impl<P: ModelProvider> Orchestrator<P> {
             capabilities(&["ffmpeg", "ffprobe", "python3", "node", "npm", "rg", "chafa"]);
         let mut messages = vec![
             Message::text("system", main_role::TASK_PLANNER_PROMPT),
-            runtime_time_message(),
             Message::text(
                 "user",
                 serde_json::json!({
@@ -308,9 +307,8 @@ impl<P: ModelProvider> Orchestrator<P> {
                     .cloned(),
             )
             .collect::<Vec<_>>();
-        let messages = vec![
+        let mut messages = vec![
             Message::text("system", main_role::SLICE_PLANNER_PROMPT),
-            runtime_time_message(),
             Message::text(
                 "user",
                 serde_json::json!({
@@ -323,6 +321,7 @@ impl<P: ModelProvider> Orchestrator<P> {
                 .to_string(),
             ),
         ];
+        append_runtime_observation(&mut messages);
         let reply = self
             .provider
             .complete_streaming(&messages, &[], &mut |event| {
@@ -405,9 +404,8 @@ impl<P: ModelProvider> Orchestrator<P> {
                 })
                 .collect::<Vec<_>>();
 
-            let messages = vec![
+            let mut messages = vec![
                 Message::text("system", main_role::verification_prompt(&review_discipline)),
-                runtime_time_message(),
                 Message::text(
                     "user",
                     serde_json::json!({
@@ -423,6 +421,7 @@ impl<P: ModelProvider> Orchestrator<P> {
                     .to_string(),
                 ),
             ];
+            append_runtime_observation(&mut messages);
 
             let reply = self
                 .provider
@@ -474,8 +473,8 @@ impl<P: ModelProvider> Orchestrator<P> {
         }))?;
 
         let mut messages = vec![Message::text("system", main_role::ROUTER_PROMPT)];
-        messages.insert(1, runtime_time_message());
         messages.extend_from_slice(history);
+        append_runtime_observation(&mut messages);
         messages.push(Message::text(
             "user",
             format!("用户输入：\n{input}\n\n可用 Lane：\n{lane_json}"),
@@ -520,8 +519,8 @@ impl<P: ModelProvider> Orchestrator<P> {
         }))?;
 
         let mut messages = vec![Message::text("system", main_role::DIRECT_PROMPT)];
-        messages.insert(1, runtime_time_message());
         messages.extend_from_slice(history);
+        append_runtime_observation(&mut messages);
         messages.push(Message::text(
             "user",
             format!("用户输入：\n{input}\n\n相关 Lane 摘要：\n{lane_json}"),

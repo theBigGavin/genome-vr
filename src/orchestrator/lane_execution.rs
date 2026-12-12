@@ -134,6 +134,10 @@ impl<P: ModelProvider> Orchestrator<P> {
         messages.push(user);
 
         let work_item = start_work_item(&mut self.store, lane_id, input, target)?;
+        on_event(StreamEvent::WorkItem {
+            work_item_id: work_item.id.clone(),
+            role: format!("{:?}", profile.role).to_lowercase(),
+        });
         // Worker 回答先交给主 Agent 验收；只转发阶段和工具状态，不展示原始文本。
         let result = run_agent_with_context_and_stream_events(
             &mut self.provider,
@@ -149,6 +153,10 @@ impl<P: ModelProvider> Orchestrator<P> {
                         | StreamEvent::ModelFinished { .. }
                         | StreamEvent::ToolStarted { .. }
                         | StreamEvent::ToolFinished { .. }
+                        | StreamEvent::ModelAttempt { .. }
+                        | StreamEvent::ModelMeasured { .. }
+                        | StreamEvent::ModelFailed { .. }
+                        | StreamEvent::WorkItem { .. }
                 ) {
                     on_event(event);
                 }

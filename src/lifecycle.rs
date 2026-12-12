@@ -3,6 +3,7 @@
 pub mod config_wizard;
 pub mod daemon;
 pub mod doctor;
+pub mod report;
 pub mod service;
 pub mod update;
 

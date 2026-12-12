@@ -97,7 +97,7 @@ fn group_messages(messages: &[Message]) -> Vec<Vec<Message>> {
 ///
 /// 这里不是 tokenizer，不用于精确计算 token；
 /// 只用于防止历史无限制增长。
-fn message_chars(message: &Message) -> usize {
+pub(crate) fn message_chars(message: &Message) -> usize {
     let content_chars = message
         .content
         .as_deref()

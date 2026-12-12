@@ -188,6 +188,8 @@ scripts/verify_installed_service.sh /absolute/path/to/runbook.json
 
 脚本通过 `service install` 启动或更新 launchd 服务，最多等待真实 `doctor --require-service` 健康检查通过 30 秒（旧 Socket 文件存在不代表服务已就绪），再提交指定 Runbook。它只批准详情中包含该 Runbook ID 的审批请求，不批准其他待审批项；审批请求最多等待 60 秒，最后再次检查服务健康。使用参数传入清单即表示批准这一份清单，不适用于未经审查的任意命令。
 
+每次验收都会创建 `$GENOME_HOME/acceptance/<UTC时间>-<RunbookID>-<随机后缀>/`，保存 `acceptance.json`、初始与最终 doctor、Runbook 输出和脱敏步骤日志；成功与失败都记录退出码。摘要包含版本、Runbook ID、清单哈希和验证状态，不复制可能包含密钥的原始清单。可用 `GENOME_ACCEPTANCE_DIR` 覆盖归档根目录，目录权限为 700，文件权限为 600。
+
 安装模式下，无参数执行 `genome` 且服务已运行时会自动附着为完整 Ratatui TUI，保留欢迎页、输入区、状态栏、滚动区、快捷键和审批界面。服务通过流式事件发送模型文本、阶段、工具事件和后台进度，支持 `/status`、`/sessions`、`/new`、`/use`、`/history`、`/approvals`、`/approve` 和 `/exit`，不会启动第二个写数据的宿主；服务未运行时仍启动本地 TUI。`/exit` 只断开客户端，不取消后台任务；后台完成或失败都会写回发起任务的 Session，状态中的 `background_active` 表示实际后台执行数。客户端输入层处理退格、中文和历史输入，未知 `/` 命令在本地报错，不会发送给模型。`chat` 用于非交互式单次请求，空输入会在客户端直接提示用法。
 
 ## 7. 更新与回滚

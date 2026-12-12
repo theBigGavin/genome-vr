@@ -21,7 +21,7 @@ use serde::Deserialize;
 use tracing::{debug, warn};
 
 use crate::{
-    agent::{AgentLimits, run_agent_with_context_and_stream_events, runtime_time_message},
+    agent::{AgentLimits, append_runtime_observation, run_agent_with_context_and_stream_events},
     background::{BackgroundEvent, BackgroundManager, BackgroundRunner, ParallelLaneRequest},
     config::LaneProfileConfig,
     discussion::{ProposalAction, ProposalRecord, ProposalTarget},
@@ -202,7 +202,11 @@ impl<P: ModelProvider> Orchestrator<P> {
             | StreamEvent::ModelStarted
             | StreamEvent::ModelFinished { .. }
             | StreamEvent::ToolStarted { .. }
-            | StreamEvent::ToolFinished { .. } => {}
+            | StreamEvent::ToolFinished { .. }
+            | StreamEvent::ModelAttempt { .. }
+            | StreamEvent::ModelMeasured { .. }
+            | StreamEvent::ModelFailed { .. }
+            | StreamEvent::WorkItem { .. } => {}
         })
         .await
     }

@@ -110,6 +110,9 @@ fn release_lifecycle_assets_and_recovery_tests_exist() {
         "approvals",
         "approve",
         "RUNBOOK_ID",
+        "acceptance.json",
+        "GENOME_ACCEPTANCE_DIR",
+        "doctor-final.json",
     ] {
         assert!(
             service_acceptance.contains(expected),

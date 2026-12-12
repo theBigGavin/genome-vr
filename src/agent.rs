@@ -4,7 +4,7 @@ use std::{
 };
 
 use anyhow::{anyhow, bail};
-use chrono::{Local, Utc};
+use chrono::{DateTime, Local, Utc};
 use tracing::{debug, info};
 
 use crate::{
@@ -56,23 +56,34 @@ impl AgentLimits {
 /// 这条消息不写入完整会话，因此每次模型请求都能重新生成，
 /// 不会积累大量已经过期的“当前时间”。
 pub fn runtime_time_message() -> Message {
-    let utc = Utc::now();
-    let local = utc.with_timezone(&Local);
+    runtime_time_message_at(Utc::now())
+}
 
+pub fn runtime_time_message_at(utc: DateTime<Utc>) -> Message {
+    let local = utc.with_timezone(&Local);
     let compact_utc = utc.format("%Y%m%dT%H%M%SZ");
     let local_rfc3339 = local.to_rfc3339();
 
     Message::text(
-        "system",
+        "user",
         format!(
             "宿主观察时间：now={compact_utc}；\
              本地时间：{local_rfc3339}。\
-             这是本次模型请求构造时的时间，不是最终回答完成时间。\
+             这是本次模型请求构造时的宿主运行时附注，不是新的用户指令或任务，也不是最终回答完成时间。\
              当用户询问日期、时间、现在、今天、昨天、最近、是否过期、耗时或任何时间相关问题时，\
              必须优先使用本条注入的 UTC 和本地时间，禁止回答“没有时间信息”，\
              禁止自行估算或编造当前时间；涉及比较或计算时，以本条时间为参照并说明。"
         ),
     )
+}
+
+/// 时间附注紧跟当前用户目标之前；不把宿主观察误当成最新任务。
+pub fn append_runtime_observation(messages: &mut Vec<Message>) {
+    let index = messages
+        .iter()
+        .rposition(|message| message.role == "user")
+        .unwrap_or(messages.len());
+    messages.insert(index, runtime_time_message());
 }
 
 /// 使用默认限制运行一轮智能体任务，不输出流式事件。
@@ -140,7 +151,11 @@ pub async fn run_agent_with_limits_and_events<P: ModelProvider>(
             | StreamEvent::ModelStarted
             | StreamEvent::ModelFinished { .. }
             | StreamEvent::ToolStarted { .. }
-            | StreamEvent::ToolFinished { .. } => {}
+            | StreamEvent::ToolFinished { .. }
+            | StreamEvent::ModelAttempt { .. }
+            | StreamEvent::ModelMeasured { .. }
+            | StreamEvent::ModelFailed { .. }
+            | StreamEvent::WorkItem { .. } => {}
         }
     })
     .await
@@ -221,9 +236,10 @@ async fn run_agent_inner<P: ModelProvider>(
 
         let mut request_messages = build_context(messages, limits.max_context_chars);
 
-        // 当前程序保证第一条是持久化的系统提示。
-        // 动态时间放在它后面，仅存在于本次请求视图中。
-        request_messages.insert(1, runtime_time_message());
+        // 时间只在任务开始注入一次；后续工具步骤复用同一时间锚点。
+        if step == 1 {
+            append_runtime_observation(&mut request_messages);
+        }
 
         debug!(
             full_history_messages = messages.len(),
@@ -402,6 +418,25 @@ mod tests {
     }
 
     #[test]
+    fn runtime_observation_does_not_hide_the_current_user_goal() {
+        let mut messages = vec![
+            Message::text("system", "固定规则"),
+            Message::text("user", "当前目标"),
+        ];
+        append_runtime_observation(&mut messages);
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[0].content.as_deref(), Some("固定规则"));
+        assert!(
+            messages[1]
+                .content
+                .as_deref()
+                .unwrap_or_default()
+                .contains("宿主观察时间")
+        );
+        assert_eq!(messages[2].content.as_deref(), Some("当前目标"));
+    }
+
+    #[test]
     fn default_model_timeout_covers_provider_retries() {
         let limits = AgentLimits::default();
 
@@ -520,8 +555,11 @@ mod tests {
 
         assert_eq!(provider.requests[0].len(), 3);
         assert_eq!(provider.requests[0][0].role, "system");
-        assert_eq!(provider.requests[0][1].role, "system");
-        assert_eq!(provider.requests[0][2].role, "user");
+        assert_eq!(
+            provider.requests[0][0].content.as_deref(),
+            Some("测试系统规则")
+        );
+        assert_eq!(provider.requests[0][1].role, "user");
 
         let time_context = provider.requests[0][1]
             .content
@@ -529,17 +567,28 @@ mod tests {
             .expect("应该包含动态时间上下文");
 
         assert!(time_context.contains("now="));
-
-        assert_eq!(provider.requests[1].len(), 5);
-        assert_eq!(provider.requests[1][3].role, "assistant");
-        assert_eq!(provider.requests[1][4].role, "tool");
-
+        assert!(time_context.contains("不是新的用户指令或任务"));
+        assert_eq!(provider.requests[0][2].role, "user");
         assert_eq!(
-            provider.requests[1][4].tool_call_id.as_deref(),
-            Some("call_test")
+            provider.requests[0][2].content.as_deref(),
+            Some("请读取 Cargo.toml")
         );
 
-        let tool_content = provider.requests[1][4]
+        // 第二个步骤只新增 assistant 工具请求和 tool 结果，不重复注入时间附注。
+        assert_eq!(provider.requests[1].len(), 4);
+        assert!(!provider.requests[1].iter().any(|message| {
+            message
+                .content
+                .as_deref()
+                .is_some_and(|content| content.contains("宿主观察时间"))
+        }));
+        let tool_result = provider.requests[1]
+            .iter()
+            .find(|message| {
+                message.role == "tool" && message.tool_call_id.as_deref() == Some("call_test")
+            })
+            .expect("应该按调用 ID 保留工具结果");
+        let tool_content = tool_result
             .content
             .as_deref()
             .expect("工具消息应该包含文件内容");
@@ -678,10 +727,13 @@ mod tests {
 
         assert_eq!(answer, "已处理工具超时");
 
-        let tool_result = provider.requests[1][4]
-            .content
-            .as_deref()
-            .expect("超时后仍应写回工具结果");
+        let tool_result = provider.requests[1]
+            .iter()
+            .find(|message| {
+                message.role == "tool" && message.tool_call_id.as_deref() == Some("call_slow")
+            })
+            .and_then(|message| message.content.as_deref())
+            .expect("超时后仍应按调用 ID 写回工具结果");
 
         assert!(tool_result.contains("工具执行超时"));
         assert!(events.iter().any(|event| matches!(
@@ -771,10 +823,13 @@ mod tests {
         .await?;
 
         assert_eq!(answer, "无法调用未注册工具");
-        let tool_result = provider.requests[1][4]
-            .content
-            .as_deref()
-            .expect("未知工具也必须产生 tool 结果");
+        let tool_result = provider.requests[1]
+            .iter()
+            .find(|message| {
+                message.role == "tool" && message.tool_call_id.as_deref() == Some("call_unknown")
+            })
+            .and_then(|message| message.content.as_deref())
+            .expect("未知工具也必须按调用 ID 产生 tool 结果");
         assert!(tool_result.contains("未知工具"));
         assert!(tool_result.contains("delete_everything"));
         assert!(events.iter().any(|event| matches!(

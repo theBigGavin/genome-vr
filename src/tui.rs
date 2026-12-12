@@ -642,6 +642,12 @@ struct ModelMetrics {
     completion_tokens: u64,
     total_tokens: u64,
     history: Vec<ModelRequestRecord>,
+    current_measurement: Option<crate::model::RequestMeasurement>,
+    current_attempts: u32,
+    current_error_kind: Option<String>,
+    current_stage: Option<ExecutionStage>,
+    current_work_item_id: Option<String>,
+    current_role: String,
 }
 
 /// 真实 TTY 的全屏呈现层，非 TTY 自动复用原有 Terminal。
@@ -939,6 +945,13 @@ impl Tui {
             tool_calls: self.tool_history.clone(),
             lane_id: None,
             execution_id: None,
+            work_item_id: self.model_metrics.current_work_item_id.clone(),
+            role: if self.model_metrics.current_role.is_empty() {
+                "main".to_owned()
+            } else {
+                self.model_metrics.current_role.clone()
+            },
+            model: self.model.clone(),
         }
     }
 
@@ -1067,6 +1080,7 @@ impl Tui {
         match event {
             StreamEvent::Text(text) => self.agent_delta(&text),
             StreamEvent::Stage(stage) => {
+                self.model_metrics.current_stage = Some(stage.clone());
                 self.set_status(stage_label(stage));
                 self.draw()
             }
@@ -1074,8 +1088,28 @@ impl Tui {
                 self.model_metrics.requests += 1;
                 self.model_metrics.in_flight = true;
                 self.model_metrics.last_elapsed_ms = None;
+                self.model_metrics.current_attempts = 0;
+                self.model_metrics.current_measurement = None;
+                self.model_metrics.current_error_kind = None;
                 self.set_status("模型请求中");
                 self.draw()
+            }
+            StreamEvent::ModelAttempt { attempt } => {
+                self.model_metrics.current_attempts = attempt;
+                Ok(())
+            }
+            StreamEvent::ModelMeasured { measurement } => {
+                self.model_metrics.current_measurement = Some(measurement);
+                Ok(())
+            }
+            StreamEvent::ModelFailed { error_kind } => {
+                self.model_metrics.current_error_kind = Some(error_kind);
+                Ok(())
+            }
+            StreamEvent::WorkItem { work_item_id, role } => {
+                self.model_metrics.current_work_item_id = Some(work_item_id);
+                self.model_metrics.current_role = role;
+                Ok(())
             }
             StreamEvent::ModelFinished { elapsed_ms, usage } => {
                 self.record_model_finished(elapsed_ms, usage);
@@ -1114,6 +1148,14 @@ impl Tui {
             index: self.model_metrics.requests,
             elapsed_ms,
             usage: usage.clone(),
+            stage: self.model_metrics.current_stage.clone(),
+            attempts: if self.model_metrics.current_attempts == 0 {
+                1
+            } else {
+                self.model_metrics.current_attempts
+            },
+            measurement: self.model_metrics.current_measurement.clone(),
+            error_kind: self.model_metrics.current_error_kind.clone(),
         });
         if let Some(usage) = usage {
             self.model_metrics.prompt_tokens += usage.prompt_tokens;
@@ -1152,7 +1194,12 @@ impl Tui {
                 ));
                 self.draw()
             }
-            StreamEvent::Text(_) | StreamEvent::Finished => Ok(()),
+            StreamEvent::Text(_)
+            | StreamEvent::Finished
+            | StreamEvent::ModelAttempt { .. }
+            | StreamEvent::ModelMeasured { .. }
+            | StreamEvent::ModelFailed { .. }
+            | StreamEvent::WorkItem { .. } => Ok(()),
         }
     }
 
@@ -2681,6 +2728,7 @@ mod tests {
                 prompt_tokens: 10,
                 completion_tokens: 3,
                 total_tokens: 13,
+                cached_input_tokens: None,
             }),
         })?;
         tui.handle_event(StreamEvent::ModelStarted)?;
@@ -2714,7 +2762,9 @@ mod tests {
                     prompt_tokens: 10,
                     completion_tokens: 3,
                     total_tokens: 13,
+                    cached_input_tokens: None,
                 }),
+                ..Default::default()
             }],
             tool_calls: vec![ToolCallRecord {
                 name: "read_file".to_owned(),
@@ -2724,6 +2774,7 @@ mod tests {
             }],
             lane_id: None,
             execution_id: None,
+            ..Default::default()
         });
 
         assert_eq!(tui.model_metrics.requests, 1);
@@ -2741,6 +2792,56 @@ mod tests {
     }
 
     #[test]
+    fn foreground_report_preserves_measurement_attempts_and_failure() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let input = Input::open(&directory.path().join("history.txt"))?;
+        let mut tui = Tui::new(input, TuiHandle::new(false))?;
+        tui.set_model("test-model");
+        tui.handle_event(StreamEvent::Stage(ExecutionStage::Working))?;
+        tui.handle_event(StreamEvent::ModelMeasured {
+            measurement: crate::model::RequestMeasurement {
+                model: "test-model".to_owned(),
+                message_chars: 100,
+                history_chars: 80,
+                tool_schema_chars: 20,
+                prefix_hash: "hash".to_owned(),
+            },
+        })?;
+        tui.handle_event(StreamEvent::ModelAttempt { attempt: 1 })?;
+        tui.handle_event(StreamEvent::ModelAttempt { attempt: 2 })?;
+        tui.handle_event(StreamEvent::ModelFailed {
+            error_kind: "timeout".to_owned(),
+        })?;
+        tui.handle_event(StreamEvent::ModelFinished {
+            elapsed_ms: 42,
+            usage: Some(TokenUsage {
+                prompt_tokens: 100,
+                completion_tokens: 20,
+                total_tokens: 120,
+                cached_input_tokens: Some(64),
+            }),
+        })?;
+        let report = tui.execution_report();
+        assert_eq!(report.model, "test-model");
+        let request = &report.model_requests[0];
+        assert_eq!(request.stage, Some(ExecutionStage::Working));
+        assert_eq!(request.attempts, 2);
+        assert_eq!(request.error_kind.as_deref(), Some("timeout"));
+        assert_eq!(
+            request
+                .usage
+                .as_ref()
+                .and_then(|usage| usage.cached_input_tokens),
+            Some(64)
+        );
+        assert_eq!(
+            request.measurement.as_ref().map(|item| item.history_chars),
+            Some(80)
+        );
+        Ok(())
+    }
+
+    #[test]
     fn model_metrics_accumulate_only_foreground_usage() -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
         let input = Input::open(&directory.path().join("history.txt"))?;
@@ -2754,6 +2855,7 @@ mod tests {
                 prompt_tokens: 10,
                 completion_tokens: 3,
                 total_tokens: 13,
+                cached_input_tokens: None,
             }),
         })?;
         tui.handle_event(StreamEvent::ModelStarted)?;
@@ -2763,6 +2865,7 @@ mod tests {
                 prompt_tokens: 5,
                 completion_tokens: 2,
                 total_tokens: 7,
+                cached_input_tokens: None,
             }),
         })?;
 
@@ -2778,6 +2881,7 @@ mod tests {
                 prompt_tokens: 100,
                 completion_tokens: 100,
                 total_tokens: 200,
+                cached_input_tokens: None,
             }),
         })?;
         assert_eq!(tui.model_metrics.total_tokens, 20);
@@ -3000,6 +3104,7 @@ mod tests {
                 prompt_tokens: 5,
                 completion_tokens: 2,
                 total_tokens: 7,
+                cached_input_tokens: None,
             }),
         })?;
         let snapshot = tui.render_snapshot(80, 24);

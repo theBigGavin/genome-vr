@@ -30,6 +30,7 @@ genome config           # 交互式模型配置向导
 genome config show      # 查看脱敏后的生效配置
 genome doctor
 genome service status
+genome report efficiency  # 查看真实请求、Token 与缓存汇总
 genome chat "你好"
 ```
 

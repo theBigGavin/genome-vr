@@ -95,6 +95,7 @@ Genome 解决的是长期协作问题，而不只是单次提示词补全：
 | 工作单与 DAG | SQLite `work_items` 及依赖表 | 状态、attempt、version、输入、结果和恢复事实 |
 | Evidence | SQLite `evidence` | 按工作单关联的宿主生成证据及内容哈希 |
 | 执行报告 | SQLite `execution_reports` | 模型请求、工具耗时和执行阶段的最近记录 |
+| 请求效率账本 | SQLite `model_request_ledger` | 按执行、Session、Lane、工作单记录 Token、缓存、重试、阶段与前缀指纹，不保存原始提示词 |
 | 配置 | 三层 TOML | 基础、编排和本地扩展，不进入对话历史 |
 
 安装模式的根目录默认为 `~/Library/Application Support/Genome`；源码模式的根目录为项目仓库。服务 Socket 位于根目录的 `run/`，更新备份位于 `backups/`，两者都不改变 WorkStore 的事实来源地位。

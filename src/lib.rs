@@ -7,6 +7,7 @@ pub mod background;
 pub mod config;
 pub mod context;
 pub mod discussion;
+pub mod efficiency;
 pub mod input;
 pub mod lane;
 pub mod lifecycle;

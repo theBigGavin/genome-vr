@@ -16,6 +16,8 @@ use sha2::{Digest, Sha256};
 use tracing::debug;
 use uuid::Uuid;
 
+mod efficiency;
+
 use crate::{
     model::{ExecutionReport, Message},
     runbook::{RunbookStatus, RunbookStepResult},
@@ -297,6 +299,37 @@ impl WorkStore {
                 report_json TEXT NOT NULL,
                 created_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS model_request_ledger (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                report_id INTEGER NOT NULL,
+                execution_id TEXT NOT NULL,
+                request_index INTEGER NOT NULL,
+                created_at TEXT NOT NULL,
+                session_id TEXT,
+                plan_id TEXT,
+                lane_id TEXT,
+                work_item_id TEXT,
+                role TEXT NOT NULL,
+                stage TEXT NOT NULL,
+                model TEXT NOT NULL,
+                succeeded INTEGER NOT NULL,
+                attempts INTEGER NOT NULL,
+                elapsed_ms INTEGER NOT NULL,
+                prompt_tokens INTEGER,
+                completion_tokens INTEGER,
+                total_tokens INTEGER,
+                cached_input_tokens INTEGER,
+                message_chars INTEGER NOT NULL,
+                history_chars INTEGER NOT NULL,
+                tool_schema_chars INTEGER NOT NULL,
+                prefix_hash TEXT NOT NULL,
+                error_kind TEXT,
+                UNIQUE(report_id, request_index)
+            );
+            CREATE INDEX IF NOT EXISTS idx_request_ledger_work_item
+                ON model_request_ledger(work_item_id, created_at);
+            CREATE INDEX IF NOT EXISTS idx_request_ledger_session
+                ON model_request_ledger(session_id, created_at);
             CREATE TABLE IF NOT EXISTS plan_runtime (
                 plan_id TEXT PRIMARY KEY,
                 budget_json TEXT NOT NULL,
@@ -1684,17 +1717,22 @@ impl WorkStore {
 
     pub fn save_execution_report(&self, report: &ExecutionReport) -> anyhow::Result<()> {
         let report_json = serde_json::to_string(report)?;
-        self.connection.execute(
+        let created_at = Utc::now();
+        let transaction = self.connection.unchecked_transaction()?;
+        transaction.execute(
             "INSERT INTO execution_reports (report_json, created_at) VALUES (?1, ?2)",
-            params![report_json, Utc::now().to_rfc3339()],
+            params![report_json, created_at.to_rfc3339()],
         )?;
-        self.connection.execute(
+        let report_id = transaction.last_insert_rowid();
+        efficiency::record_request_ledger(self, &transaction, report, report_id, created_at)?;
+        transaction.execute(
             "DELETE FROM execution_reports
              WHERE id NOT IN (
                  SELECT id FROM execution_reports ORDER BY id DESC LIMIT 50
              )",
             [],
         )?;
+        transaction.commit()?;
         Ok(())
     }
 
@@ -2363,7 +2401,9 @@ mod tests {
                     prompt_tokens: 10,
                     completion_tokens: 3,
                     total_tokens: 13,
+                    cached_input_tokens: None,
                 }),
+                ..Default::default()
             }],
             tool_calls: vec![ToolCallRecord {
                 name: "read_file".to_owned(),
@@ -2373,6 +2413,7 @@ mod tests {
             }],
             lane_id: None,
             execution_id: None,
+            ..Default::default()
         })?;
         drop(store);
 
@@ -2388,6 +2429,7 @@ mod tests {
                 prompt_tokens: 10,
                 completion_tokens: 3,
                 total_tokens: 13,
+                cached_input_tokens: None,
             })
         );
         assert_eq!(restored.tool_calls[0].name, "read_file");
@@ -2399,6 +2441,7 @@ mod tests {
                 tool_calls: Vec::new(),
                 lane_id: None,
                 execution_id: None,
+                ..Default::default()
             })?;
         }
         let count: i64 =

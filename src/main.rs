@@ -868,6 +868,7 @@ async fn handle_lifecycle_command() -> anyhow::Result<bool> {
                  genome-vr approve <id> <yes|no>\n\
                  genome-vr resolve-intervention <lane_id> <处理说明>\n\
                  genome-vr runbook <清单文件> [--local] 无模型调用，直接或本地执行沙箱 Runbook\n\
+                 genome-vr report efficiency  汇总真实模型请求与缓存指标\n\
                  genome-vr update [--check|--rollback|--version <版本>|--archive <包> --checksums <文件>]"
             );
         }
@@ -915,6 +916,17 @@ async fn handle_lifecycle_command() -> anyhow::Result<bool> {
             if !report.healthy {
                 bail!("doctor 发现必须处理的问题");
             }
+        }
+        "report" => {
+            if arguments.get(1).map(String::as_str) != Some("efficiency") {
+                bail!(
+                    "用法：genome-vr report efficiency [--session <id> --lane <id> --plan <id> --work-item <id>]"
+                );
+            }
+            println!(
+                "{}",
+                genome_vr::lifecycle::report::efficiency(&paths, &arguments[2..])?
+            );
         }
         "service" => {
             let action = match arguments.get(1).map(String::as_str) {
@@ -1275,6 +1287,7 @@ fn activate_session(
         tool_calls: Vec::new(),
         lane_id: None,
         execution_id: None,
+        ..Default::default()
     }));
     sync_proposal_prompt(orchestrator, terminal)?;
 
