@@ -92,6 +92,7 @@ cargo test --test real_vertical_slice -- --ignored --nocapture --test-threads=1
 - [安装、服务与更新](docs/installation.md)：Release、安装目录、doctor、launchd、审批客户端、更新与回滚。
 - [执行、恢复与证据](docs/execution-and-evidence.md)：提案、垂直切片、工作单状态、失败恢复和证据时效。
 - [开发指南](docs/development.md)：代码地图、测试方法以及新增角色、工具、Skill 和 MCP 的步骤。
+- [评测方法与任务集](docs/evaluation.md)：双速评测、真实模型任务、成本指标与证据归档。
 - [架构决策](docs/decisions.md)：关键选择、被否决方案及其代价。
 - [文档维护规则](docs/maintenance.md)：每个提交必须同步更新的文档和检查清单。
 

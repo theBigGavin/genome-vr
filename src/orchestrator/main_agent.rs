@@ -262,7 +262,21 @@ impl<P: ModelProvider> Orchestrator<P> {
                 messages.push(Message::text("assistant", answer));
                 messages.push(Message::text(
                     "user",
-                    "上次输出无法解析或被截断。只返回一个完整、紧凑的 TaskPlan JSON，不要 Markdown、解释或代码块；test 验收必须同时包含 program 和 args，例如 {\"type\":\"test\",\"program\":\"python3\",\"args\":[\"-m\",\"pytest\",\"-q\"]}；artifact 必须包含 path 和 min_bytes；media 必须包含 path、width、height、min_duration_ms、max_duration_ms、require_audio。总长度不超过 3000 字符，facts/unknowns/capability_gaps/risks 各不超过 3 条，备选方案不超过 2 个，切片不超过 4 个，每条文字保持简短。".to_owned(),
+                    format!(
+                        "上次输出未通过 JSON 解析或宿主校验，实际错误：{first_error:#}。\
+                         只修复上述错误并保留其他合法内容，不要更换任务。\
+                         只返回一个完整、紧凑的 TaskPlan JSON，不要 Markdown、解释或代码块；\
+                         test 验收必须同时包含 program 和 args，且只能使用宿主支持的测试形式：\
+                         cargo test、go test ./...、npm test、npm run test、\
+                         npm run test:unit、npm run test:integration、pytest、python -m pytest；\
+                         例如 {{\"type\":\"test\",\"program\":\"python3\",\"args\":[\"-m\",\"pytest\",\"-q\"]}}。\
+                         不得使用 shell、bash、sh 或其他程序代替测试；\
+                         同一切片的 inputs 和 outputs 不得包含同一路径，修改已有文件时通常 inputs=[]；\
+                         artifact 必须包含 path 和 min_bytes；media 必须包含 path、width、height、\
+                         min_duration_ms、max_duration_ms、require_audio。\
+                         总长度不超过 3000 字符，facts/unknowns/capability_gaps/risks 各不超过 3 条，\
+                         备选方案不超过 2 个，切片不超过 4 个，每条文字保持简短。"
+                    ),
                 ));
                 let reply = self
                     .provider

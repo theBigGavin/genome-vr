@@ -28,6 +28,7 @@
 - [ ] 角色提示词变化已同步快照；
 - [ ] 测试数量以本次实际输出为准，不在文档中写需要持续手工维护的总数；
 - [ ] 完整测试、Clippy、`cargo test --test documentation`、`python3 scripts/check_release.py` 和 `git diff --check` 已运行；
+- [ ] 修复或功能完成后已按持续交付授权发布并升级 mini1，记录真实 Release、服务健康和任务验收结果；
 - [ ] `.github/workflows/ci.yml` 覆盖同一套默认质量门禁，且不包含真实模型 API 调用；
 - [ ] 提交说明同时覆盖行为、验证和文档变化。
 - [ ] 新机制已核对相关论文、官方实践或开源实现，并在 ADR 记录采用与拒绝理由。

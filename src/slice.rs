@@ -362,7 +362,10 @@ fn validate_acceptance(criterion: &AcceptanceCriterion) -> anyhow::Result<()> {
     match criterion {
         AcceptanceCriterion::Test { program, args } => {
             if !crate::tool::is_project_test(program, args) {
-                bail!("结构化 test 验收必须使用受支持的测试命令");
+                bail!(
+                    "结构化 test 验收必须使用受支持的测试命令：{program} {}",
+                    args.join(" ")
+                );
             }
         }
         AcceptanceCriterion::Artifact { path, min_bytes } => {

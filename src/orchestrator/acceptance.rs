@@ -13,6 +13,17 @@ use sha2::{Digest, Sha256};
 use super::*;
 use crate::slice::AcceptanceCriterion;
 
+#[derive(Deserialize, PartialEq, Eq)]
+struct EvidenceCommand {
+    program: String,
+    args: Vec<String>,
+}
+
+fn evidence_command(description: &str) -> Option<EvidenceCommand> {
+    let (_, arguments) = description.rsplit_once("参数：")?;
+    serde_json::from_str(arguments).ok()
+}
+
 pub(super) fn structured_acceptance_failure(
     store: &WorkStore,
     project_root: Option<&Path>,
@@ -23,16 +34,15 @@ pub(super) fn structured_acceptance_failure(
         let check = match criterion {
             AcceptanceCriterion::Test { program, args } => {
                 let evidence = store.evidence_for_work_item(&work_item.id)?;
-                let args_json = serde_json::to_string(args)?;
                 let location = format!("test://{program} {}", args.join(" "));
+                let expected = EvidenceCommand {
+                    program: program.clone(),
+                    args: args.clone(),
+                };
                 let passed = evidence.iter().any(|record| {
                     record.kind == "test_success"
-                        && record
-                            .description
-                            .contains(&format!("\"program\":\"{program}\""))
-                        && record
-                            .description
-                            .contains(&format!("\"args\":{args_json}"))
+                        && evidence_command(&record.description)
+                            .is_some_and(|actual| actual == expected)
                 });
                 AcceptanceCheck {
                     location,
@@ -327,6 +337,47 @@ mod tests {
             structured_acceptance_failure(&store, Some(directory.path()), &contract, &item)?
                 .is_some()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_acceptance_parses_equivalent_json_and_rejects_different_commands() -> anyhow::Result<()>
+    {
+        for arguments in [
+            r#"{"args":["test","./..."],"program":"go"}"#,
+            r#"{
+                "args": ["test", "./..."],
+                "program": "go"
+            }"#,
+        ] {
+            let (directory, store, item) = fixture()?;
+            store.add_evidence(
+                &item.id,
+                "test_success",
+                "lane://test",
+                "sha256:test",
+                &format!("工具 run_command 返回 92 字节；参数：{arguments}"),
+            )?;
+            let mut contract = SliceContract::single("测试", "运行 Go 测试");
+            contract.acceptance = vec![AcceptanceCriterion::Test {
+                program: "go".to_owned(),
+                args: vec!["test".to_owned(), "./...".to_owned()],
+            }];
+            assert!(
+                structured_acceptance_failure(&store, Some(directory.path()), &contract, &item)?
+                    .is_none(),
+                "等价 JSON 不应影响验收：{arguments}"
+            );
+            contract.acceptance = vec![AcceptanceCriterion::Test {
+                program: "go".to_owned(),
+                args: vec!["test".to_owned(), "-count=1".to_owned(), "./...".to_owned()],
+            }];
+            assert!(
+                structured_acceptance_failure(&store, Some(directory.path()), &contract, &item)?
+                    .is_some(),
+                "不同测试参数不能被误接受：{arguments}"
+            );
+        }
         Ok(())
     }
 

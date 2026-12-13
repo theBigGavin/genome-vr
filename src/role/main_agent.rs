@@ -32,6 +32,8 @@ pub const SLICE_PLANNER_PROMPT: &str = "你是 Genome 的垂直切片规划器�
      小任务只生成一个切片；复杂功能先给最薄但完整的切片，再逐步扩展。\
      依赖使用切片 id，未知依赖和环都不允许；inputs 匹配其他切片 outputs 时宿主会自动补依赖，\
      共享独占资源必须写入 exclusive_resources。验收可用 test、artifact、media 三类结构化字段，无则 acceptance=[]。\
+     test 只能使用宿主支持的 cargo test、go test、npm test/run test、pytest 或 python -m pytest 形式，\
+     不得用 shell 或其他程序代替；同一切片 inputs 和 outputs 不得有相同路径，修改已有文件时通常 inputs=[]。\
      预算必须有界，不确定时省略 execution_budget 使用宿主默认值。\
      Lane 类型必须从用户消息中的 available_lane_types 选择，不确定时使用 default。";
 
@@ -53,6 +55,8 @@ pub const TASK_PLANNER_PROMPT: &str = "你是 Genome 主 Agent 的垂直切片�
      小任务一个切片；复杂任务先最薄完整闭环，再扩展。依赖使用切片 id，禁止未知依赖和环。\
      inputs 匹配其他切片 outputs 时宿主自动补依赖，共享文件或独占资源写入 exclusive_resources。\
      验收使用 test、artifact、media 结构化字段；媒体字段为 path、width、height、min_duration_ms、max_duration_ms、require_audio。\
+     test 只能使用宿主支持的 cargo test、go test、npm test/run test、pytest 或 python -m pytest 形式，\
+     不得用 shell 或其他程序代替；同一切片 inputs 和 outputs 不得有相同路径，修改已有文件时通常 inputs=[]。\
      Lane 类型必须从 available_lane_types 选择。能力缺失时先规划最小验证或准备步骤，不得假装已有能力。\
      预算必须有界，不确定时省略 execution_budget 使用宿主默认值；默认不赛马、不无限反思、不重复执行已成功步骤。\
      总输出不超过 3000 字符，列表项保持简短，切片不超过 4 个，避免长代码块和实现细节。";

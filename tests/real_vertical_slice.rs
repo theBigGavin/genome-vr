@@ -3,6 +3,8 @@
 //! 运行：cargo test --test real_vertical_slice -- --ignored --nocapture
 //! 连接信息从 config.extends.toml 读取；默认测试套件不会访问真实模型服务。
 
+mod common;
+
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -12,6 +14,7 @@ use std::{
 };
 
 use anyhow::Context;
+use common::EvaluationFixture;
 use genome_vr::{
     config::Config,
     model::HttpProvider,
@@ -39,8 +42,8 @@ impl CommandApprover for FixtureApproval {
 #[tokio::test]
 #[ignore = "需要 config.extends.toml 中的真实模型服务，并会产生 API 调用"]
 async fn repairs_a_failing_project_and_persists_real_test_evidence() -> anyhow::Result<()> {
-    let directory = tempfile::tempdir()?;
-    let root = directory.path().canonicalize()?;
+    let fixture = EvaluationFixture::from_current_test()?;
+    let root = fixture.root.clone();
     fs::create_dir(root.join("src"))?;
     fs::write(
         root.join("Cargo.toml"),
@@ -137,8 +140,8 @@ mod tests {
 #[tokio::test]
 #[ignore = "需要 config.extends.toml 中的真实模型服务，并会产生多轮 API 调用"]
 async fn real_failure_resumes_same_slice_after_restart() -> anyhow::Result<()> {
-    let directory = tempfile::tempdir()?;
-    let root = directory.path().canonicalize()?;
+    let fixture = EvaluationFixture::from_current_test()?;
+    let root = fixture.root.clone();
     fs::create_dir(root.join("src"))?;
     fs::write(
         root.join("Cargo.toml"),
@@ -327,8 +330,8 @@ impl CommandApprover for NodeFixtureApproval {
 #[tokio::test]
 #[ignore = "需要 config.extends.toml 中的真实模型服务和本机 Node/npm，会产生 API 调用"]
 async fn real_node_slice_generates_npm_test_evidence() -> anyhow::Result<()> {
-    let directory = tempfile::tempdir()?;
-    let root = directory.path().canonicalize()?;
+    let fixture = EvaluationFixture::from_current_test()?;
+    let root = fixture.root.clone();
     fs::create_dir_all(root.join("src"))?;
     fs::create_dir_all(root.join("test"))?;
     fs::write(
@@ -456,8 +459,8 @@ impl CommandApprover for GoFixtureApproval {
 #[tokio::test]
 #[ignore = "需要 config.extends.toml 中的真实模型服务和本机 Go，会产生 API 调用"]
 async fn real_go_slice_generates_go_test_evidence() -> anyhow::Result<()> {
-    let directory = tempfile::tempdir()?;
-    let root = directory.path().canonicalize()?;
+    let fixture = EvaluationFixture::from_current_test()?;
+    let root = fixture.root.clone();
     fs::write(root.join("go.mod"), "module real-go-slice\n\ngo 1.22\n")?;
     fs::write(
         root.join("math.go"),

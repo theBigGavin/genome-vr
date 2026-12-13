@@ -34,6 +34,7 @@ impl WriteApprover for AllowWrites {
 struct ScriptedProvider {
     replies: VecDeque<AssistantMessage>,
     continue_lane: Option<String>,
+    requests: Vec<Vec<Message>>,
 }
 
 impl ScriptedProvider {
@@ -47,6 +48,7 @@ impl ScriptedProvider {
                 })
                 .collect(),
             continue_lane: None,
+            requests: Vec::new(),
         }
     }
 }
@@ -57,6 +59,7 @@ impl ModelProvider for ScriptedProvider {
         messages: &[Message],
         _tools: &[ToolDefinition],
     ) -> anyhow::Result<AssistantMessage> {
+        self.requests.push(messages.to_vec());
         if messages[0]
             .content
             .as_deref()
@@ -808,6 +811,7 @@ async fn lane_runs_the_full_tool_loop_and_persists_it() -> anyhow::Result<()> {
             },
         ]),
         continue_lane: None,
+        requests: Vec::new(),
     };
     let mut registry = ToolRegistry::new();
     registry.register(ReadFileTool::new(std::env::current_dir()?))?;
@@ -1655,6 +1659,31 @@ async fn invalid_structured_plan_is_repaired_once() -> anyhow::Result<()> {
         .resolve_pending_proposal(true, &mut |_| {})
         .await?;
     assert!(result.answer.contains("闭环已实现"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn invalid_plan_repair_receives_the_actual_validation_error() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = WorkStore::open(&directory.path().join("work.db"))?;
+    let provider = ScriptedProvider::from_text(vec![
+        r#"{"action":"new","objective":"修复非法测试命令"}"#,
+        r#"{"task_class":"code_change","summary":"非法规划","facts":[],"unknowns":[],"capability_gaps":[],"alternatives":[],"selected_approach":"交付闭环","slices":[{"id":"slice-1","title":"最小闭环","value":"可验证行为","execution_input":"实现闭环","acceptance_criteria":["行为验证"],"acceptance":[{"type":"test","program":"bash","args":["-c","cargo test"]}],"test_seam":null,"dependencies":[],"lane_type":"default"}],"risks":[],"budget":"一次修复"}"#,
+        r#"{"task_class":"code_change","summary":"合法规划","facts":[],"unknowns":[],"capability_gaps":[],"alternatives":[],"selected_approach":"交付闭环","slices":[{"id":"slice-1","title":"最小闭环","value":"可验证行为","execution_input":"实现闭环","acceptance_criteria":["行为验证"],"acceptance":[{"type":"test","program":"cargo","args":["test"]}],"test_seam":null,"dependencies":[],"lane_type":"default"}],"risks":[],"budget":"一次修复"}"#,
+        "闭环已实现",
+    ]);
+    let mut orchestrator = Orchestrator::new(provider, store).with_vertical_slicing(true);
+    orchestrator.handle("修复非法测试命令").await?;
+    let repair_request = &orchestrator.provider.requests[2];
+    let feedback = repair_request
+        .last()
+        .and_then(|message| message.content.as_deref())
+        .expect("修复请求必须包含反馈");
+    assert!(feedback.contains("结构化 test 验收必须使用受支持的测试命令"));
+    assert!(feedback.contains("bash -c cargo test"));
+    assert!(feedback.contains("只修复"));
+    assert!(feedback.contains("inputs"));
+    assert!(feedback.contains("outputs"));
     Ok(())
 }
 

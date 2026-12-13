@@ -241,3 +241,14 @@ Runbook 实现位于 `src/runbook.rs`、`src/tool/run_runbook.rs`，恢复记录
 CI 使用 Ubuntu，并安装 Rust stable、Go、Node.js 和 ripgrep，以覆盖 Go、npm 的真实项目命令测试。默认测试不会访问真实模型服务，也不应在工作流中加入 `--ignored` 测试或模型密钥。
 
 修改本地质量门禁时，必须在同一提交中同步 CI 工作流和 `tests/documentation.rs` 的结构检查，避免本地与 CI 规则漂移。
+
+## 15. 双速评测与证据归档
+
+完整任务矩阵、指标口径和限制见[评测方法与任务集](evaluation.md)。`scripts/run_evaluation.py` 默认只运行离线门禁；只有显式传入 `--suite real` 或 `--suite all` 才访问真实模型。每个真实测试通过 `tests/common/mod.rs` 在退出时归档 WorkStore，失败也会保留已经发生的请求成本。
+
+```bash
+python3 scripts/run_evaluation.py --suite offline
+python3 scripts/run_evaluation.py --suite all --release v0.4.9
+```
+
+采集器输出 `results.json`、原始 `summary.md`、逐场景日志和数据库。它不会生成统计优效或非劣效结论；跨版本比较必须保持任务、模型、验证器和运行轮次一致。
