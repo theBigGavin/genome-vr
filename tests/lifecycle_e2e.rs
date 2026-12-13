@@ -162,6 +162,45 @@ async fn daemon_health_status_and_stop_work_through_the_real_socket() -> anyhow:
 }
 
 #[tokio::test]
+async fn prompt_failure_persists_model_attempts_and_error_kind() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let child = Command::new(fixture.prefix.join("bin/genomed"))
+        .env("GENOME_HOME", fixture.paths.root())
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let _child = ChildGuard(Some(child));
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if daemon_request(&fixture.paths, DaemonRequest::Health)
+            .await
+            .is_ok()
+        {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "服务启动超时");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let response = daemon_request(
+        &fixture.paths,
+        DaemonRequest::Prompt {
+            text: "这次连接失败必须留下请求账本".to_owned(),
+        },
+    )
+    .await?;
+    assert!(!response.ok, "不可达测试端点必须真实失败");
+
+    let store =
+        genome_vr::work::WorkStore::open(&fixture.paths.agent_dir().join("default/work.db"))?;
+    let summary = store.efficiency_summary(&genome_vr::efficiency::EfficiencyFilter::default())?;
+    assert_eq!(summary.requests, 1, "失败逻辑请求没有入库");
+    assert_eq!(summary.retries, 2, "默认三次 HTTP 尝试没有完整记录");
+    assert_eq!(summary.failed_requests, 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn stream_prompt_emits_model_text_and_finished_events() -> anyhow::Result<()> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -334,7 +373,8 @@ async fn background_lane_survives_client_disconnect_and_persists_result() -> any
         let work =
             genome_vr::work::WorkStore::open(&fixture.paths.agent_dir().join("default/work.db"))?;
         let persisted = fs::read_to_string(&session_path)?.contains("background done");
-        if work.execution_report_count()? == 1 && persisted {
+        // 两次前台 Prompt 与一次后台执行各自持久化报告。
+        if work.execution_report_count()? == 3 && persisted {
             assert_eq!(work.list_lanes()?.len(), 1);
             break;
         }
@@ -442,7 +482,8 @@ async fn background_failure_is_reported_and_persisted() -> anyhow::Result<()> {
         let work =
             genome_vr::work::WorkStore::open(&fixture.paths.agent_dir().join("default/work.db"))?;
         let persisted = fs::read_to_string(&session_path)?.contains("后台任务失败");
-        if work.execution_report_count()? == 1 && persisted {
+        // 两次前台 Prompt 与一次后台执行各自持久化报告。
+        if work.execution_report_count()? == 3 && persisted {
             assert_eq!(work.list_lanes()?.len(), 1);
             break;
         }
