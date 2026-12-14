@@ -57,3 +57,4 @@ python3 scripts/run_evaluation.py \
 - [v0.4.12 总体复盘与 v0.5 路线](evaluations/architecture-review-v0.4.12.md)：能力现状、结构性问题、重构优先级与后续版本边界。
 - [v0.5.0 统一执行主干验证](evaluations/v0.5.0.md)：ExecutionScope、daemon 工程评测、原 DAG 恢复和六项完整 Token 账本。
 - [v0.5.1 结构化 Evidence 验证](evaluations/v0.5.1.md)：独立命令载荷、旧库迁移、严格验收反例和六项真实回归。
+- [v0.5.2 WorkStore facade 与宿主拆分](evaluations/v0.5.2.md)：领域模块边界、结构防回归、服务生命周期与六项真实验收。

@@ -8,7 +8,7 @@ use crate::{
 
 const LEDGER_RETENTION: usize = 10_000;
 
-pub(crate) fn record_request_ledger(
+pub(super) fn record_request_ledger(
     store: &WorkStore,
     connection: &Connection,
     report: &ExecutionReport,

@@ -58,7 +58,9 @@ Genome 解决的是长期协作问题，而不只是单次提示词补全：
 
 | 模块 | 职责 | 不应承担 |
 |---|---|---|
-| `src/main.rs` | TUI、配置装配、审批实现、进程生命周期 | 任务路由和验收判断 |
+| `src/main.rs` | 进程入口、TUI／附着客户端流程和生命周期命令分发 | 配置装配、具体审批实现、任务路由和验收判断 |
+| `src/host.rs`（二进制模块） | 前台与 daemon 共用的配置、Session、工具、Skill、MCP、Orchestrator 装配 | 用户交互、任务状态机 |
+| `src/approvals.rs`（二进制模块） | CLI／TUI 的文件、命令和 MCP 人工审批 | 服务审批 broker、权限绕过 |
 | `src/bin/genomed.rs` | 后台服务入口，复用主程序的完整宿主装配 | 独立实现另一套执行逻辑 |
 | `src/lifecycle.rs` | 安装／开发目录、配置初始化、本地服务协议 | 任务路由、模型验收 |
 | `src/lifecycle/config_wizard.rs` | 交互配置向导、脱敏摘要、原子编辑和密钥无回显读取 | 新增第四层配置或明文展示密钥 |
@@ -77,7 +79,8 @@ Genome 解决的是长期协作问题，而不只是单次提示词补全：
 | `src/role/` | 主 Agent 与 Lane 角色提示词及快照 | 角色选择和状态迁移 |
 | `src/agent.rs` | 通用模型—工具循环、资源限制、时间上下文 | 具体任务分类 |
 | `src/background.rs` | 后台派发、并行 frontier、独立运行时和连接 | 角色定义 |
-| `src/work.rs` | 任务事实、事务、状态机、恢复和证据持久化 | LLM 提示词 |
+| `src/work.rs` | WorkStore facade、工作单共享类型、状态机、领取与事务 | 直接承担所有领域查询、LLM 提示词 |
+| `src/work/` | lanes、DAG／预算、恢复、Evidence、Runbook、执行报告和效率账本的领域实现 | 绕过 facade 另建数据库或改变事务语义 |
 | `src/discussion.rs` | 讨论笔记、提案版本、目标哈希和确认 | 工具调用 |
 | `src/plan.rs` | 结构化规划、能力缺口、备选方案、预算与可读提案 | 工作单执行和工具权限 |
 | `src/slice.rs` | 切片合同、DAG 校验和 frontier | 实际执行 |

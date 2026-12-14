@@ -143,6 +143,41 @@ fn release_lifecycle_assets_and_recovery_tests_exist() {
 }
 
 #[test]
+fn workstore_facade_and_host_assembly_keep_domain_boundaries() {
+    for path in [
+        "src/work/lanes.rs",
+        "src/work/dag.rs",
+        "src/work/recovery.rs",
+        "src/work/evidence.rs",
+        "src/work/runbook.rs",
+        "src/work/telemetry.rs",
+        "src/work/efficiency.rs",
+        "src/approvals.rs",
+        "src/host.rs",
+    ] {
+        assert!(Path::new(path).is_file(), "缺少已拆分模块：{path}");
+    }
+    let facade = fs::read_to_string("src/work.rs").expect("无法读取 WorkStore facade");
+    for forbidden in [
+        "pub fn create_vertical_plan(",
+        "pub fn recover_interrupted_work(",
+        "pub fn add_evidence(",
+        "pub fn save_execution_report(",
+        "pub fn list_lanes(",
+    ] {
+        assert!(
+            !facade.contains(forbidden),
+            "领域实现重新合并进 WorkStore facade：{forbidden}"
+        );
+    }
+    let main = fs::read_to_string("src/main.rs").expect("无法读取主程序");
+    assert!(!main.contains("struct CliWriteApprover"));
+    assert!(!main.contains("let config = paths.load_config()?"));
+    let host = fs::read_to_string("src/host.rs").expect("无法读取宿主装配");
+    assert!(host.contains("pub(super) async fn bootstrap("));
+}
+
+#[test]
 fn linux_tui_check_is_documented_and_uses_isolated_caches() {
     let script = fs::read_to_string("scripts/check_tui_linux.sh").expect("缺少 Linux TUI 复验脚本");
     for expected in [

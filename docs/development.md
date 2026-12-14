@@ -88,7 +88,15 @@ cargo test --test real_vertical_slice \
 - `src/orchestrator/lane_execution.rs`：Lane 的角色能力快照、工具执行循环和工作单提交；
 - `src/orchestrator/slice_execution.rs`：切片验收、有界修复、DAG 执行和原计划恢复；
 - `src/orchestrator/evidence.rs`：真实工具证据提取、结构化 `payload_json`、测试分类与修改时序判断；
-- `src/orchestrator/tests.rs`：以上模块的编排级回归测试。
+- `src/orchestrator/tests.rs`：以上模块的编排级回归测试；
+- `src/work.rs`：WorkStore facade、共享工作单类型、状态机、领取和事务边界；
+- `src/work/lanes.rs`：Lane 历史、派生摘要和执行租约；
+- `src/work/dag.rs`：垂直切片 DAG、frontier、预算和人工介入；
+- `src/work/recovery.rs`：启动中断恢复与原提案重开；
+- `src/work/evidence.rs`：Evidence 与结构化载荷持久化；
+- `src/work/runbook.rs`：Runbook 运行与步骤恢复事实；
+- `src/work/telemetry.rs`、`src/work/efficiency.rs`：执行报告、请求账本和效率聚合；
+- `src/host.rs`、`src/approvals.rs`：主二进制的共享宿主装配与人工审批，不属于库公开 API。
 
 修改执行行为时应先进入对应模块，避免把角色提示词、DAG、Lane 工具循环和证据算法重新合并成巨型文件。
 

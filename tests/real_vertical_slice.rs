@@ -200,18 +200,44 @@ fn has_real_test_success(messages: &[genome_vr::model::Message]) -> bool {
     messages.iter().enumerate().any(|(index, message)| {
         message.tool_calls.as_ref().is_some_and(|calls| {
             calls.iter().any(|call| {
-                if call.function.name != "run_command"
-                    || !call.function.arguments.to_lowercase().contains("test")
-                {
-                    return false;
-                }
                 messages[index + 1..].iter().any(|candidate| {
-                    candidate.role == "tool"
-                        && candidate.tool_call_id.as_deref() == Some(call.id.as_str())
-                        && candidate
-                            .content
-                            .as_deref()
-                            .is_some_and(|content| content.contains("exit status: 0"))
+                    if candidate.role != "tool"
+                        || candidate.tool_call_id.as_deref() != Some(call.id.as_str())
+                    {
+                        return false;
+                    }
+                    let Some(content) = candidate.content.as_deref() else {
+                        return false;
+                    };
+                    match call.function.name.as_str() {
+                        "run_command" => {
+                            call.function.arguments.to_lowercase().contains("test")
+                                && content.contains("exit status: 0")
+                        }
+                        "run_runbook" => {
+                            let Ok(book) = serde_json::from_str::<genome_vr::runbook::Runbook>(
+                                &call.function.arguments,
+                            ) else {
+                                return false;
+                            };
+                            let Ok(result) =
+                                serde_json::from_str::<genome_vr::runbook::RunbookResult>(content)
+                            else {
+                                return false;
+                            };
+                            book.verification()
+                                && result.verification
+                                && result.status == genome_vr::runbook::RunbookStatus::Succeeded
+                                && result.steps.last().is_some_and(|step| {
+                                    step.exit_code == Some(0)
+                                        && book
+                                            .steps
+                                            .last()
+                                            .is_some_and(|expected| step.id == expected.id)
+                                })
+                        }
+                        _ => false,
+                    }
                 })
             })
         })

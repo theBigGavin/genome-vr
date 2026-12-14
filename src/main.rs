@@ -4,139 +4,39 @@ use genome_vr::{
     discussion::ProposalAction,
     input::Input,
     lifecycle::{
-        AppPaths, DaemonEventReader, DaemonRequest, DaemonStreamEvent,
-        daemon::{
-            ApprovalHub, DaemonRuntime, ServiceCommandApprover, ServiceMcpApprover,
-            ServiceWriteApprover,
-        },
+        AppPaths, DaemonEventReader, DaemonRequest, DaemonStreamEvent, daemon::DaemonRuntime,
         daemon_request,
     },
     logging,
-    model::{ExecutionReport, HttpProvider, Message, model_http_client},
+    model::{ExecutionReport, HttpProvider, Message},
     orchestrator::Orchestrator,
     session::Session,
     skill::SkillRegistry,
-    tool::{
-        BuiltinToolProvider, CommandApprover, McpApprover, McpToolProvider, RunRunbookTool, Tool,
-        ToolRegistry, WriteApprover,
-    },
+    tool::{RunRunbookTool, Tool},
     tui::{Tui, TuiControl, TuiHandle, TuiInput, log_writer},
     work::WorkStore,
 };
 
 use std::{
     fs,
-    io::{self, IsTerminal, Write},
-    path::{Path, PathBuf},
+    io::{self, IsTerminal},
+    path::PathBuf,
     sync::Arc,
     time::Duration,
 };
 
 use anyhow::{Context, bail};
+use approvals::CliCommandApprover;
 use chrono::Utc;
-use similar::{ChangeTag, TextDiff};
-use tracing::{error, info, warn};
+use tracing::{error, info};
 use tracing_subscriber::{Layer as _, layer::SubscriberExt, reload, util::SubscriberInitExt};
 
 const DEFAULT_SESSION: &str = "default";
 
 const SYSTEM_PROMPT: &str = genome_vr::role::main_agent::SESSION_PROMPT;
 
-/// 终端写入审批：TUI 内按 Y 批准，非 TTY 回退为完整输入 yes。
-struct CliWriteApprover {
-    ui: TuiHandle,
-}
-
-impl WriteApprover for CliWriteApprover {
-    fn approve(&self, path: &Path, existing: Option<&str>, new_content: &str) -> bool {
-        let detail = format!(
-            "模型请求修改文件：{}\n\n{}",
-            path.display(),
-            change_diff(existing.unwrap_or(""), new_content)
-        );
-        self.ui.request_approval(
-            "等待文件写入审批",
-            "文件写入审批",
-            &detail,
-            || plain_approval(&detail),
-        )
-    }
-}
-
-/// 命令审批与文件审批分离，授权写入不代表授权执行命令。
-struct CliCommandApprover {
-    ui: TuiHandle,
-}
-
-impl CommandApprover for CliCommandApprover {
-    fn approve(&self, program: &str, args: &[String], working_dir: &Path) -> bool {
-        let detail = format!(
-            "模型请求执行命令：{program} {args:?}\n工作目录：{}",
-            working_dir.display()
-        );
-        self.ui.request_approval(
-            "等待命令执行审批",
-            "命令执行审批",
-            &detail,
-            || plain_approval(&detail),
-        )
-    }
-}
-
-struct CliMcpApprover {
-    ui: TuiHandle,
-}
-
-impl McpApprover for CliMcpApprover {
-    fn approve(&self, server: &str, tool: &str, arguments: &str) -> bool {
-        let detail = format!("模型请求调用 MCP 工具：{server} / {tool}\n参数：{arguments}");
-        self.ui.request_approval(
-            "等待 MCP 工具审批",
-            "MCP 工具审批",
-            &detail,
-            || plain_approval(&detail),
-        )
-    }
-}
-
-fn plain_approval(detail: &str) -> bool {
-    println!("\n{detail}");
-    print!("输入 yes 批准执行，其他输入拒绝：");
-    if let Err(error) = io::stdout().flush() {
-        eprintln!("无法显示确认提示：{error}");
-        return false;
-    }
-
-    let mut answer = String::new();
-    match io::stdin().read_line(&mut answer) {
-        Ok(_) => answer.trim() == "yes",
-        Err(error) => {
-            eprintln!("读取确认失败：{error}");
-            false
-        }
-    }
-}
-
-fn change_diff(existing: &str, new_content: &str) -> String {
-    const MAX_DIFF_LINES: usize = 300;
-
-    let diff = TextDiff::from_lines(existing, new_content);
-    let mut changes = diff.iter_all_changes();
-    let mut output = String::new();
-    for change in changes.by_ref().take(MAX_DIFF_LINES) {
-        let marker = match change.tag() {
-            ChangeTag::Delete => "-",
-            ChangeTag::Insert => "+",
-            ChangeTag::Equal => " ",
-        };
-        output.push_str(marker);
-        output.push_str(&change.to_string());
-    }
-    if changes.next().is_some() {
-        output.push_str("\n……diff 已截断，请读取文件确认完整变更\n");
-    }
-    output
-}
+mod approvals;
+mod host;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -203,128 +103,19 @@ async fn main() -> anyhow::Result<()> {
 
     info!(path = %log_directory.display(), "文件日志初始化完成");
 
-    let config = paths.load_config()?;
-
-    // Config 包含 api_key，因此不打印完整配置。
-    info!("配置文件加载完成");
-
-    let client = model_http_client(
-        &config.base_url,
-        Duration::from_millis(config.request_timeout_ms),
-        &config.proxy,
-    )?;
-
-    let model_name = config.model.clone();
-    let mut tools_config = config.tools.clone();
-    let mcp_config = config.mcp.clone();
-    let mut skills_config = config.skills.clone();
-    let orchestration_config = config.orchestration.clone();
-    let workspace_config = config.workspace.clone();
-    let lane_profiles = config.lanes.clone();
-    if !paths.is_development() {
-        for path in &mut skills_config.paths {
-            if path.is_relative() {
-                *path = paths.root().join(&*path);
-            }
-        }
-    }
-    if skills_config.enabled && !tools_config.builtin.iter().any(|name| name == "load_skill") {
-        tools_config.builtin.push("load_skill".to_owned());
-    }
-    let provider = HttpProvider::new(client, config);
-
-    // 本地工具与 MCP 工具共用动态发现和原子注册管线。
-    let project_root = std::env::current_dir().context("无法获取项目根目录")?;
-    let default_workspace = if paths.is_development() {
-        project_root.clone()
-    } else {
-        paths.root().join("workspace")
-    };
-    std::fs::create_dir_all(&default_workspace)
-        .with_context(|| format!("无法创建工作区：{}", default_workspace.display()))?;
-    let skills = Arc::new(SkillRegistry::new(&project_root, &skills_config.paths));
-    if skills_config.enabled {
-        let count = skills.reload()?;
-        info!(count, "Skill 目录加载完成");
-    }
-    let approval_hub = daemon_mode.then(ApprovalHub::default);
-    let write_approver: Arc<dyn WriteApprover> = if let Some(hub) = &approval_hub {
-        Arc::new(ServiceWriteApprover { hub: hub.clone() })
-    } else {
-        Arc::new(CliWriteApprover { ui: ui.clone() })
-    };
-    let command_approver: Arc<dyn CommandApprover> = if let Some(hub) = &approval_hub {
-        Arc::new(ServiceCommandApprover { hub: hub.clone() })
-    } else {
-        Arc::new(CliCommandApprover { ui: ui.clone() })
-    };
-    let mcp_approver: Arc<dyn McpApprover> = if let Some(hub) = &approval_hub {
-        Arc::new(ServiceMcpApprover { hub: hub.clone() })
-    } else {
-        Arc::new(CliMcpApprover { ui: ui.clone() })
-    };
-    let default_path = session_path(DEFAULT_SESSION, &paths)?;
-    let mut session = Session::load_or_create(&default_path, SYSTEM_PROMPT)?;
-    let work_db = work_store_for(&session)?.path().to_path_buf();
-    let tools = ToolRegistry::new();
-    let mut builtin = BuiltinToolProvider::new(
-        project_root.clone(),
-        write_approver,
-        command_approver,
-        tools_config,
-    )
-    .with_work_db(work_db);
-    if skills_config.enabled {
-        builtin = builtin.with_skills(Arc::clone(&skills));
-    }
-    let loaded_count = tools.load_from(&mut builtin).await?;
-    info!(loaded_count, "内置工具动态加载完成");
-    let tools = Arc::new(tools);
-
-    for server in mcp_config
-        .servers
-        .into_iter()
-        .filter(|server| server.enabled)
-    {
-        let server_name = server.name.clone();
-        match McpToolProvider::connect_with_approver(server, mcp_approver.clone()).await {
-            Ok(mut provider) => match tools.load_from(&mut provider).await {
-                Ok(_) => {
-                    let _reload_task = provider.spawn_reload_listener(Arc::clone(&tools));
-                }
-                Err(error) => {
-                    warn!(server = server_name, error = %format!("{error:#}"), "MCP 工具注册失败");
-                }
-            },
-            Err(error) => {
-                warn!(server = server_name, error = %format!("{error:#}"), "MCP Server 连接失败，已跳过");
-            }
-        }
-    }
-
-    let mut work_store = work_store_for(&session)?;
-    let recovery = work_store.recover_interrupted_work(Utc::now())?;
-    info!(?recovery, "启动中断恢复检查完成");
-    let tool_count = tools.len();
-    let limits = provider.agent_limits();
-    let default_workspace_root =
-        workspace_config.root_for_session(DEFAULT_SESSION, &default_workspace);
-    let mut orchestrator = Orchestrator::with_limits(provider, work_store, tools, limits)
-        .with_project_root(default_workspace_root)
-        .with_workspace_scan_timeout(Duration::from_millis(workspace_config.scan_timeout_ms))
-        .with_vertical_slicing(orchestration_config.vertical_slicing)
-        .with_lane_profiles(lane_profiles);
-    if skills_config.enabled {
-        orchestrator = orchestrator.with_skill_registry(Arc::clone(&skills));
-    }
-    let mut background_events = orchestrator.enable_background();
-
-    info!(
-        session_path = %session.path().display(),
-        restored_messages = session.messages().len(),
+    let host = host::bootstrap(&paths, ui.clone(), daemon_mode).await?;
+    let host::Host {
+        mut session,
+        mut orchestrator,
+        mut background_events,
+        approval_hub,
+        workspace_config,
+        default_workspace,
+        model_name,
         tool_count,
-        "Orchestrator 初始化完成"
-    );
+        limits,
+        skills,
+    } = host;
 
     if daemon_mode {
         return genome_vr::lifecycle::daemon::run(DaemonRuntime {
