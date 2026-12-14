@@ -140,7 +140,11 @@ Worker 使用工具后，主 Agent 根据用户目标、Worker 回答、工作�
 
 `runbook_runs` 保存清单哈希与终态，`runbook_steps` 保存步骤状态、attempt、退出码、耗时和日志。相同 ID 恢复时跳过 `succeeded` 步骤，只执行失败或未完成步骤；清单发生变化必须使用新 ID，避免误用旧产物。Runbook 最后一步是项目测试时，只有整体成功才产生 `test_success`，失败步骤或部分完成不能作为测试 Evidence。
 
-## 12. 请求效率账本与前缀稳定性
+## 12. 上下文编译与请求测量
+
+`ContextCompiler` 按系统规则、真实目标、近期对话和工具组构造请求视图。预算内消息逐字保持；超预算时仅压缩较旧的大工具结果，并保留首尾原文摘录、路径、命令、调用 ID、内容哈希和可重读说明。最新工具结果不压缩，原始历史持久化不变。`max_context_chars` 是模型与根级配置均可覆盖的软字符预算，默认 24000，必须大于零；`AgentLimits::from_config` 将其接入每个 Lane 步骤，配置向导会保留并允许编辑。
+
+## 13. 请求效率账本与前缀稳定性
 
 `model_request_ledger` 按执行报告和请求序号记录角色、阶段、模型、重试、失败分类、Token、缓存明细、上下文字符量与前缀指纹。主 Agent、Lane、后台执行和失败请求共用 ExecutionReport 汇总链路；`ExecutionScope` 位于 Orchestrator 逻辑执行边界，daemon 的 Prompt 与流式 Prompt 都在响应返回前完成提交，后台 dispatch 在自身完成时提交；执行报告与账本写入使用同一事务，任一方失败都回滚。Session 与计划归属由工作库路径和工作单输入推导，缺失值保持 NULL，不伪造缓存命中。
 

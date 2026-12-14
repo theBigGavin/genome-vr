@@ -26,12 +26,24 @@ pub struct RealDaemon {
     child: Option<Child>,
 }
 
+// 不同集成测试复用同一驱动的不同方法，单目标编译时不应产生误报。
+#[allow(dead_code)]
 impl RealDaemon {
     pub async fn start(
         root: PathBuf,
         allowed_write: &str,
         allowed_programs: &[&str],
         max_steps: usize,
+    ) -> anyhow::Result<Self> {
+        Self::start_with_context(root, allowed_write, allowed_programs, max_steps, 24_000).await
+    }
+
+    pub async fn start_with_context(
+        root: PathBuf,
+        allowed_write: &str,
+        allowed_programs: &[&str],
+        max_steps: usize,
+        max_context_chars: usize,
     ) -> anyhow::Result<Self> {
         let home = root.join("home");
         let paths = AppPaths::with_root(home.clone());
@@ -63,6 +75,13 @@ impl RealDaemon {
         ));
         fs::write(&local, text)?;
         set_max_steps(&local, max_steps)?;
+        set_model_limit(&local, "max_context_chars", max_context_chars)?;
+        let effective = paths.load_config()?;
+        anyhow::ensure!(
+            effective.max_context_chars == max_context_chars,
+            "daemon 合并上下文字符预算不一致：{} != {max_context_chars}",
+            effective.max_context_chars
+        );
         let mut daemon = Self {
             root,
             home,
@@ -120,7 +139,7 @@ impl RealDaemon {
             .map(|stored| stored.id)
             .unwrap_or(0);
         self.prompt("确认").await?;
-        let deadline = std::time::Instant::now() + Duration::from_secs(300);
+        let deadline = std::time::Instant::now() + Duration::from_secs(600);
         loop {
             self.process_approvals().await?;
             let store = self.store()?;
@@ -267,19 +286,24 @@ impl Drop for RealDaemon {
 }
 
 fn set_max_steps(path: &Path, max_steps: usize) -> anyhow::Result<()> {
+    set_model_limit(path, "max_steps", max_steps)
+}
+
+fn set_model_limit(path: &Path, key: &str, value: usize) -> anyhow::Result<()> {
     let text = fs::read_to_string(path)?;
     let mut lines = text.lines().map(str::to_owned).collect::<Vec<_>>();
     if let Some(line) = lines
         .iter_mut()
-        .find(|line| line.trim_start().starts_with("max_steps"))
+        .find(|line| line.trim_start().starts_with(key))
     {
-        *line = format!("max_steps = {max_steps}");
+        *line = format!("{key} = {value}");
     } else {
         let index = lines
             .iter()
-            .position(|line| line.trim() == "[workspace]")
-            .unwrap_or(lines.len());
-        lines.insert(index, format!("max_steps = {max_steps}"));
+            .position(|line| line.trim() == "[model]")
+            .map(|index| index + 1)
+            .context("本地配置缺少 [model] 节")?;
+        lines.insert(index, format!("{key} = {value}"));
     }
     fs::write(path, lines.join("\n") + "\n")?;
     Ok(())

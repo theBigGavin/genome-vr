@@ -29,6 +29,7 @@ REAL = [
     ("rust-recovery", "real_vertical_slice", "real_failure_resumes_same_slice_after_restart"),
     ("node-repair", "real_vertical_slice", "real_node_slice_generates_npm_test_evidence"),
     ("go-repair", "real_vertical_slice", "real_go_slice_generates_go_test_evidence"),
+    ("context-long-history", "real_context_compiler", "real_long_history_uses_compact_references_without_losing_markers"),
 ]
 
 

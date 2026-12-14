@@ -9,7 +9,7 @@ use tracing::{debug, info};
 
 use crate::{
     config::Config,
-    context::build_context,
+    context::compile_context,
     model::{ExecutionStage, Message, ModelProvider, StreamEvent, ToolOutcome},
     tool::{ToolContext, ToolRegistry},
 };
@@ -46,6 +46,7 @@ impl AgentLimits {
         Self {
             max_steps: config.max_steps,
             max_tool_calls: config.max_tool_calls,
+            max_context_chars: config.max_context_chars,
             ..Self::default()
         }
     }
@@ -234,7 +235,9 @@ async fn run_agent_inner<P: ModelProvider>(
             "开始一轮模型推理"
         );
 
-        let mut request_messages = build_context(messages, limits.max_context_chars);
+        let compiled = compile_context(messages, limits.max_context_chars);
+        let report = compiled.report;
+        let mut request_messages = compiled.messages;
 
         // 时间只在任务开始注入一次；后续工具步骤复用同一时间锚点。
         if step == 1 {
@@ -245,8 +248,22 @@ async fn run_agent_inner<P: ModelProvider>(
             full_history_messages = messages.len(),
             request_messages = request_messages.len(),
             max_context_chars = limits.max_context_chars,
+            original_chars = report.original_chars,
+            compiled_chars = report.compiled_chars,
+            dropped_units = report.dropped_units,
+            compacted_tool_results = report.compacted_tool_results,
+            reclaimed_chars = report.reclaimed_chars,
             "模型请求上下文构造完成"
         );
+        if report.compacted_tool_results > 0 {
+            info!(
+                original_chars = report.original_chars,
+                compiled_chars = report.compiled_chars,
+                compacted_tool_results = report.compacted_tool_results,
+                reclaimed_chars = report.reclaimed_chars,
+                "旧工具结果已压缩为可定位引用"
+            );
+        }
 
         let model_started = Instant::now();
 

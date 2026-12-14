@@ -77,6 +77,8 @@ cargo test --test real_vertical_slice \
 cargo test --test real_vertical_slice \
   real_go_slice_generates_go_test_evidence \
   -- --ignored --nocapture --test-threads=1
+
+cargo test --test real_context_compiler -- --ignored --nocapture --test-threads=1
 ```
 
 工程测试在独立临时项目中启动真实 `genomed`，通过 Unix Socket 完成规划、确认、审批和后台执行，并限制可写文件和命令工作目录。测试直接复用服务生产装配，归档服务实际使用的 WorkStore；宿主会独立复验，不能只根据 Agent 的回答判断通过。Go 场景还会实际运行 `go vet ./...`、`go build ./...` 和只读 `gofmt -l .`，覆盖项目模型推荐的工程质量命令。

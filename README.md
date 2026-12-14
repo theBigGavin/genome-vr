@@ -9,6 +9,7 @@ Genome 是一个纯 Rust 编写的长期工程智能体。它面向“同一会�
 - **垂直切片交付真实价值**：每个切片都应形成可独立运行、验证和审查的端到端行为，不按数据库、实现、测试等水平层拆任务。
 - **WorkStore 是任务事实来源**：提案、Lane、工作单、DAG、尝试次数、租约和 Evidence 均持久化，可以从失败或进程中断处恢复；核心 facade 与各领域实现分模块维护，SQL 事务边界保持不变。
 - **统一执行账本**：前台、daemon、后台和库调用共用 `ExecutionScope`，成功与失败只提交一次 ExecutionReport，Token、缓存、重试和工具耗时可归属到 Session、Lane 与计划。
+- **分层上下文编译**：超软预算时压缩旧工具结果并保留路径、调用 ID 和哈希；最新目标与工具组完整保留，原始 Session／Lane 历史不被改写。
 - **Runbook 沙箱执行**：多步骤任务使用结构化 Runbook 一次审批，macOS Seatbelt 限制文件与网络，环境白名单和日志脱敏，WorkStore 记录步骤状态并只恢复失败步骤；`genome runbook <清单文件>` 可不经模型直接执行，`--local` 可不经过服务。
 - **DAG 有硬边界**：产物依赖、共享资源和结构化验收由宿主解析；切片数、固定并行窗口、领取、恢复、累计耗时及重复错误均有预算，熔断后明确标记人工处理。
 - **宿主掌握最终裁决权**：能力过滤、审批、工具执行、测试证据、证据时效和状态迁移由 Rust 实施，模型自述不等于事实；测试验收只读独立结构化载荷，不解析展示文本。
@@ -81,6 +82,7 @@ git diff --check
 ```bash
 cargo test --test model_provider_compat -- --ignored --nocapture
 cargo test --test real_vertical_slice -- --ignored --nocapture --test-threads=1
+cargo test --test real_context_compiler -- --ignored --nocapture --test-threads=1
 ```
 
 测试约定与新增能力的方法见[开发指南](docs/development.md)。GitHub Actions 会在 push 和 pull request 时自动执行同一套默认质量门禁，真实模型测试不在 CI 中运行。
