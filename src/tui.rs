@@ -2805,6 +2805,7 @@ mod tests {
                 history_chars: 80,
                 tool_schema_chars: 20,
                 prefix_hash: "hash".to_owned(),
+                profile: "default".to_owned(),
             },
         })?;
         tui.handle_event(StreamEvent::ModelAttempt { attempt: 1 })?;

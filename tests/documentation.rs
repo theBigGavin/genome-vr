@@ -7,6 +7,7 @@ const REQUIRED_DOCUMENTS: &[&str] = &[
     "AGENTS.md",
     "docs/architecture.md",
     "docs/configuration.md",
+    "docs/capabilities.md",
     "docs/execution-and-evidence.md",
     "docs/development.md",
     "docs/evaluation.md",

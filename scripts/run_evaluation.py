@@ -30,6 +30,7 @@ REAL = [
     ("node-repair", "real_vertical_slice", "real_node_slice_generates_npm_test_evidence"),
     ("go-repair", "real_vertical_slice", "real_go_slice_generates_go_test_evidence"),
     ("context-long-history", "real_context_compiler", "real_long_history_uses_compact_references_without_losing_markers"),
+    ("model-routing", "real_model_routing", "real_named_profile_routes_all_roles_and_preserves_usage"),
 ]
 
 
@@ -97,6 +98,12 @@ def database_metrics(path: Path) -> dict:
         result["models"] = sorted(
             row[0] for row in connection.execute("SELECT DISTINCT model FROM model_request_ledger")
         )
+        result["profiles"] = {
+            row[0]: row[1]
+            for row in connection.execute(
+                "SELECT profile, COALESCE(SUM(total_tokens), 0) FROM model_request_ledger GROUP BY profile ORDER BY profile"
+            )
+        }
         result["unique_prefix_hashes"] = connection.execute(
             "SELECT COUNT(DISTINCT prefix_hash) FROM model_request_ledger WHERE prefix_hash <> ''"
         ).fetchone()[0]

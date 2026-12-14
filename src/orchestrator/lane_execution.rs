@@ -139,11 +139,12 @@ impl<P: ModelProvider> Orchestrator<P> {
             role: format!("{:?}", profile.role).to_lowercase(),
         });
         // Worker 回答先交给主 Agent 验收；只转发阶段和工具状态，不展示原始文本。
+        let limits = self.limits;
         let result = run_agent_with_context_and_stream_events(
-            &mut self.provider,
+            self.provider_for(ModelRole::Worker),
             &mut messages,
             &lane_tools,
-            self.limits,
+            limits,
             tool_context.clone(),
             &mut |event| {
                 if matches!(

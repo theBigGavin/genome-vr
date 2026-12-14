@@ -89,4 +89,71 @@ impl WorkStore {
             })
             .collect()
     }
+
+    /// 按逻辑 profile 汇总真实 Token，模型名相同的不同路由仍可区分。
+    pub fn profile_usage(&self) -> anyhow::Result<Vec<(String, u64)>> {
+        let records = self
+            .connection
+            .prepare(
+                "SELECT profile, COALESCE(SUM(total_tokens), 0)
+                 FROM model_request_ledger GROUP BY profile ORDER BY profile",
+            )?
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(records)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn existing_ledger_gains_default_profile_without_rewriting_history() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("work.db");
+        Connection::open(&path)?.execute_batch(
+            "CREATE TABLE model_request_ledger (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                report_id INTEGER NOT NULL,
+                execution_id TEXT NOT NULL,
+                request_index INTEGER NOT NULL,
+                created_at TEXT NOT NULL,
+                session_id TEXT,
+                plan_id TEXT,
+                lane_id TEXT,
+                work_item_id TEXT,
+                role TEXT NOT NULL,
+                stage TEXT NOT NULL,
+                model TEXT NOT NULL,
+                succeeded INTEGER NOT NULL,
+                attempts INTEGER NOT NULL,
+                elapsed_ms INTEGER NOT NULL,
+                prompt_tokens INTEGER,
+                completion_tokens INTEGER,
+                total_tokens INTEGER,
+                cached_input_tokens INTEGER,
+                message_chars INTEGER NOT NULL,
+                history_chars INTEGER NOT NULL,
+                tool_schema_chars INTEGER NOT NULL,
+                prefix_hash TEXT NOT NULL,
+                error_kind TEXT,
+                UNIQUE(report_id, request_index)
+            )",
+        )?;
+        let store = WorkStore::open(&path)?;
+        store.connection.execute(
+            "INSERT INTO model_request_ledger (
+                report_id, execution_id, request_index, created_at, role, stage, model,
+                succeeded, attempts, elapsed_ms, total_tokens,
+                message_chars, history_chars, tool_schema_chars, prefix_hash
+            ) VALUES (1, 'legacy', 1, '2026-01-01T00:00:00Z', 'main', 'routing',
+                      'legacy-model', 1, 1, 10, 120, 100, 80, 20, 'hash')",
+            [],
+        )?;
+        assert_eq!(store.profile_usage()?, vec![("default".to_owned(), 120)]);
+        Ok(())
+    }
 }

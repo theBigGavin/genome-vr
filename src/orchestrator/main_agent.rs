@@ -70,7 +70,7 @@ impl<P: ModelProvider> Orchestrator<P> {
         ));
 
         let reply = self
-            .provider
+            .provider_for(ModelRole::Main)
             .complete_streaming(&messages, &[], on_event)
             .await?;
         let answer = reply.content.context("提案讨论没有返回文本")?;
@@ -143,7 +143,7 @@ impl<P: ModelProvider> Orchestrator<P> {
         ));
 
         let reply = self
-            .provider
+            .provider_for(ModelRole::Main)
             .complete_streaming(&messages, &[], &mut |event| {
                 if !matches!(&event, StreamEvent::Text(_) | StreamEvent::Finished) {
                     on_event(event);
@@ -237,7 +237,7 @@ impl<P: ModelProvider> Orchestrator<P> {
             ..self.limits
         };
         let answer = run_agent_with_context_and_stream_events(
-            &mut self.provider,
+            self.provider_for(ModelRole::Planning),
             &mut messages,
             &planning_tools,
             limits,
@@ -279,7 +279,7 @@ impl<P: ModelProvider> Orchestrator<P> {
                     ),
                 ));
                 let reply = self
-                    .provider
+                    .provider_for(ModelRole::Planning)
                     .complete_streaming(&messages, &[], &mut |event| {
                         if !matches!(&event, StreamEvent::Text(_) | StreamEvent::Finished) {
                             on_event(event);
@@ -337,7 +337,7 @@ impl<P: ModelProvider> Orchestrator<P> {
         ];
         append_runtime_observation(&mut messages);
         let reply = self
-            .provider
+            .provider_for(ModelRole::Planning)
             .complete_streaming(&messages, &[], &mut |event| {
                 if !matches!(&event, StreamEvent::Text(_) | StreamEvent::Finished) {
                     on_event(event);
@@ -438,7 +438,7 @@ impl<P: ModelProvider> Orchestrator<P> {
             append_runtime_observation(&mut messages);
 
             let reply = self
-                .provider
+                .provider_for(ModelRole::Verifier)
                 .complete_streaming(&messages, &[], on_event)
                 .await?;
             reply.content.context("主 Agent 验收没有返回文本")
@@ -495,7 +495,7 @@ impl<P: ModelProvider> Orchestrator<P> {
         ));
 
         let reply = self
-            .provider
+            .provider_for(ModelRole::Main)
             .complete_streaming(&messages, &[], &mut |event| {
                 if !matches!(&event, StreamEvent::Text(_) | StreamEvent::Finished) {
                     on_event(event);
@@ -540,7 +540,7 @@ impl<P: ModelProvider> Orchestrator<P> {
             format!("用户输入：\n{input}\n\n相关 Lane 摘要：\n{lane_json}"),
         ));
         let reply = self
-            .provider
+            .provider_for(ModelRole::Main)
             .complete_streaming(&messages, &[], on_event)
             .await?;
         reply.content.context("主 Agent 没有返回文本")

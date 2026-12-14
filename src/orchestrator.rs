@@ -28,6 +28,7 @@ use crate::{
     execution::ExecutionScope,
     lane::LaneExecutionLocks,
     model::{ExecutionStage, Message, ModelProvider, StreamEvent},
+    model_routing::ModelRole,
     plan::{PLAN_NOTE_TITLE, TaskPlan},
     project::ProjectModel,
     role::{lane as lane_role, main_agent as main_role},
@@ -46,6 +47,7 @@ pub struct OrchestratorResult {
 /// 长期对话入口：主 Agent 负责路由，Lane 保存独立上下文并运行完整工具循环。
 pub struct Orchestrator<P: ModelProvider> {
     provider: P,
+    role_providers: BTreeMap<ModelRole, P>,
     store: WorkStore,
     tools: Arc<ToolRegistry>,
     limits: AgentLimits,
@@ -66,6 +68,7 @@ impl<P: ModelProvider> Orchestrator<P> {
     pub fn with_tools(provider: P, store: WorkStore, tools: Arc<ToolRegistry>) -> Self {
         Self {
             provider,
+            role_providers: BTreeMap::new(),
             store,
             tools,
             limits: AgentLimits::default(),
@@ -88,6 +91,22 @@ impl<P: ModelProvider> Orchestrator<P> {
         let mut orchestrator = Self::with_tools(provider, store, tools);
         orchestrator.limits = limits;
         orchestrator
+    }
+
+    pub fn with_role_provider(mut self, role: ModelRole, provider: P) -> Self {
+        self.role_providers.insert(role, provider);
+        self
+    }
+
+    pub(crate) fn with_role_providers(mut self, providers: BTreeMap<ModelRole, P>) -> Self {
+        self.role_providers = providers;
+        self
+    }
+
+    pub(crate) fn provider_for(&mut self, role: ModelRole) -> &mut P {
+        self.role_providers
+            .get_mut(&role)
+            .unwrap_or(&mut self.provider)
     }
 
     pub fn with_skill_registry(mut self, skills: Arc<SkillRegistry>) -> Self {
@@ -168,7 +187,8 @@ impl<P: ModelProvider> Orchestrator<P> {
                 .with_workspace_scan_timeout(self.workspace_scan_timeout)
                 .with_vertical_slicing(self.vertical_slicing)
                 .with_lane_profiles(self.lane_profiles.clone())
-                .with_lane_locks(self.lane_locks.clone());
+                .with_lane_locks(self.lane_locks.clone())
+                .with_role_providers(self.role_providers.clone());
         if let Some(skills) = &self.skills {
             manager = manager.with_skills(Arc::clone(skills));
         }

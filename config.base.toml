@@ -7,6 +7,8 @@ max_steps = 16
 max_tool_calls = 32
 # 单次模型请求的软字符预算；超限后压缩旧工具结果，不修改原始历史。
 max_context_chars = 24000
+# 超预算时保留旧结果的路径、哈希和首尾摘录；false 时只裁剪，不生成压缩引用。
+compact_tool_results = true
 # 单次 HTTP 请求超时；整体模型步骤仍受有界重试上限约束。
 request_timeout_ms = 180000
 

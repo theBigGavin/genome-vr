@@ -210,6 +210,12 @@ pub struct RequestMeasurement {
     pub history_chars: u64,
     pub tool_schema_chars: u64,
     pub prefix_hash: String,
+    #[serde(default = "default_profile_name")]
+    pub profile: String,
+}
+
+fn default_profile_name() -> String {
+    "default".to_owned()
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -641,7 +647,12 @@ impl HttpProvider {
         let mut request_stream_usage = stream && self.stream_usage_supported != Some(false);
         let started = Instant::now();
         on_event(StreamEvent::ModelMeasured {
-            measurement: crate::efficiency::measure_request(messages, tools, &self.config.model)?,
+            measurement: crate::efficiency::measure_request(
+                messages,
+                tools,
+                &self.config.model,
+                &self.config.profile,
+            )?,
         });
 
         // 预留一次仅用于 stream_options 协议回退的尝试；普通失败仍受原预算限制。
@@ -1402,10 +1413,12 @@ mod tests {
             base_url: format!("http://{address}"),
             api_key: "test-key".to_owned(),
             model: "test-model".to_owned(),
+            profile: "default".to_owned(),
             max_tokens: 4096,
             max_steps: 16,
             max_tool_calls: 32,
             max_context_chars: 24_000,
+            compact_tool_results: true,
             request_timeout_ms: 180_000,
             tools: Default::default(),
             mcp: Default::default(),
@@ -1414,6 +1427,8 @@ mod tests {
             orchestration: Default::default(),
             workspace: Default::default(),
             lanes: Default::default(),
+            models: Default::default(),
+            routing: Default::default(),
         };
         let mut provider =
             HttpProvider::new(reqwest::Client::new(), config).with_retry_policy(RetryPolicy {
@@ -1487,10 +1502,12 @@ mod tests {
             base_url: format!("http://{address}"),
             api_key: "test-key".to_owned(),
             model: "test-model".to_owned(),
+            profile: "default".to_owned(),
             max_tokens: 4096,
             max_steps: 16,
             max_tool_calls: 32,
             max_context_chars: 24_000,
+            compact_tool_results: true,
             request_timeout_ms: 180_000,
             tools: Default::default(),
             mcp: Default::default(),
@@ -1499,6 +1516,8 @@ mod tests {
             orchestration: Default::default(),
             workspace: Default::default(),
             lanes: Default::default(),
+            models: Default::default(),
+            routing: Default::default(),
         };
         let mut provider = HttpProvider::new(reqwest::Client::new(), config);
         let mut streamed = String::new();
@@ -1579,10 +1598,12 @@ mod tests {
             base_url: format!("http://{address}"),
             api_key: "test-key".to_owned(),
             model: "test-model".to_owned(),
+            profile: "default".to_owned(),
             max_tokens: 4096,
             max_steps: 16,
             max_tool_calls: 32,
             max_context_chars: 24_000,
+            compact_tool_results: true,
             request_timeout_ms: 180_000,
             tools: Default::default(),
             mcp: Default::default(),
@@ -1591,6 +1612,8 @@ mod tests {
             orchestration: Default::default(),
             workspace: Default::default(),
             lanes: Default::default(),
+            models: Default::default(),
+            routing: Default::default(),
         };
         let mut provider =
             HttpProvider::new(reqwest::Client::new(), config).with_retry_policy(RetryPolicy {
@@ -1634,6 +1657,7 @@ mod tests {
     fn report_keeps_attempts_failures_and_work_item_attribution() {
         let measurement = RequestMeasurement {
             model: "test-model".to_owned(),
+            profile: "default".to_owned(),
             message_chars: 100,
             history_chars: 80,
             tool_schema_chars: 20,

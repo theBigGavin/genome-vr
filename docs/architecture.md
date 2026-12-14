@@ -87,6 +87,7 @@ Genome 解决的是长期协作问题，而不只是单次提示词补全：
 | `src/skill.rs` | Skill 发现、调用权限、任务匹配和能力快照 | MCP 协议 |
 | `src/tool/` | 内置工具、MCP、注册表、能力过滤和审批 | 任务验收 |
 | `src/config.rs` | 固定三层加载、合并、校验和 Lane 配置 | 配置 GUI 或递归继承 |
+| `src/model_routing.rs` | 命名模型 profile、继承和 Main／Planning／Worker／Verifier 路由 | 自动猜测模型能力、未经配置的成本降级 |
 | `src/project.rs` | 从真实项目文件生成工程模型 | 长期记忆猜测 |
 
 ## 4. 数据权属

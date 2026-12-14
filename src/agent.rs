@@ -9,7 +9,7 @@ use tracing::{debug, info};
 
 use crate::{
     config::Config,
-    context::compile_context,
+    context::compile_context_with_options,
     model::{ExecutionStage, Message, ModelProvider, StreamEvent, ToolOutcome},
     tool::{ToolContext, ToolRegistry},
 };
@@ -22,6 +22,7 @@ pub struct AgentLimits {
     pub max_steps: usize,
     pub max_tool_calls: usize,
     pub max_context_chars: usize,
+    pub compact_tool_results: bool,
     pub model_timeout: Duration,
     pub tool_timeout: Duration,
     pub total_timeout: Duration,
@@ -33,6 +34,7 @@ impl Default for AgentLimits {
             max_steps: 16,
             max_tool_calls: 32,
             max_context_chars: 24_000,
+            compact_tool_results: true,
             // 单次模型步骤最多包含 3 次 HTTP 尝试；超时必须覆盖重试，而不是只覆盖第一次。
             model_timeout: Duration::from_secs(210),
             tool_timeout: Duration::from_secs(10),
@@ -47,6 +49,7 @@ impl AgentLimits {
             max_steps: config.max_steps,
             max_tool_calls: config.max_tool_calls,
             max_context_chars: config.max_context_chars,
+            compact_tool_results: config.compact_tool_results,
             ..Self::default()
         }
     }
@@ -235,7 +238,11 @@ async fn run_agent_inner<P: ModelProvider>(
             "开始一轮模型推理"
         );
 
-        let compiled = compile_context(messages, limits.max_context_chars);
+        let compiled = compile_context_with_options(
+            messages,
+            limits.max_context_chars,
+            limits.compact_tool_results,
+        );
         let report = compiled.report;
         let mut request_messages = compiled.messages;
 

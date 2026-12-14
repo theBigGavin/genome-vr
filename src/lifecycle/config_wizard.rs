@@ -20,6 +20,7 @@ pub struct ModelSettings {
     pub max_steps: usize,
     pub max_tool_calls: usize,
     pub max_context_chars: usize,
+    pub compact_tool_results: bool,
     pub request_timeout_ms: u64,
     pub proxy: crate::config::ProxyConfig,
 }
@@ -35,6 +36,7 @@ impl ModelSettings {
                 max_steps: config.max_steps,
                 max_tool_calls: config.max_tool_calls,
                 max_context_chars: config.max_context_chars,
+                compact_tool_results: config.compact_tool_results,
                 request_timeout_ms: config.request_timeout_ms,
                 proxy: config.proxy,
             };
@@ -60,6 +62,14 @@ impl ModelSettings {
                 .and_then(|value| u64::try_from(value).ok())
                 .unwrap_or(fallback)
         };
+        let boolean = |key: &str, fallback: bool| {
+            defaults
+                .as_ref()
+                .and_then(|document| document.get("model"))
+                .and_then(|model| model.get(key))
+                .and_then(toml::Value::as_bool)
+                .unwrap_or(fallback)
+        };
         Self {
             base_url: string("base_url", "https://api.openai.com/v1"),
             model: string("model", "gpt-4.1"),
@@ -68,6 +78,7 @@ impl ModelSettings {
             max_steps: number("max_steps", 16) as usize,
             max_tool_calls: number("max_tool_calls", 32) as usize,
             max_context_chars: number("max_context_chars", 24_000) as usize,
+            compact_tool_results: boolean("compact_tool_results", true),
             request_timeout_ms: number("request_timeout_ms", 180_000),
             proxy: crate::config::ProxyConfig::default(),
         }
@@ -123,6 +134,10 @@ pub async fn run(paths: &AppPaths) -> anyhow::Result<PathBuf> {
         "单次请求上下文软字符预算",
         settings.max_context_chars as u64,
     )? as usize;
+    settings.compact_tool_results = confirm(
+        "超预算时压缩旧工具结果并保留可恢复引用",
+        settings.compact_tool_results,
+    )?;
     settings.request_timeout_ms = prompt_number(
         "单次模型 HTTP 请求超时（毫秒）",
         settings.request_timeout_ms,
@@ -240,6 +255,10 @@ pub fn write_model_settings(paths: &AppPaths, settings: &ModelSettings) -> anyho
         toml::Value::Integer(settings.max_context_chars as i64),
     );
     model.insert(
+        "compact_tool_results".to_owned(),
+        toml::Value::Boolean(settings.compact_tool_results),
+    );
+    model.insert(
         "request_timeout_ms".to_owned(),
         toml::Value::Integer(settings.request_timeout_ms as i64),
     );
@@ -262,7 +281,17 @@ pub fn write_model_settings(paths: &AppPaths, settings: &ModelSettings) -> anyho
                 .collect(),
         ),
     );
-    let mut document = toml::map::Map::new();
+    let mut document = if local.is_file() {
+        let existing: toml::Value =
+            toml::from_str(&fs::read_to_string(&local).context("无法读取现有本地配置")?)
+                .context("现有本地配置不是有效 TOML")?;
+        existing
+            .as_table()
+            .cloned()
+            .context("本地配置根节点不是 TOML 表")?
+    } else {
+        toml::map::Map::new()
+    };
     document.insert("model".to_owned(), toml::Value::Table(model));
     document.insert("proxy".to_owned(), toml::Value::Table(proxy));
     let text = toml::to_string_pretty(&document).context("无法生成模型配置")?;
@@ -300,6 +329,24 @@ pub fn config_summary(paths: &AppPaths) -> anyhow::Result<String> {
             .map(|server| &server.name)
             .collect::<Vec<_>>(),
     );
+    output.push_str(&format!(
+        "\n旧工具结果压缩：{}\n垂直切片：{}\n工作区根目录：{}\n工作区扫描超时(ms)：{}",
+        config.compact_tool_results,
+        config.orchestration.vertical_slicing,
+        config.workspace.root.display(),
+        config.workspace.scan_timeout_ms,
+    ));
+    if !config.models.is_empty() {
+        output.push_str(&format!(
+            "\n模型 profiles：{:?}",
+            config.models.keys().collect::<Vec<_>>()
+        ));
+    }
+    for role in crate::model_routing::ModelRole::ALL {
+        if let Some(profile) = config.profile_for_role(role) {
+            output.push_str(&format!("\n角色 {}：{}", role.as_str(), profile));
+        }
+    }
     output.push_str("\n配置顺序：config.base.toml → config.advance.toml → config.extends.toml");
     Ok(output)
 }

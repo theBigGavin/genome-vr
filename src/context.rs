@@ -29,6 +29,15 @@ pub struct CompiledContext {
 /// 分层优先级为：开头系统规则、最新真实用户目标、最新工具组、近期对话。
 /// 只有总预算超限时才压缩较旧的大工具结果；最新工具组始终保留完整输出。
 pub fn compile_context(messages: &[Message], max_chars: usize) -> CompiledContext {
+    compile_context_with_options(messages, max_chars, true)
+}
+
+/// 由 AgentLimits 显式控制是否压缩旧工具结果；默认入口保持开启。
+pub fn compile_context_with_options(
+    messages: &[Message],
+    max_chars: usize,
+    compact_tool_results: bool,
+) -> CompiledContext {
     let system_end = messages
         .iter()
         .position(|message| message.role != "system")
@@ -45,7 +54,7 @@ pub fn compile_context(messages: &[Message], max_chars: usize) -> CompiledContex
             .any(|message| message.role == "user" && !is_runtime_observation(message))
     });
 
-    if original_chars > max_chars {
+    if compact_tool_results && original_chars > max_chars {
         let latest_unit = units.len().checked_sub(1);
         for (index, unit) in units.iter_mut().enumerate() {
             if Some(index) == latest_unit || Some(index) == latest_user {
@@ -572,5 +581,34 @@ mod tests {
             .map(message_chars)
             .sum::<usize>();
         assert!(note_chars <= 2_048);
+    }
+
+    #[test]
+    fn compaction_can_be_explicitly_disabled() {
+        let mut messages = vec![
+            Message::text("system", "系统规则"),
+            Message::text("user", "读取后回答"),
+        ];
+        messages.extend(tool_unit(
+            "no-compaction",
+            "notes/0.txt",
+            "旧内容".repeat(500),
+        ));
+        messages.push(Message::text("assistant", "完成"));
+        let original = serde_json::to_vec(&messages).unwrap();
+        let compiled = compile_context_with_options(&messages, 100, false);
+        assert_eq!(compiled.report.compacted_tool_results, 0);
+        assert_eq!(compiled.report.reclaimed_chars, 0);
+        assert!(!compiled.messages.iter().any(|message| {
+            message
+                .content
+                .as_deref()
+                .is_some_and(|content| content.contains("宿主压缩的旧工具结果"))
+        }));
+        assert_eq!(serde_json::to_vec(&messages).unwrap(), original);
+        assert_eq!(
+            compiled.messages.last().unwrap().content.as_deref(),
+            Some("完成")
+        );
     }
 }

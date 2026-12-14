@@ -70,6 +70,7 @@ pub trait BackgroundRunner: Send {
 /// 每个后台执行器拥有独立的数据库连接，避免主对话与 Lane 争用 SQLite。
 pub struct BackgroundManager<P: ModelProvider + Clone + Send + 'static> {
     provider: P,
+    role_providers: BTreeMap<crate::model_routing::ModelRole, P>,
     work_db: PathBuf,
     tools: Arc<ToolRegistry>,
     limits: AgentLimits,
@@ -97,6 +98,7 @@ impl<P: ModelProvider + Clone + Send + 'static> BackgroundManager<P> {
         let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
         Self {
             provider,
+            role_providers: BTreeMap::new(),
             work_db: store.path().to_path_buf(),
             tools,
             limits: AgentLimits::default(),
@@ -114,6 +116,14 @@ impl<P: ModelProvider + Clone + Send + 'static> BackgroundManager<P> {
 
     pub fn with_limits(mut self, limits: AgentLimits) -> Self {
         self.limits = limits;
+        self
+    }
+
+    pub fn with_role_providers(
+        mut self,
+        providers: BTreeMap<crate::model_routing::ModelRole, P>,
+    ) -> Self {
+        self.role_providers = providers;
         self
     }
 
@@ -158,6 +168,7 @@ impl<P: ModelProvider + Clone + Send + 'static> BackgroundManager<P> {
             let mut handles = Vec::new();
             for request in requests {
                 let provider = self.provider.clone();
+                let role_providers = self.role_providers.clone();
                 let work_db = self.work_db.clone();
                 let tools = Arc::clone(&self.tools);
                 let limits = self.limits;
@@ -178,7 +189,8 @@ impl<P: ModelProvider + Clone + Send + 'static> BackgroundManager<P> {
                             let store = WorkStore::open(&work_db)
                                 .map_err(|error| format!("无法打开并行工作库：{error:#}"))?;
                             let mut orchestrator =
-                                Orchestrator::with_limits(provider, store, tools, limits);
+                                Orchestrator::with_limits(provider, store, tools, limits)
+                                    .with_role_providers(role_providers);
                             if let Some(skills) = skills {
                                 orchestrator = orchestrator.with_skill_registry(skills);
                             }
@@ -219,6 +231,7 @@ impl<P: ModelProvider + Clone + Send + 'static> BackgroundManager<P> {
     /// 立即返回，不把 Lane 执行时间占用到主 Agent 的输入循环中。
     pub fn spawn(&self, proposal: ProposalRecord) -> anyhow::Result<OrchestratorResult> {
         let provider = self.provider.clone();
+        let role_providers = self.role_providers.clone();
         let work_db = self.work_db.clone();
         WorkStore::open(&work_db).context("无法打开后台工作库")?;
         let tools = Arc::clone(&self.tools);
@@ -260,7 +273,8 @@ impl<P: ModelProvider + Clone + Send + 'static> BackgroundManager<P> {
                         let store = WorkStore::open(&work_db)
                             .map_err(|error| format!("无法打开后台工作库：{error:#}"))?;
                         let mut orchestrator =
-                            Orchestrator::with_limits(provider, store, tools, limits);
+                            Orchestrator::with_limits(provider, store, tools, limits)
+                                .with_role_providers(role_providers);
                         if let Some(skills) = skills {
                             orchestrator = orchestrator.with_skill_registry(skills);
                         }
@@ -366,6 +380,7 @@ mod tests {
     use super::*;
     use crate::{
         model::{AssistantMessage, FunctionCall, ToolCall, ToolDefinition, ToolOutcome},
+        model_routing::ModelRole,
         tool::ReadFileTool,
     };
 
@@ -574,6 +589,68 @@ mod tests {
         .await?;
         let result = finished.result.expect("后台角色任务应成功");
         assert!(result.answer.contains("后台审查角色已生效"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn background_spawn_preserves_worker_model_provider() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = WorkStore::open(&directory.path().join("work.db"))?;
+        let discussion = store.create_discussion("后台模型路由")?;
+        store.add_structured_note(
+            &discussion.id,
+            crate::discussion::NewNote {
+                kind: crate::discussion::NoteKind::UserInput,
+                title: "原始目标".to_owned(),
+                facts: Vec::new(),
+                content: "执行后台模型路由".to_owned(),
+                sources: vec!["user_input".to_owned()],
+                open_questions: Vec::new(),
+            },
+        )?;
+        let proposal = store.create_proposal(
+            &discussion.id,
+            crate::discussion::ProposalAction::NewLane,
+            None,
+            "default",
+            None,
+        )?;
+        store.confirm_proposal(&proposal.id, &proposal.content_hash)?;
+        let default_provider = SlowProvider {
+            replies: Arc::new(Mutex::new(VecDeque::from([
+                AssistantMessage {
+                    content: Some(r#"{"slices":[{"id":"route","title":"后台路由","value":"正确执行","execution_input":"执行后台任务","acceptance_criteria":["完成执行"],"dependencies":[],"lane_type":"default"}]}"#.into()),
+                    tool_calls: None,
+                },
+                AssistantMessage {
+                    content: Some("默认 Worker 不应执行".into()),
+                    tool_calls: None,
+                },
+            ]))),
+        };
+        let worker_provider = SlowProvider {
+            replies: Arc::new(Mutex::new(VecDeque::from([AssistantMessage {
+                content: Some("绑定 Worker 模型已执行".into()),
+                tool_calls: None,
+            }]))),
+        };
+        let mut manager =
+            BackgroundManager::new(default_provider, &store, Arc::new(ToolRegistry::new()))
+                .with_vertical_slicing(true)
+                .with_role_providers(BTreeMap::from([(ModelRole::Worker, worker_provider)]));
+        let mut receiver = manager.take_receiver().expect("应提供后台事件接收器");
+        manager.spawn(proposal)?;
+        let finished = tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(event) = receiver.recv().await {
+                if let BackgroundEvent::Finished(event) = event {
+                    return event;
+                }
+            }
+            panic!("后台事件通道提前关闭");
+        })
+        .await?;
+        let result = finished.result.expect("后台模型路由任务应成功");
+        assert!(result.answer.contains("绑定 Worker 模型已执行"));
         Ok(())
     }
 

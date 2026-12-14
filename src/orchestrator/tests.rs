@@ -82,6 +82,38 @@ impl ModelProvider for ScriptedProvider {
     }
 }
 
+#[derive(Clone)]
+struct RoleTagProvider {
+    role: ModelRole,
+    calls: Arc<std::sync::Mutex<Vec<ModelRole>>>,
+    replies: VecDeque<AssistantMessage>,
+}
+
+impl RoleTagProvider {
+    fn new(
+        role: ModelRole,
+        calls: Arc<std::sync::Mutex<Vec<ModelRole>>>,
+        replies: Vec<AssistantMessage>,
+    ) -> Self {
+        Self {
+            role,
+            calls,
+            replies: replies.into(),
+        }
+    }
+}
+
+impl ModelProvider for RoleTagProvider {
+    async fn complete(
+        &mut self,
+        _messages: &[Message],
+        _tools: &[ToolDefinition],
+    ) -> anyhow::Result<AssistantMessage> {
+        self.calls.lock().expect("角色记录锁").push(self.role);
+        self.replies.pop_front().context("角色测试响应不足")
+    }
+}
+
 struct FallibleProvider {
     replies: VecDeque<anyhow::Result<AssistantMessage>>,
 }
@@ -2451,5 +2483,77 @@ async fn slice_gate_rejects_claims_after_bounded_attempts() -> anyhow::Result<()
         .unwrap_err();
     assert!(error.to_string().contains("缺少真实测试成功证据"));
     assert_eq!(orchestrator.store.lane_work_items(&lane.id)?.len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn named_role_providers_cover_main_planning_worker_and_verifier() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    std::fs::write(directory.path().join("note.txt"), "真实路由证据")?;
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let provider =
+        |role, replies: Vec<AssistantMessage>, calls: Arc<std::sync::Mutex<Vec<ModelRole>>>| {
+            RoleTagProvider::new(role, calls, replies)
+        };
+    let main = provider(
+        ModelRole::Main,
+        vec![text_message(
+            r#"{"action":"new","objective":"读取并复核证据"}"#,
+        )],
+        Arc::clone(&calls),
+    );
+    let planning = provider(
+        ModelRole::Planning,
+        vec![text_message(
+            r#"{"task_class":"code_change","summary":"读取并复核","facts":[],"unknowns":[],"capability_gaps":[],"alternatives":[],"selected_approach":"读取后复核","slices":[{"id":"slice-1","title":"读取证据","value":"真实内容","execution_input":"读取 note.txt 并回答","acceptance_criteria":["已读取并回答"],"test_seam":null,"dependencies":[],"lane_type":"default"}],"risks":[],"budget":"一次执行"}"#,
+        )],
+        Arc::clone(&calls),
+    );
+    let worker = provider(
+        ModelRole::Worker,
+        vec![
+            AssistantMessage {
+                content: None,
+                tool_calls: Some(vec![ToolCall {
+                    id: "role-read".to_owned(),
+                    function: FunctionCall {
+                        name: "read_file".to_owned(),
+                        arguments: r#"{"path":"note.txt"}"#.to_owned(),
+                    },
+                }]),
+            },
+            text_message("Worker 已读取真实证据"),
+        ],
+        Arc::clone(&calls),
+    );
+    let verifier = provider(
+        ModelRole::Verifier,
+        vec![text_message("Verifier 验收通过")],
+        Arc::clone(&calls),
+    );
+    let store = WorkStore::open(&directory.path().join("work.db"))?;
+    let mut tools = ToolRegistry::new();
+    tools.register(ReadFileTool::new(directory.path().to_path_buf()))?;
+    let mut orchestrator = Orchestrator::with_tools(main, store, Arc::new(tools))
+        .with_vertical_slicing(true)
+        .with_role_provider(ModelRole::Planning, planning)
+        .with_role_provider(ModelRole::Worker, worker)
+        .with_role_provider(ModelRole::Verifier, verifier);
+
+    orchestrator.handle("读取并复核证据").await?;
+    let result = orchestrator
+        .resolve_pending_proposal(true, &mut |_| {})
+        .await?;
+    assert!(result.answer.ends_with("Verifier 验收通过"));
+    assert_eq!(
+        *calls.lock().expect("角色记录锁"),
+        vec![
+            ModelRole::Main,
+            ModelRole::Planning,
+            ModelRole::Worker,
+            ModelRole::Worker,
+            ModelRole::Verifier,
+        ]
+    );
     Ok(())
 }

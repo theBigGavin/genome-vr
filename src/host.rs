@@ -13,6 +13,7 @@ use genome_vr::{
         daemon::{ApprovalHub, ServiceCommandApprover, ServiceMcpApprover, ServiceWriteApprover},
     },
     model::{HttpProvider, model_http_client},
+    model_routing::ModelRole,
     orchestrator::Orchestrator,
     session::Session,
     skill::SkillRegistry,
@@ -76,7 +77,7 @@ pub(super) async fn bootstrap(
     if skills_config.enabled && !tools_config.builtin.iter().any(|name| name == "load_skill") {
         tools_config.builtin.push("load_skill".to_owned());
     }
-    let provider = HttpProvider::new(client, config);
+    let provider = HttpProvider::new(client, config.clone());
 
     // 本地工具与 MCP 工具共用动态发现和原子注册管线。
     let project_root = std::env::current_dir().context("无法获取项目根目录")?;
@@ -161,6 +162,23 @@ pub(super) async fn bootstrap(
         .with_lane_profiles(lane_profiles);
     if skills_config.enabled {
         orchestrator = orchestrator.with_skill_registry(Arc::clone(&skills));
+    }
+    let mut profile_providers = std::collections::BTreeMap::new();
+    for role in ModelRole::ALL {
+        let Some(profile) = config.profile_for_role(role) else {
+            continue;
+        };
+        if !profile_providers.contains_key(profile) {
+            let resolved = config.for_profile(profile)?;
+            let client = model_http_client(
+                &resolved.base_url,
+                Duration::from_millis(resolved.request_timeout_ms),
+                &resolved.proxy,
+            )?;
+            profile_providers.insert(profile.to_owned(), HttpProvider::new(client, resolved));
+        }
+        orchestrator = orchestrator.with_role_provider(role, profile_providers[profile].clone());
+        info!(role = role.as_str(), profile, "模型角色路由已启用");
     }
     let background_events = orchestrator.enable_background();
 

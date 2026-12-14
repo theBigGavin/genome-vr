@@ -67,13 +67,13 @@ pub(super) fn record_request_ledger(
         connection.execute(
             "INSERT INTO model_request_ledger (
                 report_id, execution_id, request_index, created_at,
-                session_id, plan_id, lane_id, work_item_id, role, stage, model,
+                session_id, plan_id, lane_id, work_item_id, role, stage, model, profile,
                 succeeded, attempts, elapsed_ms,
                 prompt_tokens, completion_tokens, total_tokens, cached_input_tokens,
                 message_chars, history_chars, tool_schema_chars, prefix_hash, error_kind
             ) VALUES (
-                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11,
-                ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
+                ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24
             )",
             params![
                 report_id,
@@ -87,6 +87,13 @@ pub(super) fn record_request_ledger(
                 role,
                 stage,
                 model,
+                measurement.map_or("default", |item| {
+                    if item.profile.is_empty() {
+                        "default"
+                    } else {
+                        item.profile.as_str()
+                    }
+                }),
                 record.error_kind.is_none(),
                 record.attempts.max(1) as u64,
                 record.elapsed_ms,
@@ -228,6 +235,7 @@ mod tests {
                     history_chars: 80,
                     tool_schema_chars: 20,
                     prefix_hash: "hash".to_owned(),
+                    profile: "default".to_owned(),
                 }),
                 ..Default::default()
             }],

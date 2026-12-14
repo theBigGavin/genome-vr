@@ -51,6 +51,7 @@ max_tokens = 4096
 max_steps = 16
 max_tool_calls = 32
 max_context_chars = 24000
+compact_tool_results = true
 request_timeout_ms = 180000
 
 [tools]
@@ -61,7 +62,32 @@ enabled = true
 paths = ["skills"]
 ```
 
-入库配置只包含非秘密端点和模型名，不包含 `api_key`。这些值都可以由本地扩展覆盖，限额必须大于零。`model.max_context_chars` 是单次请求的软字符预算，默认 24000；超限后由 Context Compiler 压缩旧工具结果，但不保证精确 Token 数。`model.request_timeout_ms` 是单次 HTTP 请求超时，默认 180000ms；它不会改变整体模型步骤和重试上限，配置向导会显示并允许调整该值。
+入库配置只包含非秘密端点和模型名，不包含 `api_key`。这些值都可以由本地扩展覆盖，限额必须大于零。`model.max_context_chars` 是单次请求的软字符预算，默认 24000；超限后由 Context Compiler 压缩旧工具结果，但不保证精确 Token 数。`model.compact_tool_results` 默认 `true`；设为 `false` 时仍保留预算和工具配对，但不生成压缩引用。`model.request_timeout_ms` 是单次 HTTP 请求超时，默认 180000ms；它不会改变整体模型步骤和重试上限，配置向导会显示并允许调整这些值。
+
+### 命名模型与角色路由
+
+可在任意层声明命名 profile，并在本地扩展中绑定执行角色：
+
+```toml
+[models.fast]
+model = "fast-model"
+max_context_chars = 12000
+
+[models.strong]
+base_url = "https://strong.example/v1"
+api_key = "replace-with-your-key"
+model = "strong-model"
+max_steps = 8
+max_context_chars = 64000
+
+[routing]
+main = "fast"
+planning = "strong"
+worker = "fast"
+verifier = "strong"
+```
+
+profile 省略的字段继承默认模型，包括端点、密钥、代理和限额。`main` 覆盖路由、讨论、确认与直接回答，`planning` 覆盖结构化规划，`worker` 覆盖 Lane，`verifier` 覆盖结果复核；省略角色则使用默认模型。相同 profile 在多个角色间复用客户端。未定义 profile、空模型／密钥／地址或零值限额会在启动时拒绝，不静默降级。模型编辑只替换本地 `model` 和 `proxy` 表，保留 profiles、routing 及其他扩展。
 
 ## 5. 高级编排层
 

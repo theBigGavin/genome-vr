@@ -227,6 +227,7 @@ impl WorkStore {
                 role TEXT NOT NULL,
                 stage TEXT NOT NULL,
                 model TEXT NOT NULL,
+                profile TEXT NOT NULL DEFAULT 'default',
                 succeeded INTEGER NOT NULL,
                 attempts INTEGER NOT NULL,
                 elapsed_ms INTEGER NOT NULL,
@@ -291,6 +292,18 @@ impl WorkStore {
             .any(|column| column == "payload_json");
         if !has_payload_json {
             connection.execute("ALTER TABLE evidence ADD COLUMN payload_json TEXT", [])?;
+        }
+        let has_profile = connection
+            .prepare("PRAGMA table_info(model_request_ledger)")?
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .iter()
+            .any(|column| column == "profile");
+        if !has_profile {
+            connection.execute(
+                "ALTER TABLE model_request_ledger ADD COLUMN profile TEXT NOT NULL DEFAULT 'default'",
+                [],
+            )?;
         }
         crate::discussion::migrate(&connection)?;
 

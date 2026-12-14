@@ -19,6 +19,10 @@ pub struct Config {
     pub api_key: String,
     pub model: String,
 
+    /// 实际使用的逻辑 profile；不是发送给模型服务的模型名。
+    #[serde(skip)]
+    pub profile: String,
+
     #[serde(default = "default_max_tokens")]
     pub max_tokens: u32,
 
@@ -30,6 +34,9 @@ pub struct Config {
 
     #[serde(default = "default_max_context_chars")]
     pub max_context_chars: usize,
+
+    #[serde(default = "default_compact_tool_results")]
+    pub compact_tool_results: bool,
 
     #[serde(default = "default_request_timeout_ms")]
     pub request_timeout_ms: u64,
@@ -54,6 +61,12 @@ pub struct Config {
 
     #[serde(default)]
     pub lanes: BTreeMap<String, LaneProfileConfig>,
+
+    #[serde(default)]
+    pub models: BTreeMap<String, crate::model_routing::NamedModelConfig>,
+
+    #[serde(default)]
+    pub routing: crate::model_routing::ModelRoutingConfig,
 }
 
 #[derive(Clone, Deserialize)]
@@ -149,6 +162,10 @@ struct RawConfig {
     #[serde(default)]
     lanes: BTreeMap<String, LaneProfileConfig>,
     #[serde(default)]
+    models: BTreeMap<String, crate::model_routing::NamedModelConfig>,
+    #[serde(default)]
+    routing: crate::model_routing::ModelRoutingConfig,
+    #[serde(default)]
     model: Option<ModelField>,
 }
 
@@ -164,6 +181,7 @@ struct LimitFields {
     max_steps: Option<usize>,
     max_tool_calls: Option<usize>,
     max_context_chars: Option<usize>,
+    compact_tool_results: Option<bool>,
     request_timeout_ms: Option<u64>,
 }
 
@@ -183,6 +201,7 @@ struct ModelSection {
     max_steps: Option<usize>,
     max_tool_calls: Option<usize>,
     max_context_chars: Option<usize>,
+    compact_tool_results: Option<bool>,
     request_timeout_ms: Option<u64>,
 }
 
@@ -360,6 +379,10 @@ const fn default_max_context_chars() -> usize {
     24_000
 }
 
+const fn default_compact_tool_results() -> bool {
+    true
+}
+
 const fn default_request_timeout_ms() -> u64 {
     180_000
 }
@@ -415,6 +438,7 @@ impl Config {
             max_steps,
             max_tool_calls,
             max_context_chars,
+            compact_tool_results,
             request_timeout_ms,
         ) = match raw.model {
             Some(ModelField::Name(model)) => (
@@ -425,6 +449,7 @@ impl Config {
                 raw.limits.max_steps,
                 raw.limits.max_tool_calls,
                 raw.limits.max_context_chars,
+                raw.limits.compact_tool_results,
                 raw.limits.request_timeout_ms,
             ),
             Some(ModelField::Section(section)) => (
@@ -435,6 +460,9 @@ impl Config {
                 section.max_steps.or(raw.limits.max_steps),
                 section.max_tool_calls.or(raw.limits.max_tool_calls),
                 section.max_context_chars.or(raw.limits.max_context_chars),
+                section
+                    .compact_tool_results
+                    .or(raw.limits.compact_tool_results),
                 section.request_timeout_ms.or(raw.limits.request_timeout_ms),
             ),
             None => (
@@ -445,6 +473,7 @@ impl Config {
                 raw.limits.max_steps,
                 raw.limits.max_tool_calls,
                 raw.limits.max_context_chars,
+                raw.limits.compact_tool_results,
                 raw.limits.request_timeout_ms,
             ),
         };
@@ -452,10 +481,12 @@ impl Config {
             base_url: base_url.context("缺少模型服务 base_url；请在 config.extends.toml 中配置")?,
             api_key: api_key.context("缺少模型服务 api_key；请在 config.extends.toml 中配置")?,
             model: model_name.context("缺少模型名称；请在 config.extends.toml 中配置")?,
+            profile: "default".to_owned(),
             max_tokens: max_tokens.unwrap_or_else(default_max_tokens),
             max_steps: max_steps.unwrap_or_else(default_max_steps),
             max_tool_calls: max_tool_calls.unwrap_or_else(default_max_tool_calls),
             max_context_chars: max_context_chars.unwrap_or_else(default_max_context_chars),
+            compact_tool_results: compact_tool_results.unwrap_or_else(default_compact_tool_results),
             request_timeout_ms: request_timeout_ms.unwrap_or_else(default_request_timeout_ms),
             tools: raw.tools,
             mcp: raw.mcp,
@@ -464,6 +495,8 @@ impl Config {
             orchestration: raw.orchestration,
             workspace: raw.workspace,
             lanes: raw.lanes,
+            models: raw.models,
+            routing: raw.routing,
         };
 
         if config.workspace.scan_timeout_ms == 0 {
@@ -502,6 +535,36 @@ impl Config {
                 .is_some_and(|prompt| prompt.trim().is_empty())
             {
                 bail!("Lane 类型 {name} 的 prompt 不能为空；省略该字段可继承内置角色");
+            }
+        }
+        for name in config.models.keys() {
+            if name.trim().is_empty() || name == "default" {
+                bail!("模型 profile 名称不能为空，也不能覆盖保留名 default");
+            }
+        }
+        for role in crate::model_routing::ModelRole::ALL {
+            let Some(name) = config.profile_for_role(role) else {
+                continue;
+            };
+            let resolved = config
+                .for_profile(name)
+                .with_context(|| format!("角色 {} 的模型路由无效", role.as_str()))?;
+            if resolved.model.trim().is_empty()
+                || resolved.api_key.trim().is_empty()
+                || resolved.base_url.trim().is_empty()
+            {
+                bail!(
+                    "角色 {} 的 profile {name} 缺少有效模型、密钥或地址",
+                    role.as_str()
+                );
+            }
+            if resolved.max_tokens == 0
+                || resolved.max_steps == 0
+                || resolved.max_tool_calls == 0
+                || resolved.max_context_chars == 0
+                || resolved.request_timeout_ms == 0
+            {
+                bail!("角色 {} 的 profile {name} 存在零值限额", role.as_str());
             }
         }
 
@@ -550,6 +613,7 @@ model = "test"
         assert_eq!(defaults.max_steps, 16);
         assert_eq!(defaults.max_tool_calls, 32);
         assert_eq!(defaults.max_context_chars, 24_000);
+        assert!(defaults.compact_tool_results);
         assert_eq!(defaults.request_timeout_ms, 180_000);
         assert!(defaults.tools.builtin.contains(&"read_file".to_owned()));
         assert!(defaults.tools.builtin.contains(&"search_text".to_owned()));
@@ -564,6 +628,7 @@ max_tokens = 8192
 max_steps = 24
 max_tool_calls = 64
 max_context_chars = 32000
+compact_tool_results = false
 request_timeout_ms = 240000
 "#,
         )
@@ -573,6 +638,7 @@ request_timeout_ms = 240000
         assert_eq!(custom.max_steps, 24);
         assert_eq!(custom.max_tool_calls, 64);
         assert_eq!(custom.max_context_chars, 32_000);
+        assert!(!custom.compact_tool_results);
         assert_eq!(custom.request_timeout_ms, 240_000);
     }
 

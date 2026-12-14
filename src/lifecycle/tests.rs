@@ -302,6 +302,11 @@ fn config_edit_backups_are_atomic_and_summary_hides_keys() -> anyhow::Result<()>
             ..ConfigInitOptions::default()
         },
     )?;
+    let mut existing = fs::read_to_string(paths.local_config())?;
+    existing.push_str(
+        "\n[models.routed]\nmodel = \"preserved-model\"\n\n[routing]\nworker = \"routed\"\n",
+    );
+    fs::write(paths.local_config(), existing)?;
     config_wizard::write_model_settings(
         &paths,
         &config_wizard::ModelSettings {
@@ -312,6 +317,7 @@ fn config_edit_backups_are_atomic_and_summary_hides_keys() -> anyhow::Result<()>
             max_steps: 20,
             max_tool_calls: 48,
             max_context_chars: 32_000,
+            compact_tool_results: false,
             request_timeout_ms: 240_000,
             proxy: crate::config::ProxyConfig::default(),
         },
@@ -324,10 +330,21 @@ fn config_edit_backups_are_atomic_and_summary_hides_keys() -> anyhow::Result<()>
     assert_eq!(config.max_steps, 20);
     assert_eq!(config.max_tool_calls, 48);
     assert_eq!(config.max_context_chars, 32_000);
+    assert!(!config.compact_tool_results);
+    assert!(config.models.contains_key("routed"));
+    assert_eq!(
+        config
+            .for_role(crate::model_routing::ModelRole::Worker)?
+            .model,
+        "preserved-model"
+    );
     assert_eq!(config.request_timeout_ms, 240_000);
     let summary = config_wizard::config_summary(&paths)?;
     assert!(summary.contains("edited-model"));
     assert!(summary.contains("max_context_chars：32000"));
+    assert!(summary.contains("旧工具结果压缩：false"));
+    assert!(summary.contains("routed"));
+    assert!(summary.contains("角色 worker：routed"));
     assert!(summary.contains("API Key：已配置（隐藏）"));
     assert!(!summary.contains("old-secret"));
     assert!(!summary.contains("new-secret"));

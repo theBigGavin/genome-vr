@@ -45,6 +45,42 @@ impl RealDaemon {
         max_steps: usize,
         max_context_chars: usize,
     ) -> anyhow::Result<Self> {
+        Self::start_configured(
+            root,
+            allowed_write,
+            allowed_programs,
+            max_steps,
+            max_context_chars,
+            None,
+        )
+        .await
+    }
+
+    pub async fn start_with_routing(
+        root: PathBuf,
+        allowed_write: &str,
+        allowed_programs: &[&str],
+        routing: &str,
+    ) -> anyhow::Result<Self> {
+        Self::start_configured(
+            root,
+            allowed_write,
+            allowed_programs,
+            20,
+            24_000,
+            Some(routing),
+        )
+        .await
+    }
+
+    async fn start_configured(
+        root: PathBuf,
+        allowed_write: &str,
+        allowed_programs: &[&str],
+        max_steps: usize,
+        max_context_chars: usize,
+        routing: Option<&str>,
+    ) -> anyhow::Result<Self> {
         let home = root.join("home");
         let paths = AppPaths::with_root(home.clone());
         paths.ensure_directories()?;
@@ -74,6 +110,12 @@ impl RealDaemon {
             toml_string(&root)?
         ));
         fs::write(&local, text)?;
+        if let Some(routing) = routing {
+            let mut text = fs::read_to_string(&local)?;
+            text.push('\n');
+            text.push_str(routing);
+            fs::write(&local, text)?;
+        }
         set_max_steps(&local, max_steps)?;
         set_model_limit(&local, "max_context_chars", max_context_chars)?;
         let effective = paths.load_config()?;

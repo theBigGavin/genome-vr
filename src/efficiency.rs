@@ -80,6 +80,7 @@ pub fn measure_request(
     messages: &[Message],
     tools: &[ToolDefinition],
     model: &str,
+    profile: &str,
 ) -> anyhow::Result<RequestMeasurement> {
     let message_chars_total = messages.iter().map(message_chars).sum::<usize>();
     let latest_user = messages
@@ -105,6 +106,7 @@ pub fn measure_request(
         history_chars: u64::try_from(history_chars).unwrap_or(u64::MAX),
         tool_schema_chars: u64::try_from(tool_json.chars().count()).unwrap_or(u64::MAX),
         prefix_hash: hex::encode(hasher.finalize()),
+        profile: profile.to_owned(),
     })
 }
 
@@ -131,13 +133,13 @@ mod tests {
             Message::text("system", "固定规则"),
             Message::text("user", "真实目标"),
         ];
-        let first = measure_request(&history, &[], "model")?;
+        let first = measure_request(&history, &[], "model", "default")?;
         let with_time = vec![
             Message::text("system", "固定规则"),
             Message::text("user", "真实目标"),
             Message::text("system", "宿主观察时间：now=changed"),
         ];
-        let second = measure_request(&with_time, &[], "model")?;
+        let second = measure_request(&with_time, &[], "model", "default")?;
         assert_eq!(first.prefix_hash, second.prefix_hash);
         let changed = vec![
             Message::text("system", "固定规则"),
@@ -145,7 +147,7 @@ mod tests {
         ];
         assert_ne!(
             first.prefix_hash,
-            measure_request(&changed, &[], "model")?.prefix_hash
+            measure_request(&changed, &[], "model", "default")?.prefix_hash
         );
         Ok(())
     }
