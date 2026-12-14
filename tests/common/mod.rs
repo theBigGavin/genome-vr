@@ -33,9 +33,18 @@ impl Drop for EvaluationFixture {
         let destination = PathBuf::from(base).join(&self.scenario);
         let archive = || -> anyhow::Result<()> {
             fs::create_dir_all(&destination)?;
-            let database = self.root.join("work.db");
+            let local_database = self.root.join("work.db");
+            let daemon_database = self.root.join("home/.agent/default/work.db");
+            let database = if daemon_database.is_file() {
+                daemon_database
+            } else {
+                local_database
+            };
             let database_archived = database.is_file();
             if database_archived {
+                // 测试退出前把 WAL 合并进主库，归档不能遗漏最后一条执行或请求账本。
+                rusqlite::Connection::open(&database)?
+                    .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
                 fs::copy(&database, destination.join("work.db"))?;
             }
             fs::write(

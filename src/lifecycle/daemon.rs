@@ -22,7 +22,7 @@ use crate::{
     context::build_context,
     discussion::ProposalAction,
     lifecycle::{AppPaths, DaemonRequest, DaemonResponse},
-    model::{ExecutionReport, HttpProvider, Message, StreamEvent},
+    model::{HttpProvider, Message, StreamEvent},
     orchestrator::Orchestrator,
     session::Session,
     tool::{CommandApprover, McpApprover, RunRunbookTool, Tool, WriteApprover},
@@ -710,17 +710,9 @@ async fn run_prompt(
         .push(Message::text("user", text));
     let mut background = state.background_sender.subscribe();
     let (event_sender, mut event_receiver) = tokio::sync::mpsc::unbounded_channel();
-    let execution_events = Arc::new(Mutex::new(Vec::new()));
-    let mut forward = {
-        let execution_events = Arc::clone(&execution_events);
-        move |event: StreamEvent| {
-            if let Ok(mut events) = execution_events.lock() {
-                events.push(event.clone());
-            }
-            let _ = event_sender.send(event);
-        }
+    let mut forward = move |event| {
+        let _ = event_sender.send(event);
     };
-    let prompt_started = Instant::now();
     let result = {
         let task = state
             .orchestrator
@@ -746,19 +738,6 @@ async fn run_prompt(
     };
     while let Ok(event) = event_receiver.try_recv() {
         on_event(crate::lifecycle::DaemonStreamEvent::Event(event));
-    }
-    let events = execution_events
-        .lock()
-        .map(|mut events| std::mem::take(&mut *events))
-        .unwrap_or_default();
-    let report = ExecutionReport::from_events(
-        prompt_started.elapsed().as_millis() as u64,
-        None,
-        None,
-        events,
-    );
-    if let Err(error) = state.orchestrator.store().save_execution_report(&report) {
-        tracing::warn!(error = %format!("{error:#}"), "服务请求明细保存失败");
     }
     let response = match result {
         Ok(result) => {

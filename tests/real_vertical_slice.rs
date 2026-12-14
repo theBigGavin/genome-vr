@@ -4,40 +4,15 @@
 //! 连接信息从 config.extends.toml 读取；默认测试套件不会访问真实模型服务。
 
 mod common;
+#[path = "common/daemon.rs"]
+mod daemon;
 
-use std::{
-    fs,
-    path::{Path, PathBuf},
-    process::Command,
-    sync::Arc,
-    time::Duration,
-};
+use std::{fs, process::Command};
 
 use anyhow::Context;
 use common::EvaluationFixture;
-use genome_vr::{
-    config::Config,
-    model::HttpProvider,
-    orchestrator::Orchestrator,
-    tool::{BuiltinToolProvider, CommandApprover, ToolRegistry, WriteApprover},
-    work::{WorkStatus, WorkStore},
-};
-
-struct FixtureApproval {
-    root: PathBuf,
-}
-
-impl WriteApprover for FixtureApproval {
-    fn approve(&self, path: &Path, _existing: Option<&str>, _new_content: &str) -> bool {
-        path == self.root.join("src/lib.rs")
-    }
-}
-
-impl CommandApprover for FixtureApproval {
-    fn approve(&self, program: &str, _args: &[String], working_dir: &Path) -> bool {
-        program == "cargo" && working_dir == self.root
-    }
-}
+use daemon::RealDaemon;
+use genome_vr::work::WorkStatus;
 
 #[tokio::test]
 #[ignore = "需要 config.extends.toml 中的真实模型服务，并会产生 API 调用"]
@@ -73,40 +48,19 @@ mod tests {
         .output()?;
     anyhow::ensure!(!initial.status.success(), "测试夹具一开始就应该失败");
 
-    let config = Config::load()?;
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(60))
-        .build()?;
-    let provider = HttpProvider::new(client, config.clone());
-    let limits = provider.agent_limits();
-    let tools = Arc::new(ToolRegistry::new());
-    let approval = Arc::new(FixtureApproval { root: root.clone() });
-    let mut builtin =
-        BuiltinToolProvider::new(root.clone(), approval.clone(), approval, config.tools);
-    tools.load_from(&mut builtin).await?;
-
-    let store = WorkStore::open(&root.join("work.db"))?;
-    let mut orchestrator = Orchestrator::with_limits(provider, store, tools, limits)
-        .with_project_root(root.clone())
-        .with_vertical_slicing(true);
-    let proposal = orchestrator
-        .handle(
+    let daemon = RealDaemon::start(root.clone(), "src/lib.rs", &["cargo"], 16).await?;
+    daemon
+        .prompt(
             "这是一个真实工程修复任务。src/lib.rs 中 add 的实现有缺陷，现有测试已经失败。\
              请先运行 cargo test 复现，再只修改 src/lib.rs 做最小修复，保留原测试不变，\
              最后重新运行 cargo test 验证。必须交付可运行且测试通过的加法行为。",
         )
         .await?;
-    anyhow::ensure!(proposal.lane_id.is_none(), "执行前应先获得用户确认");
-    let pending = orchestrator
-        .pending_proposal()?
-        .context("真实模型没有创建任务提案")?;
-
-    let result = orchestrator
-        .resolve_pending_proposal(true, &mut |_| {})
+    let pending = daemon.pending()?;
+    let slices = daemon
+        .confirm_and_wait(&pending.id)
         .await
-        .context("真实模型未能完成垂直切片修复")?;
-    let lane_id = result.lane_id.context("执行结果没有关联 Lane")?;
-    let slices = orchestrator.store().vertical_slice_items(&pending.id)?;
+        .context("真实模型未能通过 daemon 完成垂直切片修复")?;
     anyhow::ensure!(!slices.is_empty(), "没有持久化垂直切片工作单");
     anyhow::ensure!(
         slices
@@ -114,8 +68,9 @@ mod tests {
             .all(|item| item.status == WorkStatus::Succeeded),
         "仍有未成功验收的切片：{slices:?}"
     );
-
-    let messages = orchestrator.store().lane_messages(&lane_id)?;
+    let lane_id = slices[0].lane_id.clone();
+    let store = daemon.store()?;
+    let messages = store.lane_messages(&lane_id)?;
     anyhow::ensure!(
         has_real_test_success(&messages),
         "Lane 中没有真实测试成功证据"
@@ -133,7 +88,10 @@ mod tests {
         .output()?;
     anyhow::ensure!(final_test.status.success(), "宿主独立复验仍然失败");
 
-    println!("真实垂直切片验收通过：\n{}", result.answer);
+    println!(
+        "真实 daemon 垂直切片验收通过：\n{}",
+        daemon.history().await?
+    );
     Ok(())
 }
 
@@ -165,102 +123,48 @@ mod tests {
 "#,
     )?;
 
-    let config = Config::load()?;
-    let approval = Arc::new(FixtureApproval { root: root.clone() });
-    let tools = Arc::new(ToolRegistry::new());
-    let mut builtin = BuiltinToolProvider::new(
-        root.clone(),
-        approval.clone(),
-        approval,
-        config.tools.clone(),
-    );
-    tools.load_from(&mut builtin).await?;
-
-    let mut failure_config = config.clone();
-    failure_config.max_steps = 1;
-    let failure_provider = HttpProvider::new(
-        reqwest::Client::builder()
-            .timeout(Duration::from_secs(60))
-            .build()?,
-        failure_config,
-    );
-    let failure_limits = failure_provider.agent_limits();
-    let failure_store = WorkStore::open(&root.join("work.db"))?;
-    let mut failing = Orchestrator::with_limits(
-        failure_provider,
-        failure_store,
-        Arc::clone(&tools),
-        failure_limits,
-    )
-    .with_project_root(root.clone())
-    .with_vertical_slicing(true);
-    failing
-        .handle(
-            "修复 src/lib.rs 中 add 的实现缺陷。先读取文件并运行 cargo test 复现，\
-             只做最小修复，保留原测试，最后重新运行 cargo test 验证。",
+    let mut daemon = RealDaemon::start(root.clone(), "src/lib.rs", &["cargo"], 1).await?;
+    daemon
+        .prompt(
+            "修复 src/lib.rs 中 add 的实现缺陷。只规划一个端到端垂直切片，不要拆分复现与修复。\
+             先读取文件并运行 cargo test 复现，只做最小修复，保留原测试，\
+             最后重新运行 cargo test 验证。",
         )
         .await?;
-    let original = failing
-        .pending_proposal()?
-        .context("失败演练没有创建原提案")?;
-    let error = failing
-        .resolve_pending_proposal(true, &mut |_| {})
-        .await
-        .expect_err("max_steps=1 应让切片真实失败");
-    println!("第一轮按预期失败：{error:#}");
-
-    let original_slices = failing.store().vertical_slice_items(&original.id)?;
+    let original = daemon.pending().context("失败演练没有创建原提案")?;
+    let original_slices = daemon.confirm_and_wait(&original.id).await?;
     anyhow::ensure!(original_slices.len() == 1, "失败演练应只有一个切片");
     anyhow::ensure!(original_slices[0].status == WorkStatus::Failed);
     let original_slice_id = original_slices[0].id.clone();
     let lane_id = original_slices[0].lane_id.clone();
-    let history_before = failing.store().lane_messages(&lane_id)?.len();
-    let failed_turns = failing
-        .store()
+    let store = daemon.store()?;
+    let history_before = store.lane_messages(&lane_id)?.len();
+    let failed_turns = store
         .lane_work_items(&lane_id)?
         .into_iter()
         .filter(|item| item.kind == "agent_turn" && item.status == WorkStatus::Failed)
         .count();
     anyhow::ensure!(failed_turns == 2, "有界修复应留下两次失败工作单");
-    drop(failing);
 
-    // 模拟进程重启：重新打开同一数据库，并把执行限额恢复正常。
-    let mut restored_store = WorkStore::open(&root.join("work.db"))?;
-    let recovery = restored_store.recover_interrupted_work(chrono::Utc::now())?;
-    anyhow::ensure!(recovery.reopened_proposals == 1, "启动恢复没有重开原提案");
-    let provider = HttpProvider::new(
-        reqwest::Client::builder()
-            .timeout(Duration::from_secs(60))
-            .build()?,
-        config,
-    );
-    let limits = provider.agent_limits();
-    let mut restored = Orchestrator::with_limits(provider, restored_store, tools, limits)
-        .with_project_root(root.clone())
-        .with_vertical_slicing(true);
-    let continuation = restored
-        .pending_proposal()?
-        .context("启动后没有待确认恢复提案")?;
+    // 停止并重启真实 daemon：启动恢复必须重新打开同一提案、Lane 和切片。
+    daemon.restart_with_limits(16).await?;
+    let continuation = daemon.pending().context("启动后没有待确认恢复提案")?;
     anyhow::ensure!(continuation.id == original.id, "恢复时不应创建新计划");
     anyhow::ensure!(
         continuation.target_lane_id.as_deref() == Some(lane_id.as_str()),
         "恢复提案没有指向原 Lane"
     );
-    let result = restored
-        .resolve_pending_proposal(true, &mut |_| {})
+    let recovered = daemon
+        .confirm_and_wait(&original.id)
         .await
-        .context("真实模型未能从失败切片恢复")?;
+        .context("真实模型未能通过 daemon 从失败切片恢复")?;
 
-    anyhow::ensure!(result.lane_id.as_deref() == Some(lane_id.as_str()));
-    anyhow::ensure!(
-        restored.store().list_lanes()?.len() == 1,
-        "恢复创建了新 Lane"
-    );
-    let recovered = restored.store().vertical_slice_items(&original.id)?;
+    let store = daemon.store()?;
+    anyhow::ensure!(store.list_lanes()?.len() == 1, "恢复创建了新 Lane");
     anyhow::ensure!(recovered.len() == 1 && recovered[0].id == original_slice_id);
     anyhow::ensure!(recovered[0].status == WorkStatus::Succeeded);
     anyhow::ensure!(recovered[0].attempt == 2, "没有在原工作单上增加尝试次数");
-    let messages = restored.store().lane_messages(&lane_id)?;
+    let messages = store.lane_messages(&lane_id)?;
     anyhow::ensure!(messages.len() > history_before, "恢复没有续写原 Lane 历史");
     anyhow::ensure!(
         messages.iter().any(|message| {
@@ -285,7 +189,10 @@ mod tests {
         .output()?;
     anyhow::ensure!(final_test.status.success(), "宿主独立复验仍然失败");
 
-    println!("真实失败恢复验收通过：\n{}", result.answer);
+    println!(
+        "真实 daemon 失败恢复验收通过：\n{}",
+        daemon.history().await?
+    );
     Ok(())
 }
 
@@ -309,22 +216,6 @@ fn has_real_test_success(messages: &[genome_vr::model::Message]) -> bool {
             })
         })
     })
-}
-
-struct NodeFixtureApproval {
-    root: PathBuf,
-}
-
-impl WriteApprover for NodeFixtureApproval {
-    fn approve(&self, path: &Path, _existing: Option<&str>, _new_content: &str) -> bool {
-        path == self.root.join("src/math.js")
-    }
-}
-
-impl CommandApprover for NodeFixtureApproval {
-    fn approve(&self, program: &str, _args: &[String], working_dir: &Path) -> bool {
-        program == "npm" && working_dir == self.root
-    }
 }
 
 #[tokio::test]
@@ -359,43 +250,19 @@ test('adds two numbers', () => {
         .output()?;
     anyhow::ensure!(!initial.status.success(), "Node 测试夹具一开始就应该失败");
 
-    let config = Config::load()?;
-    let approval = Arc::new(NodeFixtureApproval { root: root.clone() });
-    let tools = Arc::new(ToolRegistry::new());
-    let mut builtin = BuiltinToolProvider::new(
-        root.clone(),
-        approval.clone(),
-        approval,
-        config.tools.clone(),
-    );
-    tools.load_from(&mut builtin).await?;
-    let provider = HttpProvider::new(
-        reqwest::Client::builder()
-            .timeout(Duration::from_secs(60))
-            .build()?,
-        config,
-    );
-    let limits = provider.agent_limits();
-    let store = WorkStore::open(&root.join("work.db"))?;
-    let mut orchestrator = Orchestrator::with_limits(provider, store, tools, limits)
-        .with_project_root(root.clone())
-        .with_vertical_slicing(true);
-    orchestrator
-        .handle(
+    let daemon = RealDaemon::start(root.clone(), "src/math.js", &["npm"], 16).await?;
+    daemon
+        .prompt(
             "修复 src/math.js 中 add 的实现缺陷。先运行 npm test 复现失败，\
              只修改 src/math.js 做最小修复，保留 test/math.test.js 不变，\
              最后重新运行 npm test 验证。不要安装依赖或修改 package.json。",
         )
         .await?;
-    let pending = orchestrator
-        .pending_proposal()?
-        .context("Node 工程测试没有创建任务提案")?;
-    let result = orchestrator
-        .resolve_pending_proposal(true, &mut |_| {})
+    let pending = daemon.pending().context("Node 工程测试没有创建任务提案")?;
+    let slices = daemon
+        .confirm_and_wait(&pending.id)
         .await
-        .context("真实模型未能完成 Node 垂直切片")?;
-    let lane_id = result.lane_id.context("Node 执行结果没有关联 Lane")?;
-    let slices = orchestrator.store().vertical_slice_items(&pending.id)?;
+        .context("真实模型未能通过 daemon 完成 Node 垂直切片")?;
     anyhow::ensure!(!slices.is_empty());
     anyhow::ensure!(
         slices
@@ -403,21 +270,19 @@ test('adds two numbers', () => {
             .all(|item| item.status == WorkStatus::Succeeded),
         "Node 切片未通过验收：{slices:?}"
     );
-
-    let agent_turn = orchestrator
-        .store()
+    let lane_id = slices[0].lane_id.clone();
+    let store = daemon.store()?;
+    let agent_turn = store
         .lane_work_items(&lane_id)?
         .into_iter()
         .rfind(|item| item.kind == "agent_turn")
         .context("Node 切片缺少 Agent 工作单")?;
-    let evidence = orchestrator
-        .store()
-        .evidence_for_work_item(&agent_turn.id)?;
+    let evidence = store.evidence_for_work_item(&agent_turn.id)?;
     anyhow::ensure!(
         evidence.iter().any(|record| record.kind == "test_success"),
         "当前 Node 工作单没有 test_success"
     );
-    let messages = orchestrator.store().lane_messages(&lane_id)?;
+    let messages = store.lane_messages(&lane_id)?;
     anyhow::ensure!(
         has_real_test_success(&messages),
         "Lane 中没有 npm 测试成功输出"
@@ -436,24 +301,8 @@ test('adds two numbers', () => {
         .output()?;
     anyhow::ensure!(final_test.status.success(), "宿主独立复验 Node 测试失败");
 
-    println!("真实 Node 垂直切片验收通过：\n{}", result.answer);
+    println!("真实 daemon Node 验收通过：\n{}", daemon.history().await?);
     Ok(())
-}
-
-struct GoFixtureApproval {
-    root: PathBuf,
-}
-
-impl WriteApprover for GoFixtureApproval {
-    fn approve(&self, path: &Path, _existing: Option<&str>, _new_content: &str) -> bool {
-        path == self.root.join("math.go")
-    }
-}
-
-impl CommandApprover for GoFixtureApproval {
-    fn approve(&self, program: &str, _args: &[String], working_dir: &Path) -> bool {
-        matches!(program, "go" | "gofmt") && working_dir == self.root
-    }
 }
 
 #[tokio::test]
@@ -476,43 +325,19 @@ async fn real_go_slice_generates_go_test_evidence() -> anyhow::Result<()> {
         .output()?;
     anyhow::ensure!(!initial.status.success(), "Go 测试夹具一开始就应该失败");
 
-    let config = Config::load()?;
-    let approval = Arc::new(GoFixtureApproval { root: root.clone() });
-    let tools = Arc::new(ToolRegistry::new());
-    let mut builtin = BuiltinToolProvider::new(
-        root.clone(),
-        approval.clone(),
-        approval,
-        config.tools.clone(),
-    );
-    tools.load_from(&mut builtin).await?;
-    let provider = HttpProvider::new(
-        reqwest::Client::builder()
-            .timeout(Duration::from_secs(60))
-            .build()?,
-        config,
-    );
-    let limits = provider.agent_limits();
-    let store = WorkStore::open(&root.join("work.db"))?;
-    let mut orchestrator = Orchestrator::with_limits(provider, store, tools, limits)
-        .with_project_root(root.clone())
-        .with_vertical_slicing(true);
-    orchestrator
-        .handle(
+    let daemon = RealDaemon::start(root.clone(), "math.go", &["go", "gofmt"], 16).await?;
+    daemon
+        .prompt(
             "修复 math.go 中 Add 的实现缺陷。先运行 go test ./... 复现失败，\
              只修改 math.go 做最小修复，保留 math_test.go 不变，\
              最后重新运行 go test ./... 验证。不要新增依赖或修改 go.mod。",
         )
         .await?;
-    let pending = orchestrator
-        .pending_proposal()?
-        .context("Go 工程测试没有创建任务提案")?;
-    let result = orchestrator
-        .resolve_pending_proposal(true, &mut |_| {})
+    let pending = daemon.pending().context("Go 工程测试没有创建任务提案")?;
+    let slices = daemon
+        .confirm_and_wait(&pending.id)
         .await
-        .context("真实模型未能完成 Go 垂直切片")?;
-    let lane_id = result.lane_id.context("Go 执行结果没有关联 Lane")?;
-    let slices = orchestrator.store().vertical_slice_items(&pending.id)?;
+        .context("真实模型未能通过 daemon 完成 Go 垂直切片")?;
     anyhow::ensure!(!slices.is_empty());
     anyhow::ensure!(
         slices
@@ -520,21 +345,19 @@ async fn real_go_slice_generates_go_test_evidence() -> anyhow::Result<()> {
             .all(|item| item.status == WorkStatus::Succeeded),
         "Go 切片未通过验收：{slices:?}"
     );
-
-    let agent_turn = orchestrator
-        .store()
+    let lane_id = slices[0].lane_id.clone();
+    let store = daemon.store()?;
+    let agent_turn = store
         .lane_work_items(&lane_id)?
         .into_iter()
         .rfind(|item| item.kind == "agent_turn")
         .context("Go 切片缺少 Agent 工作单")?;
-    let evidence = orchestrator
-        .store()
-        .evidence_for_work_item(&agent_turn.id)?;
+    let evidence = store.evidence_for_work_item(&agent_turn.id)?;
     anyhow::ensure!(
         evidence.iter().any(|record| record.kind == "test_success"),
         "当前 Go 工作单没有 test_success"
     );
-    let messages = orchestrator.store().lane_messages(&lane_id)?;
+    let messages = store.lane_messages(&lane_id)?;
     anyhow::ensure!(
         has_real_test_success(&messages),
         "Lane 中没有 Go 测试成功输出"
@@ -550,6 +373,6 @@ async fn real_go_slice_generates_go_test_evidence() -> anyhow::Result<()> {
         .output()?;
     anyhow::ensure!(final_test.status.success(), "宿主独立复验 Go 测试失败");
 
-    println!("真实 Go 垂直切片验收通过：\n{}", result.answer);
+    println!("真实 daemon Go 验收通过：\n{}", daemon.history().await?);
     Ok(())
 }

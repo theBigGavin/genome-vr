@@ -5,7 +5,7 @@ use std::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use anyhow::Context;
@@ -17,7 +17,7 @@ use crate::{
     config::LaneProfileConfig,
     discussion::{ProposalRecord, ProposalTarget},
     lane::LaneExecutionLocks,
-    model::{ExecutionReport, ModelProvider, StreamEvent},
+    model::{ModelProvider, StreamEvent},
     orchestrator::{Orchestrator, OrchestratorResult},
     skill::SkillRegistry,
     slice::SliceContract,
@@ -254,10 +254,8 @@ impl<P: ModelProvider + Clone + Send + 'static> BackgroundManager<P> {
                 };
 
                 runtime.block_on(async move {
-                    let started = Instant::now();
                     let execution_id = proposal.id.clone();
                     tracing::info!(execution_id, "后台任务开始执行");
-                    let mut execution_events = Vec::new();
                     let result = async {
                         let store = WorkStore::open(&work_db)
                             .map_err(|error| format!("无法打开后台工作库：{error:#}"))?;
@@ -291,7 +289,6 @@ impl<P: ModelProvider + Clone + Send + 'static> BackgroundManager<P> {
                                         | StreamEvent::ModelFailed { .. }
                                         | StreamEvent::WorkItem { .. }
                                 ) {
-                                    execution_events.push(event.clone());
                                     let _ = progress_sender.send(BackgroundEvent::Progress {
                                         session_path: progress_session.clone(),
                                         event,
@@ -307,26 +304,6 @@ impl<P: ModelProvider + Clone + Send + 'static> BackgroundManager<P> {
                         Err(error) => {
                             tracing::warn!(execution_id, error = %error, "后台任务执行失败")
                         }
-                    }
-
-                    let lane_id = result
-                        .as_ref()
-                        .ok()
-                        .and_then(|result| result.lane_id.clone());
-                    let report = ExecutionReport::from_events(
-                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-                        lane_id,
-                        Some(execution_id.clone()),
-                        execution_events,
-                    );
-                    if let Err(error) = WorkStore::open(&work_db)
-                        .and_then(|store| store.save_execution_report(&report))
-                    {
-                        tracing::warn!(
-                            execution_id,
-                            error = %format!("{error:#}"),
-                            "后台执行明细保存失败"
-                        );
                     }
 
                     let _ = sender.send(BackgroundEvent::Finished(BackgroundResult {

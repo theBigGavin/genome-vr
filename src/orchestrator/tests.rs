@@ -1023,6 +1023,37 @@ async fn direct_answer_does_not_create_a_lane() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn direct_answer_success_and_failure_each_commit_one_execution_report() -> anyhow::Result<()>
+{
+    let directory = tempfile::tempdir()?;
+    let store = WorkStore::open(&directory.path().join("work.db"))?;
+    let provider = FallibleProvider {
+        replies: VecDeque::from([
+            Ok(text_message(r#"{"action":"direct"}"#)),
+            Ok(text_message("只提交一次")),
+            Err(anyhow::anyhow!("模拟路由失败")),
+        ]),
+    };
+    let mut orchestrator = Orchestrator::new(provider, store);
+
+    orchestrator.handle("普通问题").await?;
+    let error = orchestrator
+        .handle("触发失败")
+        .await
+        .expect_err("路由失败必须返回给调用方");
+    assert!(error.to_string().contains("模拟路由失败"));
+
+    let reports = orchestrator.store.execution_reports(10, 0)?;
+    assert_eq!(reports.len(), 2, "成功和失败应各自只提交一次报告");
+    assert!(
+        reports
+            .iter()
+            .all(|stored| stored.report.lane_id.is_none() && stored.report.execution_id.is_none())
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn rejected_proposal_never_creates_a_lane() -> anyhow::Result<()> {
     let directory = tempfile::tempdir()?;
     let store = WorkStore::open(&directory.path().join("work.db"))?;

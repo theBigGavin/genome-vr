@@ -1,0 +1,239 @@
+//! 真实模型工程评测使用的隔离 daemon 驱动器。
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    time::Duration,
+};
+
+use anyhow::Context;
+use genome_vr::{
+    config::Config,
+    discussion::ProposalRecord,
+    lifecycle::{
+        AppPaths, ConfigInitOptions, DaemonRequest, config_init, copy_directory, daemon_request,
+    },
+    work::{WorkItem, WorkStore},
+};
+
+pub struct RealDaemon {
+    root: PathBuf,
+    home: PathBuf,
+    paths: AppPaths,
+    allowed_write: PathBuf,
+    allowed_programs: Vec<String>,
+    child: Option<Child>,
+}
+
+impl RealDaemon {
+    pub async fn start(
+        root: PathBuf,
+        allowed_write: &str,
+        allowed_programs: &[&str],
+        max_steps: usize,
+    ) -> anyhow::Result<Self> {
+        let home = root.join("home");
+        let paths = AppPaths::with_root(home.clone());
+        paths.ensure_directories()?;
+        for name in ["config.base.toml", "config.advance.toml"] {
+            fs::copy(
+                Path::new(env!("CARGO_MANIFEST_DIR")).join(name),
+                paths.root().join("config").join(name),
+            )?;
+        }
+        copy_directory(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("skills"),
+            &paths.root().join("skills"),
+        )?;
+        let config = Config::load()?;
+        config_init(
+            &paths,
+            ConfigInitOptions {
+                api_key: Some(config.api_key),
+                base_url: Some(config.base_url),
+                model: Some(config.model),
+            },
+        )?;
+        let local = paths.local_config();
+        let mut text = fs::read_to_string(&local)?;
+        text.push_str(&format!(
+            "\n[workspace]\nroot = {}\n\n[orchestration]\nvertical_slicing = true\n",
+            toml_string(&root)?
+        ));
+        fs::write(&local, text)?;
+        set_max_steps(&local, max_steps)?;
+        let mut daemon = Self {
+            root,
+            home,
+            paths,
+            allowed_write: PathBuf::from(allowed_write),
+            allowed_programs: allowed_programs
+                .iter()
+                .map(|program| (*program).to_owned())
+                .collect(),
+            child: None,
+        };
+        daemon.spawn().await?;
+        Ok(daemon)
+    }
+
+    pub fn store(&self) -> anyhow::Result<WorkStore> {
+        WorkStore::open(&self.home.join(".agent/default/work.db"))
+    }
+
+    pub fn pending(&self) -> anyhow::Result<ProposalRecord> {
+        self.store()?
+            .pending_proposals()?
+            .into_iter()
+            .next()
+            .context("daemon 没有创建待确认提案")
+    }
+
+    pub async fn prompt(&self, text: &str) -> anyhow::Result<String> {
+        let response = daemon_request(
+            &self.paths,
+            DaemonRequest::Prompt {
+                text: text.to_owned(),
+            },
+        );
+        tokio::pin!(response);
+        loop {
+            tokio::select! {
+                response = &mut response => {
+                    let response = response?;
+                    anyhow::ensure!(response.ok, "daemon 请求失败：{}", response.message);
+                    return Ok(response.message);
+                }
+                _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                    self.process_approvals().await?;
+                }
+            }
+        }
+    }
+
+    pub async fn confirm_and_wait(&self, proposal_id: &str) -> anyhow::Result<Vec<WorkItem>> {
+        let previous_report_id = self
+            .store()?
+            .execution_reports(1, 0)?
+            .first()
+            .map(|stored| stored.id)
+            .unwrap_or(0);
+        self.prompt("确认").await?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(300);
+        loop {
+            self.process_approvals().await?;
+            let store = self.store()?;
+            let items = store.vertical_slice_items(proposal_id)?;
+            let finished = store.execution_reports(20, 0)?.iter().any(|stored| {
+                stored.id > previous_report_id
+                    && stored.report.execution_id.as_deref() == Some(proposal_id)
+            });
+            if finished && !items.is_empty() {
+                return Ok(items);
+            }
+            anyhow::ensure!(std::time::Instant::now() < deadline, "daemon 工程任务超时");
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+    }
+
+    pub async fn history(&self) -> anyhow::Result<String> {
+        Ok(daemon_request(&self.paths, DaemonRequest::History)
+            .await?
+            .message)
+    }
+
+    pub async fn stop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    pub async fn restart_with_limits(&mut self, max_steps: usize) -> anyhow::Result<()> {
+        self.stop().await;
+        set_max_steps(&self.paths.local_config(), max_steps)?;
+        self.spawn().await
+    }
+
+    async fn spawn(&mut self) -> anyhow::Result<()> {
+        let child = Command::new(env!("CARGO_BIN_EXE_genomed"))
+            .env("GENOME_HOME", &self.home)
+            .current_dir(&self.root)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        self.child = Some(child);
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            if daemon_request(&self.paths, DaemonRequest::Health)
+                .await
+                .is_ok()
+            {
+                return Ok(());
+            }
+            anyhow::ensure!(std::time::Instant::now() < deadline, "真实 daemon 启动超时");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    async fn process_approvals(&self) -> anyhow::Result<()> {
+        let pending = daemon_request(&self.paths, DaemonRequest::Approvals).await?;
+        for approval in pending.data.as_array().into_iter().flatten() {
+            let Some(id) = approval["id"].as_str() else {
+                continue;
+            };
+            let detail = approval["detail"].as_str().unwrap_or_default();
+            let file = format!(
+                "模型请求修改文件：{}",
+                self.root.join(&self.allowed_write).display()
+            );
+            let write_allowed = detail.starts_with(&file);
+            let command_allowed = self.allowed_programs.iter().any(|program| {
+                detail.starts_with(&format!("模型请求执行命令：{program} "))
+                    && detail.contains(&format!("工作目录：{}", self.root.display()))
+            });
+            let _ = daemon_request(
+                &self.paths,
+                DaemonRequest::Approve {
+                    id: id.to_owned(),
+                    approved: write_allowed || command_allowed,
+                },
+            )
+            .await?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for RealDaemon {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn set_max_steps(path: &Path, max_steps: usize) -> anyhow::Result<()> {
+    let text = fs::read_to_string(path)?;
+    let mut lines = text.lines().map(str::to_owned).collect::<Vec<_>>();
+    if let Some(line) = lines
+        .iter_mut()
+        .find(|line| line.trim_start().starts_with("max_steps"))
+    {
+        *line = format!("max_steps = {max_steps}");
+    } else {
+        let index = lines
+            .iter()
+            .position(|line| line.trim() == "[workspace]")
+            .unwrap_or(lines.len());
+        lines.insert(index, format!("max_steps = {max_steps}"));
+    }
+    fs::write(path, lines.join("\n") + "\n")?;
+    Ok(())
+}
+
+fn toml_string(path: &Path) -> anyhow::Result<String> {
+    Ok(serde_json::to_string(&path.to_string_lossy())?)
+}

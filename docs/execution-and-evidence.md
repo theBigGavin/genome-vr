@@ -122,7 +122,7 @@ Worker 使用工具后，主 Agent 根据用户目标、Worker 回答、工作�
 
 确认提案后，宿主先把提案置为 `accepted`，验证后台工作库可打开，再启动独立后台线程；返回给用户的语义是“已受理”，不是已经完成 Lane 或工作单创建。Socket 写回失败只表示客户端断开，不得取消主请求或后台执行。
 
-`genomed` 统一消费后台完成事件，成功和失败都保存执行报告，并写回**发起任务的 Session**；用户已切换到其他 Session 时也不会写错或丢失。完成通知不依赖另一个对话请求正在运行，失败不得静默丢弃。
+`genomed` 统一消费后台完成事件，把成功和失败写回发起任务的 Session。所有入口都在 Orchestrator 边界的 `ExecutionScope` 中收集事件并只提交一次 ExecutionReport；前台、daemon、后台和库调用不再各自保存报告。后台 dispatch 使用提案 ID 作为 execution ID，前台确认请求与后台执行是两份独立报告，不能重复记录子请求。
 
 服务重启或 Session 激活时，已接受但尚未形成 Lane 的提案会重新打开为待确认提案，恢复原提案 ID，不自动重放工具，也不另起任务。服务状态同时暴露 `background_active` 和 `background_stage`，用于区分“进程健康”“后台仍在执行”和最近执行阶段。
 
@@ -142,6 +142,6 @@ Worker 使用工具后，主 Agent 根据用户目标、Worker 回答、工作�
 
 ## 12. 请求效率账本与前缀稳定性
 
-`model_request_ledger` 按执行报告和请求序号记录角色、阶段、模型、重试、失败分类、Token、缓存明细、上下文字符量与前缀指纹。主 Agent、Lane、后台执行和失败请求共用 ExecutionReport 汇总链路；daemon 的 Prompt 与流式 Prompt 共用 `run_prompt`，成功或失败都在响应前保存事件和真实 HTTP 尝试；执行报告与账本写入使用同一事务，任一方失败都回滚。Session 与计划归属由工作库路径和工作单输入推导，缺失值保持 NULL，不伪造缓存命中。
+`model_request_ledger` 按执行报告和请求序号记录角色、阶段、模型、重试、失败分类、Token、缓存明细、上下文字符量与前缀指纹。主 Agent、Lane、后台执行和失败请求共用 ExecutionReport 汇总链路；`ExecutionScope` 位于 Orchestrator 逻辑执行边界，daemon 的 Prompt 与流式 Prompt 都在响应返回前完成提交，后台 dispatch 在自身完成时提交；执行报告与账本写入使用同一事务，任一方失败都回滚。Session 与计划归属由工作库路径和工作单输入推导，缺失值保持 NULL，不伪造缓存命中。
 
 运行时时间作为尾部附注注入，不写入完整会话，也不插入历史之前。角色、工具、Skill 目录和历史的前缀指纹只用于稳定性比较，不能替代服务商返回的缓存字段。流式请求默认发送 `stream_options.include_usage = true`，SSE 末尾 usage 进入同一账本；服务商以 HTTP 400／422 明确拒绝该字段时，Provider 记忆该兼容性并执行一次额外、有界的无 usage 请求回退，真实 HTTP 尝试计入账本。账本是测量能力，不是全局 Token 预算；`genome report efficiency` 支持按 Session、计划、Lane 和工作单只读汇总。

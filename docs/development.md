@@ -79,7 +79,7 @@ cargo test --test real_vertical_slice \
   -- --ignored --nocapture --test-threads=1
 ```
 
-工程测试在独立临时项目中执行，并限制可写文件和命令工作目录。宿主会独立复验，不能只根据 Agent 的回答判断通过。Go 场景还会实际运行 `go vet ./...`、`go build ./...` 和只读 `gofmt -l .`，覆盖项目模型推荐的工程质量命令。
+工程测试在独立临时项目中启动真实 `genomed`，通过 Unix Socket 完成规划、确认、审批和后台执行，并限制可写文件和命令工作目录。测试直接复用服务生产装配，归档服务实际使用的 WorkStore；宿主会独立复验，不能只根据 Agent 的回答判断通过。Go 场景还会实际运行 `go vet ./...`、`go build ./...` 和只读 `gofmt -l .`，覆盖项目模型推荐的工程质量命令。
 
 ## 3. 执行模块代码地图
 
@@ -223,7 +223,7 @@ Runbook 实现位于 `src/runbook.rs`、`src/tool/run_runbook.rs`，恢复记录
 
 ## 13. 请求效率与缓存测量
 
-请求测量位于 `src/efficiency.rs`，Provider 通过 `ModelMeasured`、`ModelAttempt`、`ModelFailed` 和 `WorkItem` 事件携带真实指标，`ExecutionReport` 统一汇总，WorkStore 在 `src/work/efficiency.rs` 中持久化。流式请求通过 `stream_options.include_usage` 请求 Token；协议回退、普通重试和最终 usage 都有单元测试。新增指标必须先明确字段是否可为空，服务商没有返回缓存明细时不得写成 0。
+请求测量位于 `src/efficiency.rs`，Provider 通过 `ModelMeasured`、`ModelAttempt`、`ModelFailed` 和 `WorkItem` 事件携带真实指标，`ExecutionReport` 统一汇总，`src/execution.rs` 在 Orchestrator 边界负责收集和单次提交，WorkStore 在 `src/work/efficiency.rs` 中持久化。流式请求通过 `stream_options.include_usage` 请求 Token；协议回退、普通重试和最终 usage 都有单元测试。新增指标必须先明确字段是否可为空，服务商没有返回缓存明细时不得写成 0。
 
 修改请求布局时，必须覆盖时间变化、历史增长、工具调用配对、角色归属和旧报告兼容反例。`genome report efficiency` 使用真实工作库只读聚合，不接受硬编码示例。实机验证应检查服务商返回的缓存字段是否进入账本，而不是把前缀指纹当作缓存命中证明。
 

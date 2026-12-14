@@ -25,6 +25,7 @@ use crate::{
     background::{BackgroundEvent, BackgroundManager, BackgroundRunner, ParallelLaneRequest},
     config::LaneProfileConfig,
     discussion::{ProposalAction, ProposalRecord, ProposalTarget},
+    execution::ExecutionScope,
     lane::LaneExecutionLocks,
     model::{ExecutionStage, Message, ModelProvider, StreamEvent},
     plan::{PLAN_NOTE_TITLE, TaskPlan},
@@ -226,6 +227,27 @@ impl<P: ModelProvider> Orchestrator<P> {
         history: &[Message],
         on_event: &mut dyn FnMut(StreamEvent),
     ) -> anyhow::Result<OrchestratorResult> {
+        let mut scope = ExecutionScope::new();
+        let result = self
+            .handle_with_context_inner(input, history, &mut |event| {
+                scope.record(&event);
+                on_event(event);
+            })
+            .await;
+        let lane_id = result
+            .as_ref()
+            .ok()
+            .and_then(|result| result.lane_id.clone());
+        scope.finish(&self.store, lane_id, None);
+        result
+    }
+
+    async fn handle_with_context_inner(
+        &mut self,
+        input: &str,
+        history: &[Message],
+        on_event: &mut dyn FnMut(StreamEvent),
+    ) -> anyhow::Result<OrchestratorResult> {
         on_event(StreamEvent::Stage(ExecutionStage::Routing));
         if let Some(proposal) = self.store.pending_proposals()?.into_iter().next()
             && let Some(result) = self
@@ -399,6 +421,26 @@ impl<P: ModelProvider> Orchestrator<P> {
         approved: bool,
         on_event: &mut dyn FnMut(StreamEvent),
     ) -> anyhow::Result<OrchestratorResult> {
+        let mut scope = ExecutionScope::new();
+        let result = self
+            .resolve_pending_proposal_inner(approved, &mut |event| {
+                scope.record(&event);
+                on_event(event);
+            })
+            .await;
+        let lane_id = result
+            .as_ref()
+            .ok()
+            .and_then(|result| result.lane_id.clone());
+        scope.finish(&self.store, lane_id, None);
+        result
+    }
+
+    async fn resolve_pending_proposal_inner(
+        &mut self,
+        approved: bool,
+        on_event: &mut dyn FnMut(StreamEvent),
+    ) -> anyhow::Result<OrchestratorResult> {
         let proposal = self.pending_proposal()?.context("没有等待确认的提案")?;
         if proposal
             .expires_at
@@ -490,7 +532,7 @@ impl<P: ModelProvider> Orchestrator<P> {
         if let Some(background) = &self.background {
             background.spawn(proposal.clone())
         } else {
-            self.dispatch_proposal(proposal, on_event).await
+            self.dispatch_proposal_inner(proposal, on_event).await
         }
     }
 
@@ -509,6 +551,26 @@ impl<P: ModelProvider> Orchestrator<P> {
     }
 
     pub async fn dispatch_proposal(
+        &mut self,
+        proposal: &ProposalRecord,
+        on_event: &mut dyn FnMut(StreamEvent),
+    ) -> anyhow::Result<OrchestratorResult> {
+        let mut scope = ExecutionScope::new();
+        let result = self
+            .dispatch_proposal_inner(proposal, &mut |event| {
+                scope.record(&event);
+                on_event(event);
+            })
+            .await;
+        let lane_id = result
+            .as_ref()
+            .ok()
+            .and_then(|result| result.lane_id.clone());
+        scope.finish(&self.store, lane_id, Some(proposal.id.clone()));
+        result
+    }
+
+    async fn dispatch_proposal_inner(
         &mut self,
         proposal: &ProposalRecord,
         on_event: &mut dyn FnMut(StreamEvent),

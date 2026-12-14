@@ -68,6 +68,7 @@ Genome 解决的是长期协作问题，而不只是单次提示词补全：
 | `src/lifecycle/update.rs` | Release 下载校验、备份、替换、验收与回滚 | 无备份覆盖用户配置和工作数据 |
 | `src/session.rs` | 主 Session JSONL 事件持久化与事务性提交 | Lane 工作单事实 |
 | `src/orchestrator.rs` | 共享状态、提案生命周期和后台装配 | 主 Agent 提示词、Lane 执行和证据算法 |
+| `src/execution.rs` | 一次逻辑执行的事件收集、归属与 ExecutionReport 单次提交 | 另建平行统计数据库、UI 展示 |
 | `src/orchestrator/main_agent.rs` | 路由、讨论、确认、规划、直接回答、验收 | 工具执行和工作存储细节实现 |
 | `src/orchestrator/lane_execution.rs` | Lane 角色能力快照、工具循环和工作单提交 | 主 Agent 路由、切片 DAG |
 | `src/orchestrator/slice_execution.rs` | 切片验收、有界修复、DAG 执行与原计划恢复 | Lane 角色提示词、证据分类算法 |

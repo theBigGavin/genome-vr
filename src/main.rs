@@ -593,12 +593,6 @@ async fn main() -> anyhow::Result<()> {
 
         // 在提交、错误处理或下一条日志之前结束整轮计时并关闭消息边界。
         terminal.finish_turn()?;
-        if let Err(error) = orchestrator
-            .store()
-            .save_execution_report(&terminal.execution_report())
-        {
-            warn!(error = %format!("{error:#}"), "执行明细保存失败");
-        }
 
         match result {
             Ok(result) => {
