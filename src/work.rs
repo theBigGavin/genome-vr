@@ -150,6 +150,7 @@ pub struct NewEvidence {
     pub artifact_location: String,
     pub content_hash: String,
     pub description: String,
+    pub payload_json: Option<String>,
 }
 
 pub struct LaneTurnCommit<'a> {
@@ -170,6 +171,7 @@ pub struct EvidenceRecord {
     pub artifact_location: String,
     pub content_hash: String,
     pub description: String,
+    pub payload_json: Option<String>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -262,6 +264,7 @@ impl WorkStore {
                 artifact_location TEXT NOT NULL,
                 content_hash TEXT NOT NULL,
                 description TEXT NOT NULL,
+                payload_json TEXT,
                 created_at TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS lane_messages (
@@ -367,6 +370,15 @@ impl WorkStore {
             .any(|column| column == "blocked_reason");
         if !has_blocked_reason {
             connection.execute("ALTER TABLE work_items ADD COLUMN blocked_reason TEXT", [])?;
+        }
+        let has_payload_json = connection
+            .prepare("PRAGMA table_info(evidence)")?
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .iter()
+            .any(|column| column == "payload_json");
+        if !has_payload_json {
+            connection.execute("ALTER TABLE evidence ADD COLUMN payload_json TEXT", [])?;
         }
         crate::discussion::migrate(&connection)?;
 
@@ -1169,8 +1181,8 @@ impl WorkStore {
         for evidence in commit.evidence {
             transaction.execute(
                 "INSERT INTO evidence
-                 (id, work_item_id, kind, artifact_location, content_hash, description, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                 (id, work_item_id, kind, artifact_location, content_hash, description, payload_json, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
                     Uuid::new_v4().to_string(),
                     commit.work_item_id,
@@ -1178,6 +1190,7 @@ impl WorkStore {
                     evidence.artifact_location,
                     evidence.content_hash,
                     evidence.description,
+                    evidence.payload_json,
                     now
                 ],
             )?;
@@ -1403,6 +1416,25 @@ impl WorkStore {
         content_hash: &str,
         description: &str,
     ) -> anyhow::Result<EvidenceRecord> {
+        self.add_evidence_with_payload(
+            work_item_id,
+            kind,
+            artifact_location,
+            content_hash,
+            description,
+            None,
+        )
+    }
+
+    pub fn add_evidence_with_payload(
+        &self,
+        work_item_id: &str,
+        kind: &str,
+        artifact_location: &str,
+        content_hash: &str,
+        description: &str,
+        payload_json: Option<&str>,
+    ) -> anyhow::Result<EvidenceRecord> {
         let evidence = EvidenceRecord {
             id: Uuid::new_v4().to_string(),
             work_item_id: work_item_id.to_owned(),
@@ -1410,13 +1442,14 @@ impl WorkStore {
             artifact_location: artifact_location.to_owned(),
             content_hash: content_hash.to_owned(),
             description: description.to_owned(),
+            payload_json: payload_json.map(str::to_owned),
             created_at: Utc::now(),
         };
 
         self.connection.execute(
             "INSERT INTO evidence
-             (id, work_item_id, kind, artifact_location, content_hash, description, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+             (id, work_item_id, kind, artifact_location, content_hash, description, payload_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 evidence.id,
                 evidence.work_item_id,
@@ -1424,6 +1457,7 @@ impl WorkStore {
                 evidence.artifact_location,
                 evidence.content_hash,
                 evidence.description,
+                evidence.payload_json,
                 evidence.created_at.to_rfc3339()
             ],
         )?;
@@ -1673,16 +1707,16 @@ impl WorkStore {
         work_item_id: &str,
     ) -> anyhow::Result<Vec<EvidenceRecord>> {
         let mut statement = self.connection.prepare(
-            "SELECT id, work_item_id, kind, artifact_location, content_hash, description, created_at
+            "SELECT id, work_item_id, kind, artifact_location, content_hash, description, payload_json, created_at
              FROM evidence WHERE work_item_id = ?1 ORDER BY created_at",
         )?;
 
         let records = statement
             .query_map([work_item_id], |row| {
-                let created_at = row.get::<_, String>(6)?;
+                let created_at = row.get::<_, String>(7)?;
                 let created_at = DateTime::parse_from_rfc3339(&created_at).map_err(|error| {
                     rusqlite::Error::FromSqlConversionFailure(
-                        6,
+                        7,
                         rusqlite::types::Type::Text,
                         Box::new(error),
                     )
@@ -1695,6 +1729,7 @@ impl WorkStore {
                     artifact_location: row.get(3)?,
                     content_hash: row.get(4)?,
                     description: row.get(5)?,
+                    payload_json: row.get(6)?,
                     created_at: created_at.with_timezone(&Utc),
                 })
             })?
@@ -2539,6 +2574,7 @@ mod tests {
             artifact_location: "lane://test".to_owned(),
             content_hash: "sha256:test".to_owned(),
             description: "测试证据".to_owned(),
+            payload_json: Some(r#"{"schema_version":1,"tool":"read_file"}"#.to_owned()),
         }];
         let skills = vec!["code-review".to_owned()];
         let conflict = store.commit_lane_turn(LaneTurnCommit {
@@ -2849,6 +2885,80 @@ mod tests {
                 .blocked_reason,
             None
         );
+        Ok(())
+    }
+
+    #[test]
+    fn existing_evidence_gains_payload_column_without_fabricating_legacy_facts()
+    -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("work.db");
+        Connection::open(&path)?.execute_batch(
+            "CREATE TABLE lanes (
+                id TEXT PRIMARY KEY,
+                objective TEXT NOT NULL,
+                status TEXT NOT NULL,
+                summary TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                version INTEGER NOT NULL
+            );
+            CREATE TABLE work_items (
+                id TEXT PRIMARY KEY,
+                lane_id TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                status TEXT NOT NULL,
+                input_json TEXT NOT NULL,
+                result_json TEXT,
+                blocked_reason TEXT,
+                assigned_worker TEXT,
+                lease_expires_at TEXT,
+                attempt INTEGER NOT NULL,
+                version INTEGER NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE evidence (
+                id TEXT PRIMARY KEY,
+                work_item_id TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                artifact_location TEXT NOT NULL,
+                content_hash TEXT NOT NULL,
+                description TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            INSERT INTO lanes VALUES (
+                'legacy-lane', '旧任务', 'running', NULL,
+                '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 1
+            );
+            INSERT INTO work_items VALUES (
+                'legacy-item', 'legacy-lane', 'agent_turn', 'succeeded', '{}', NULL,
+                NULL, NULL, NULL, 1, 1,
+                '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'
+            );
+            INSERT INTO evidence VALUES (
+                'legacy-evidence', 'legacy-item', 'test_success', 'lane://legacy',
+                'sha256:legacy', '旧展示文本', '2026-01-01T00:00:00Z'
+            );",
+        )?;
+        let store = WorkStore::open(&path)?;
+        let records = store.evidence_for_work_item("legacy-item")?;
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].description, "旧展示文本");
+        assert_eq!(records[0].payload_json, None);
+
+        store.add_evidence_with_payload(
+            "legacy-item",
+            "test_success",
+            "lane://new",
+            "sha256:new",
+            "新证据",
+            Some(r#"{"schema_version":1,"exit_code":0}"#),
+        )?;
+        let records = store.evidence_for_work_item("legacy-item")?;
+        assert_eq!(records.len(), 2);
+        assert!(records.iter().any(|record| record.payload_json.as_deref()
+            == Some(r#"{"schema_version":1,"exit_code":0}"#)));
         Ok(())
     }
 }

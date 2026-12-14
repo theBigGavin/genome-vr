@@ -157,11 +157,21 @@ impl RealDaemon {
     }
 
     async fn spawn(&mut self) -> anyhow::Result<()> {
+        let log_root = self.home.join("logs");
+        fs::create_dir_all(&log_root)?;
+        let stdout = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log_root.join("daemon.stdout.log"))?;
+        let stderr = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log_root.join("daemon.stderr.log"))?;
         let child = Command::new(env!("CARGO_BIN_EXE_genomed"))
             .env("GENOME_HOME", &self.home)
             .current_dir(&self.root)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stdout(Stdio::from(stdout))
+            .stderr(Stdio::from(stderr))
             .spawn()?;
         self.child = Some(child);
         let deadline = std::time::Instant::now() + Duration::from_secs(15);
@@ -172,7 +182,16 @@ impl RealDaemon {
             {
                 return Ok(());
             }
-            anyhow::ensure!(std::time::Instant::now() < deadline, "真实 daemon 启动超时");
+            if let Some(status) = self.child.as_mut().expect("daemon 子进程").try_wait()? {
+                let log = fs::read_to_string(log_root.join("daemon.stderr.log"))
+                    .unwrap_or_else(|error| format!("无法读取 daemon 日志：{error}"));
+                anyhow::bail!("真实 daemon 提前退出：{status}\n{log}");
+            }
+            if std::time::Instant::now() >= deadline {
+                let log = fs::read_to_string(log_root.join("daemon.stderr.log"))
+                    .unwrap_or_else(|error| format!("无法读取 daemon 日志：{error}"));
+                anyhow::bail!("真实 daemon 启动超时\n{log}");
+            }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
@@ -193,16 +212,48 @@ impl RealDaemon {
                 detail.starts_with(&format!("模型请求执行命令：{program} "))
                     && detail.contains(&format!("工作目录：{}", self.root.display()))
             });
+            let runbook_allowed = self.runbook_allowed(detail);
             let _ = daemon_request(
                 &self.paths,
                 DaemonRequest::Approve {
                     id: id.to_owned(),
-                    approved: write_allowed || command_allowed,
+                    approved: write_allowed || command_allowed || runbook_allowed,
                 },
             )
             .await?;
         }
         Ok(())
+    }
+
+    fn runbook_allowed(&self, detail: &str) -> bool {
+        if !detail.contains(&format!("工作目录：{}", self.root.display())) {
+            return false;
+        }
+        let Some(arguments) = detail
+            .lines()
+            .next()
+            .and_then(|line| line.strip_prefix("模型请求执行命令：runbook "))
+        else {
+            return false;
+        };
+        let Ok(arguments) = serde_json::from_str::<Vec<String>>(arguments) else {
+            return false;
+        };
+        let Some(book) = arguments
+            .first()
+            .and_then(|manifest| serde_json::from_str::<genome_vr::runbook::Runbook>(manifest).ok())
+            .filter(|_| arguments.len() == 1)
+        else {
+            return false;
+        };
+        book.validate().is_ok()
+            && book.steps.iter().all(|step| {
+                step.network.is_empty()
+                    && self
+                        .allowed_programs
+                        .iter()
+                        .any(|program| program == &step.program)
+            })
     }
 }
 

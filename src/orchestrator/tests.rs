@@ -2308,6 +2308,100 @@ async fn slice_gate_rejects_test_success_before_later_code_edit() -> anyhow::Res
 }
 
 #[test]
+fn command_test_evidence_has_structured_payload_and_real_exit_code() -> anyhow::Result<()> {
+    let messages = vec![
+        Message {
+            role: "assistant".to_owned(),
+            content: None,
+            tool_calls: Some(vec![ToolCall {
+                id: "structured-command".to_owned(),
+                function: FunctionCall {
+                    name: "run_command".to_owned(),
+                    arguments: r#"{
+                        "args": ["test", "./..."],
+                        "program": "go",
+                        "timeout_secs": 60
+                    }"#
+                    .to_owned(),
+                },
+            }]),
+            tool_call_id: None,
+        },
+        Message::tool_result(
+            "structured-command".to_owned(),
+            "进程退出状态：exit status: 0\n--- stdout ---\nok".to_owned(),
+        ),
+    ];
+    let evidence = turn_evidence("structured-lane", &messages)?;
+    assert_eq!(evidence[0].kind, "test_success");
+    let payload = evidence[0].payload_json.as_deref().expect("结构化载荷");
+    let value: serde_json::Value = serde_json::from_str(payload)?;
+    assert_eq!(value["schema_version"], 1);
+    assert_eq!(value["tool"], "run_command");
+    assert_eq!(value["command"]["program"], "go");
+    assert_eq!(
+        value["command"]["args"],
+        serde_json::json!(["test", "./..."])
+    );
+    assert_eq!(value["exit_code"], 0);
+    assert!(evidence[0].description.contains("工具 run_command"));
+    Ok(())
+}
+
+#[test]
+fn runbook_test_evidence_preserves_final_verification_command() -> anyhow::Result<()> {
+    let book = serde_json::json!({
+        "id": "verify-go",
+        "goal": "运行 Go 验收",
+        "steps": [
+            {"id": "format", "program": "gofmt", "args": ["-w", "math.go"]},
+            {"id": "test", "program": "go", "args": ["test", "./..."]}
+        ]
+    });
+    let output = serde_json::json!({
+        "run_id": "verify-go",
+        "status": "succeeded",
+        "manifest_hash": "sha256:manifest",
+        "verification": true,
+        "can_resume": false,
+        "steps": [
+            {"id": "format", "status": "succeeded", "attempt": 1, "exit_code": 0,
+             "elapsed_ms": 1, "stdout_log": "format.log", "stderr_log": "format.err"},
+            {"id": "test", "status": "succeeded", "attempt": 1, "exit_code": 0,
+             "elapsed_ms": 2, "stdout_log": "test.log", "stderr_log": "test.err"}
+        ]
+    });
+    let messages = vec![
+        Message {
+            role: "assistant".to_owned(),
+            content: None,
+            tool_calls: Some(vec![ToolCall {
+                id: "structured-runbook".to_owned(),
+                function: FunctionCall {
+                    name: "run_runbook".to_owned(),
+                    arguments: serde_json::to_string(&book)?,
+                },
+            }]),
+            tool_call_id: None,
+        },
+        Message::tool_result("structured-runbook".to_owned(), output.to_string()),
+    ];
+    let evidence = turn_evidence("runbook-lane", &messages)?;
+    assert_eq!(evidence[0].kind, "test_success");
+    let value: serde_json::Value =
+        serde_json::from_str(evidence[0].payload_json.as_deref().expect("Runbook 载荷"))?;
+    assert_eq!(value["runbook_id"], "verify-go");
+    assert_eq!(value["manifest_hash"], "sha256:manifest");
+    assert_eq!(value["command"]["program"], "go");
+    assert_eq!(
+        value["command"]["args"],
+        serde_json::json!(["test", "./..."])
+    );
+    assert_eq!(value["exit_code"], 0);
+    Ok(())
+}
+
+#[test]
 fn latest_failed_test_supersedes_earlier_success() -> anyhow::Result<()> {
     let call = |id: &str| ToolCall {
         id: id.to_owned(),

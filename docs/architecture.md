@@ -94,7 +94,7 @@ Genome 解决的是长期协作问题，而不只是单次提示词补全：
 | 讨论与笔记 | SQLite | 讨论澄清、用户补充、执行摘要和版本化目标 |
 | Lane 历史 | SQLite `lane_messages` | Worker 的目标、工具调用与结果，独立于主 Session |
 | 工作单与 DAG | SQLite `work_items` 及依赖表 | 状态、attempt、version、输入、结果和恢复事实 |
-| Evidence | SQLite `evidence` | 按工作单关联的宿主生成证据及内容哈希 |
+| Evidence | SQLite `evidence` | 按工作单关联的宿主生成证据、内容哈希、展示描述及独立结构化 `payload_json` |
 | 执行报告 | SQLite `execution_reports` | 模型请求、工具耗时和执行阶段的最近记录 |
 | 请求效率账本 | SQLite `model_request_ledger` | 按执行、Session、Lane、工作单记录 Token、缓存、重试、阶段与前缀指纹，不保存原始提示词 |
 | 配置 | 三层 TOML | 基础、编排和本地扩展，不进入对话历史 |

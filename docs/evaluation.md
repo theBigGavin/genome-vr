@@ -18,7 +18,7 @@ Genome 采用“快速离线内环 + 真实模型诊断外环”的双速评测�
 | `go-repair` | 跨语言交付 | 修复 Go 项目并运行真实 Go 测试及质量命令 | 宿主复验通过，形成 Go 测试 Evidence |
 | 默认完整测试 | 离线内环 | 运行库、二进制、生命周期、MCP、文档和发布检查 | 全部通过；真实模型测试仍显式忽略 |
 
-真实任务使用项目已有 `tests/model_provider_compat.rs` 与 `tests/real_vertical_slice.rs`。四个工程场景启动隔离的真实 `genomed`，通过 Unix Socket 走完规划、确认、审批和后台执行，并归档 daemon 实际使用的 WorkStore；审批器只接受夹具根目录内的预期文件和命令。它们不是任意命令放行，也不会访问用户真实服务。
+真实任务使用项目已有 `tests/model_provider_compat.rs` 与 `tests/real_vertical_slice.rs`。四个工程场景启动隔离的真实 `genomed`，通过 Unix Socket 走完规划、确认、审批和后台执行，并归档 daemon 实际使用的 WorkStore；审批器只接受夹具根目录内的预期文件和命令。模型选择 Runbook 时，还会解析并校验完整清单，只批准步骤程序均属于该场景白名单且未声明网络的请求，夹具额外的 git 等步骤仍拒绝。它们不是任意命令放行，也不会访问用户真实服务。
 
 ## 3. 指标与判读
 
@@ -56,3 +56,4 @@ python3 scripts/run_evaluation.py \
 - [v0.4.9 + 规划合同修复回归](evaluations/v0.4.9-planning-fix.md)：真实错误反馈与合同约束修复，同一冻结任务集六项全部通过的证据及成本边界。
 - [v0.4.12 总体复盘与 v0.5 路线](evaluations/architecture-review-v0.4.12.md)：能力现状、结构性问题、重构优先级与后续版本边界。
 - [v0.5.0 统一执行主干验证](evaluations/v0.5.0.md)：ExecutionScope、daemon 工程评测、原 DAG 恢复和六项完整 Token 账本。
+- [v0.5.1 结构化 Evidence 验证](evaluations/v0.5.1.md)：独立命令载荷、旧库迁移、严格验收反例和六项真实回归。

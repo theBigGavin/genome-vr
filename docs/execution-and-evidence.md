@@ -96,7 +96,7 @@ failed 在显式恢复时 → ready；blocked 随原 DAG 恢复 → pending
 | `acceptance_success` | 宿主结构化验收通过 |
 | `acceptance_failure` | 宿主结构化验收失败 |
 
-模型文本不能自行创建这些类型。结构化 `test` 必须匹配当前工作单的真实成功测试；比较时解析 Evidence 中捕获的工具参数 JSON，以结构化 `program` 和 `args` 做精确比较，空白、缩进和字段顺序不影响结果，不同命令或参数仍被拒绝，不使用文本子串或去空白匹配。`artifact` 核验工作区内文件、大小和内容哈希；`media` 通过最长 10 秒的 `ffprobe` 核验尺寸、时长和音轨。验收产物禁止绝对路径、`..` 和 symlink 逃逸。
+模型文本不能自行创建这些类型。结构化 `test` 必须匹配当前工作单的真实成功测试；证据表使用独立可空 `payload_json` 保存 schema 版本、工具、结构化 `command.program` / `command.args`、真实 `exit_code` 和 Runbook 归属，验收只读取该载荷并同时要求成功类型与退出码 0。`description` 仅用于展示，不参与业务判断；旧库迁移保留原记录但载荷为 NULL，不会从展示文本反填事实或通过验收。JSON 空白、缩进和字段顺序不影响结构化值比较，不同命令或参数仍被拒绝。`artifact` 核验工作区内文件、大小和内容哈希；`media` 通过最长 10 秒的 `ffprobe` 核验尺寸、时长和音轨。验收产物禁止绝对路径、`..` 和 symlink 逃逸。
 
 ## 7. 测试证据时效
 

@@ -13,15 +13,15 @@ use sha2::{Digest, Sha256};
 use super::*;
 use crate::slice::AcceptanceCriterion;
 
-#[derive(Deserialize, PartialEq, Eq)]
-struct EvidenceCommand {
-    program: String,
-    args: Vec<String>,
+#[derive(Deserialize)]
+struct TestEvidencePayload {
+    schema_version: u32,
+    command: evidence::EvidenceCommand,
+    exit_code: Option<i32>,
 }
 
-fn evidence_command(description: &str) -> Option<EvidenceCommand> {
-    let (_, arguments) = description.rsplit_once("参数：")?;
-    serde_json::from_str(arguments).ok()
+fn test_payload(payload_json: Option<&str>) -> Option<TestEvidencePayload> {
+    serde_json::from_str(payload_json?).ok()
 }
 
 pub(super) fn structured_acceptance_failure(
@@ -35,14 +35,17 @@ pub(super) fn structured_acceptance_failure(
             AcceptanceCriterion::Test { program, args } => {
                 let evidence = store.evidence_for_work_item(&work_item.id)?;
                 let location = format!("test://{program} {}", args.join(" "));
-                let expected = EvidenceCommand {
+                let expected = evidence::EvidenceCommand {
                     program: program.clone(),
                     args: args.clone(),
                 };
                 let passed = evidence.iter().any(|record| {
                     record.kind == "test_success"
-                        && evidence_command(&record.description)
-                            .is_some_and(|actual| actual == expected)
+                        && test_payload(record.payload_json.as_deref()).is_some_and(|payload| {
+                            payload.schema_version == 1
+                                && payload.exit_code == Some(0)
+                                && payload.command == expected
+                        })
                 });
                 AcceptanceCheck {
                     location,
@@ -313,12 +316,15 @@ mod tests {
     #[test]
     fn test_acceptance_requires_matching_current_work_item_evidence() -> anyhow::Result<()> {
         let (directory, store, item) = fixture()?;
-        store.add_evidence(
+        store.add_evidence_with_payload(
             &item.id,
             "test_success",
             "lane://test",
             "sha256:test",
-            r#"工具 run_command 返回 10 字节；参数：{"program":"python3","args":["-m","pytest","-q"],"timeout_secs":60}"#,
+            "这段展示文本故意不参与业务判断",
+            Some(
+                r#"{"schema_version":1,"command":{"program":"python3","args":["-m","pytest","-q"]},"exit_code":0}"#,
+            ),
         )?;
         let mut contract = SliceContract::single("测试", "运行测试");
         contract.acceptance = vec![AcceptanceCriterion::Test {
@@ -341,6 +347,29 @@ mod tests {
     }
 
     #[test]
+    fn legacy_description_alone_cannot_pass_structured_test_acceptance() -> anyhow::Result<()> {
+        let (directory, store, item) = fixture()?;
+        store.add_evidence(
+            &item.id,
+            "test_success",
+            "lane://legacy",
+            "sha256:legacy",
+            r#"工具 run_command 返回 10 字节；参数：{"program":"cargo","args":["test"]}"#,
+        )?;
+        let mut contract = SliceContract::single("测试", "运行测试");
+        contract.acceptance = vec![AcceptanceCriterion::Test {
+            program: "cargo".to_owned(),
+            args: vec!["test".to_owned()],
+        }];
+        assert!(
+            structured_acceptance_failure(&store, Some(directory.path()), &contract, &item)?
+                .is_some(),
+            "没有结构化载荷的旧记录只能保留展示，不能通过新验收"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn test_acceptance_parses_equivalent_json_and_rejects_different_commands() -> anyhow::Result<()>
     {
         for arguments in [
@@ -351,12 +380,19 @@ mod tests {
             }"#,
         ] {
             let (directory, store, item) = fixture()?;
-            store.add_evidence(
+            let payload = serde_json::json!({
+                "schema_version": 1,
+                "command": serde_json::from_str::<serde_json::Value>(arguments)?,
+                "exit_code": 0,
+            })
+            .to_string();
+            store.add_evidence_with_payload(
                 &item.id,
                 "test_success",
                 "lane://test",
                 "sha256:test",
-                &format!("工具 run_command 返回 92 字节；参数：{arguments}"),
+                "仅用于展示的文本",
+                Some(&payload),
             )?;
             let mut contract = SliceContract::single("测试", "运行 Go 测试");
             contract.acceptance = vec![AcceptanceCriterion::Test {

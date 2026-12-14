@@ -87,7 +87,7 @@ cargo test --test real_vertical_slice \
 - `src/orchestrator/main_agent.rs`：主 Agent 的路由、讨论、规划和验收流程；
 - `src/orchestrator/lane_execution.rs`：Lane 的角色能力快照、工具执行循环和工作单提交；
 - `src/orchestrator/slice_execution.rs`：切片验收、有界修复、DAG 执行和原计划恢复；
-- `src/orchestrator/evidence.rs`：真实工具证据提取、测试分类与修改时序判断；
+- `src/orchestrator/evidence.rs`：真实工具证据提取、结构化 `payload_json`、测试分类与修改时序判断；
 - `src/orchestrator/tests.rs`：以上模块的编排级回归测试。
 
 修改执行行为时应先进入对应模块，避免把角色提示词、DAG、Lane 工具循环和证据算法重新合并成巨型文件。
@@ -168,8 +168,8 @@ MCP Server 在 `config.extends.toml` 的 `[[mcp.servers]]` 中声明。`src/tool
 - 相同错误跨恢复熔断、`needs_intervention`、递归 `blocked_reason` 及恢复解除；
 - 人工处理显式解除、原因审计、错误指纹重置且累计预算不清零；
 - 上下文裁剪后仍至少保留一条真实用户消息，assistant 工具调用与结果不拆组；
-- 旧工作库 `blocked_reason` 迁移和 `plan_runtime` 持久化；
-- 结构化 test／artifact／media 验收的成功、失败、路径逃逸和外部命令上限；
+- 旧工作库 `blocked_reason`、Evidence `payload_json` 迁移和 `plan_runtime` 持久化；旧展示文本不得反填为业务事实；
+- 结构化 test／artifact／media 验收的成功、失败、路径逃逸和外部命令上限；测试命令比较只读结构化载荷，覆盖退出码、JSON 等价形式、不同参数和无载荷反例；
 - 规划器与一次 JSON 修复必须给出 test 的 program／args 及其他验收必填字段；
 - 真实模型端到端复验；
 - `cargo test`、`go test ./...`、npm `test` / `test:unit` / `test:integration`、`python -m pytest` / `pytest` 的命令白名单与 Evidence 分类必须共用 `src/tool/test_command.rs` 的判定，新增测试接缝时同步验证可执行性和证据有效性。工作区内 Python `.py` 脚本只作为经审批的工程入口，最长运行 300 秒，不得加入该测试判定；新增此类入口时必须覆盖真实执行、缺失文件、绝对路径、`..` 和 symlink 逃逸。

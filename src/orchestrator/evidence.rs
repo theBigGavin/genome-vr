@@ -89,6 +89,7 @@ pub(super) fn turn_evidence(
                 output.len(),
                 call.function.arguments
             ),
+            payload_json: Some(tool_evidence_payload(call, output)?),
         });
     }
 
@@ -133,6 +134,24 @@ fn ordered_tool_evidence_kind(
     if is_current { kind } else { "test_stale" }
 }
 
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize, PartialEq, Eq)]
+pub(super) struct EvidenceCommand {
+    pub program: String,
+    pub args: Vec<String>,
+}
+
+fn command_from_arguments(arguments: &str) -> Option<EvidenceCommand> {
+    let arguments = serde_json::from_str::<serde_json::Value>(arguments).ok()?;
+    let program = arguments.get("program")?.as_str()?.to_owned();
+    let args = arguments
+        .get("args")?
+        .as_array()?
+        .iter()
+        .map(|argument| argument.as_str().map(str::to_owned))
+        .collect::<Option<Vec<_>>>()?;
+    Some(EvidenceCommand { program, args })
+}
+
 fn is_project_test(tool_name: &str, arguments: &str) -> bool {
     if tool_name == "run_runbook" {
         return serde_json::from_str::<crate::runbook::Runbook>(arguments)
@@ -142,28 +161,63 @@ fn is_project_test(tool_name: &str, arguments: &str) -> bool {
     if tool_name != "run_command" {
         return false;
     }
-    let Ok(arguments) = serde_json::from_str::<serde_json::Value>(arguments) else {
-        return false;
-    };
-    let Some(program) = arguments["program"].as_str() else {
-        return false;
-    };
-    let Some(args) = arguments["args"].as_array().map(|args| {
-        args.iter()
-            .filter_map(|argument| argument.as_str().map(str::to_owned))
-            .collect::<Vec<_>>()
-    }) else {
-        return false;
-    };
-    crate::tool::is_project_test(program, &args)
+    command_from_arguments(arguments)
+        .is_some_and(|command| crate::tool::is_project_test(&command.program, &command.args))
+}
+
+fn command_exit_code(output: &str) -> Option<i32> {
+    output
+        .lines()
+        .next()?
+        .strip_prefix("进程退出状态：")?
+        .trim()
+        .strip_prefix("exit status: ")?
+        .parse()
+        .ok()
 }
 
 fn command_succeeded(output: &str) -> bool {
-    output
-        .lines()
-        .next()
-        .and_then(|line| line.strip_prefix("进程退出状态："))
-        .is_some_and(|status| status.trim() == "exit status: 0")
+    command_exit_code(output) == Some(0)
+}
+
+/// 展示文本与业务事实分开保存；命令、退出码和 Runbook 归属不再从描述反解。
+fn tool_evidence_payload(call: &crate::model::ToolCall, output: &str) -> anyhow::Result<String> {
+    let arguments = serde_json::from_str::<serde_json::Value>(&call.function.arguments)
+        .unwrap_or_else(|_| serde_json::Value::String(call.function.arguments.clone()));
+    let mut payload = serde_json::json!({
+        "schema_version": 1,
+        "tool": call.function.name,
+        "arguments": arguments,
+    });
+    match call.function.name.as_str() {
+        "run_command" => {
+            if let Some(command) = command_from_arguments(&call.function.arguments) {
+                payload["command"] = serde_json::to_value(command)?;
+            }
+            payload["exit_code"] = serde_json::json!(command_exit_code(output));
+        }
+        "run_runbook" => {
+            if let Ok(book) =
+                serde_json::from_str::<crate::runbook::Runbook>(&call.function.arguments)
+            {
+                payload["runbook_id"] = serde_json::json!(book.id);
+                if let Some(step) = book.steps.last() {
+                    payload["command"] = serde_json::to_value(EvidenceCommand {
+                        program: step.program.clone(),
+                        args: step.args.clone(),
+                    })?;
+                }
+            }
+            if let Ok(result) = serde_json::from_str::<crate::runbook::RunbookResult>(output) {
+                payload["run_id"] = serde_json::json!(result.run_id);
+                payload["manifest_hash"] = serde_json::json!(result.manifest_hash);
+                payload["exit_code"] =
+                    serde_json::json!(result.steps.last().and_then(|step| step.exit_code));
+            }
+        }
+        _ => {}
+    }
+    Ok(serde_json::to_string(&payload)?)
 }
 
 fn is_successful_source_mutation(call: &crate::model::ToolCall, output: &str) -> bool {
