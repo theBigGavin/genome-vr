@@ -571,7 +571,7 @@ dependencies = [
 
 [[package]]
 name = "genome-vr"
-version = "0.4.11"
+version = "0.4.12"
 dependencies = [
  "ansi-to-tui",
  "anyhow",

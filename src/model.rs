@@ -14,12 +14,19 @@ use tracing::{debug, trace};
 use crate::config::Config;
 
 #[derive(Serialize)]
+struct StreamOptions {
+    include_usage: bool,
+}
+
+#[derive(Serialize)]
 struct ChatRequest<'a> {
     model: &'a str,
     messages: Vec<Message>,
     tools: Vec<ToolDefinition>,
     stream: bool,
     max_tokens: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream_options: Option<StreamOptions>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -456,6 +463,17 @@ impl ModelError {
         }
     }
 
+    fn rejects_stream_usage(&self) -> bool {
+        let Self::Http { status, body, .. } = self else {
+            return false;
+        };
+        if !matches!(status.as_u16(), 400 | 422) {
+            return false;
+        }
+        let body = body.to_ascii_lowercase();
+        body.contains("stream_options") || body.contains("include_usage")
+    }
+
     fn retry_after(&self) -> Option<Duration> {
         match self {
             Self::Http { retry_after, .. } => *retry_after,
@@ -588,6 +606,7 @@ pub struct HttpProvider {
     client: reqwest::Client,
     config: Config,
     retry_policy: RetryPolicy,
+    stream_usage_supported: Option<bool>,
 }
 
 impl HttpProvider {
@@ -596,6 +615,7 @@ impl HttpProvider {
             client,
             config,
             retry_policy: RetryPolicy::default(),
+            stream_usage_supported: None,
         }
     }
 
@@ -616,13 +636,16 @@ impl HttpProvider {
         stream: bool,
         on_event: &mut dyn FnMut(StreamEvent),
     ) -> anyhow::Result<AssistantMessage> {
-        let max_attempts = self.retry_policy.max_attempts.max(1);
+        let configured_attempts = self.retry_policy.max_attempts.max(1);
+        let mut max_attempts = configured_attempts;
+        let mut request_stream_usage = stream && self.stream_usage_supported != Some(false);
         let started = Instant::now();
         on_event(StreamEvent::ModelMeasured {
             measurement: crate::efficiency::measure_request(messages, tools, &self.config.model)?,
         });
 
-        for attempt in 1..=max_attempts {
+        // 预留一次仅用于 stream_options 协议回退的尝试；普通失败仍受原预算限制。
+        for attempt in 1..=configured_attempts.saturating_add(1) {
             on_event(StreamEvent::ModelAttempt {
                 attempt: u32::try_from(attempt).unwrap_or(u32::MAX),
             });
@@ -645,6 +668,7 @@ impl HttpProvider {
                 messages,
                 tools,
                 stream,
+                request_stream_usage,
                 &mut |event| {
                     if matches!(&event, StreamEvent::Text(_)) {
                         emitted = true;
@@ -656,6 +680,9 @@ impl HttpProvider {
 
             match result {
                 Ok(reply) => {
+                    if request_stream_usage {
+                        self.stream_usage_supported = Some(true);
+                    }
                     // 明确的结束事件由呈现层处理，不把换行伪装成模型文本。
                     if stream {
                         on_event(StreamEvent::Finished);
@@ -671,6 +698,16 @@ impl HttpProvider {
                     return Ok(reply);
                 }
                 Err(error) => {
+                    if request_stream_usage && error.rejects_stream_usage() {
+                        self.stream_usage_supported = Some(false);
+                        request_stream_usage = false;
+                        max_attempts = max_attempts.saturating_add(1);
+                        debug!(
+                            attempt,
+                            "服务商拒绝 stream_options.include_usage，使用一次有界兼容回退"
+                        );
+                        continue;
+                    }
                     // 已经显示的文本不能在后台重试时再输出一遍。
                     let can_retry = attempt < max_attempts && error.is_retryable() && !emitted;
 
@@ -744,6 +781,7 @@ async fn chat(
     messages: &[Message],
     tools: &[ToolDefinition],
     stream: bool,
+    request_stream_usage: bool,
     on_event: &mut dyn FnMut(StreamEvent),
 ) -> Result<AssistantMessage, ModelError> {
     on_event(StreamEvent::ModelStarted);
@@ -754,6 +792,9 @@ async fn chat(
         tools: tools.to_vec(),
         stream,
         max_tokens,
+        stream_options: (stream && request_stream_usage).then_some(StreamOptions {
+            include_usage: true,
+        }),
     };
 
     let tool_names: Vec<&str> = request
@@ -1169,9 +1210,27 @@ mod tests {
             tools: Vec::new(),
             stream: false,
             max_tokens: 8192,
+            stream_options: None,
         };
         let value = serde_json::to_value(request).unwrap();
         assert_eq!(value["max_tokens"], 8192);
+        assert!(value.get("stream_options").is_none());
+    }
+
+    #[test]
+    fn stream_request_asks_for_usage() {
+        let request = ChatRequest {
+            model: "test-model",
+            messages: Vec::new(),
+            tools: Vec::new(),
+            stream: true,
+            max_tokens: 8192,
+            stream_options: Some(StreamOptions {
+                include_usage: true,
+            }),
+        };
+        let value = serde_json::to_value(request).unwrap();
+        assert_eq!(value["stream_options"]["include_usage"], true);
     }
 
     #[test]
@@ -1473,6 +1532,87 @@ mod tests {
         assert_eq!(calls[0].id, "call_1");
         assert_eq!(calls[0].function.name, "read_file");
         assert_eq!(calls[0].function.arguments, r#"{"path":"Cargo.toml"}"#);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unsupported_stream_usage_falls_back_once_and_counts_attempts() -> anyhow::Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let server = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for index in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buffer = [0_u8; 8192];
+                let read = socket.read(&mut buffer).await.unwrap();
+                let request = String::from_utf8_lossy(&buffer[..read]).to_string();
+                requests.push(request);
+                let (status, content_type, body) = if index == 0 {
+                    (
+                        "400 Bad Request",
+                        "application/json",
+                        r#"{"error":"Unknown field stream_options"}"#.to_owned(),
+                    )
+                } else {
+                    (
+                        "200 OK",
+                        "text/event-stream",
+                        concat!(
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"兼容成功\"},\"finish_reason\":\"stop\"}]}\n\n",
+                            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":8,\"completion_tokens\":3,\"total_tokens\":11}}\n\n",
+                            "data: [DONE]\n\n"
+                        )
+                        .to_owned(),
+                    )
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+            requests
+        });
+        let config = Config {
+            base_url: format!("http://{address}"),
+            api_key: "test-key".to_owned(),
+            model: "test-model".to_owned(),
+            max_tokens: 4096,
+            max_steps: 16,
+            max_tool_calls: 32,
+            request_timeout_ms: 180_000,
+            tools: Default::default(),
+            mcp: Default::default(),
+            skills: Default::default(),
+            proxy: Default::default(),
+            orchestration: Default::default(),
+            workspace: Default::default(),
+            lanes: Default::default(),
+        };
+        let mut provider =
+            HttpProvider::new(reqwest::Client::new(), config).with_retry_policy(RetryPolicy {
+                max_attempts: 1,
+                base_delay: Duration::ZERO,
+                max_delay: Duration::ZERO,
+            });
+        let mut attempts = 0;
+        let mut usage = None;
+        let reply = provider
+            .complete_streaming(&[], &[], &mut |event| match event {
+                StreamEvent::ModelAttempt { .. } => attempts += 1,
+                StreamEvent::ModelFinished {
+                    usage: model_usage, ..
+                } => usage = model_usage,
+                _ => {}
+            })
+            .await?;
+        let requests = server.await?;
+        assert_eq!(reply.content.as_deref(), Some("兼容成功"));
+        assert_eq!(attempts, 2, "协议回退也是一次真实 HTTP 尝试");
+        assert_eq!(provider.stream_usage_supported, Some(false));
+        assert!(requests[0].contains("\"stream_options\":{\"include_usage\":true}"));
+        assert!(!requests[1].contains("stream_options"));
+        assert_eq!(usage.map(|usage| usage.total_tokens), Some(11));
         Ok(())
     }
 
