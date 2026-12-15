@@ -318,6 +318,7 @@ fn config_edit_backups_are_atomic_and_summary_hides_keys() -> anyhow::Result<()>
             max_tool_calls: 48,
             max_context_chars: 32_000,
             compact_tool_results: false,
+            model_content_log: false,
             request_timeout_ms: 240_000,
             proxy: crate::config::ProxyConfig::default(),
         },
@@ -330,6 +331,7 @@ fn config_edit_backups_are_atomic_and_summary_hides_keys() -> anyhow::Result<()>
     assert_eq!(config.max_steps, 20);
     assert_eq!(config.max_tool_calls, 48);
     assert_eq!(config.max_context_chars, 32_000);
+    assert!(!config.logging.model_content);
     assert!(!config.compact_tool_results);
     assert!(config.models.contains_key("routed"));
     assert_eq!(
@@ -343,6 +345,7 @@ fn config_edit_backups_are_atomic_and_summary_hides_keys() -> anyhow::Result<()>
     assert!(summary.contains("edited-model"));
     assert!(summary.contains("max_context_chars：32000"));
     assert!(summary.contains("旧工具结果压缩：false"));
+    assert!(summary.contains("模型内容日志：false"));
     assert!(summary.contains("routed"));
     assert!(summary.contains("角色 worker：routed"));
     assert!(summary.contains("API Key：已配置（隐藏）"));

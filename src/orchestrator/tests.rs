@@ -82,6 +82,37 @@ impl ModelProvider for ScriptedProvider {
     }
 }
 
+struct ProtocolProvider {
+    replies: VecDeque<AssistantMessage>,
+    requests: Vec<Vec<Message>>,
+}
+
+impl ProtocolProvider {
+    fn from_text(replies: Vec<&str>) -> Self {
+        Self {
+            replies: replies
+                .into_iter()
+                .map(|reply| AssistantMessage {
+                    content: Some(reply.to_owned()),
+                    tool_calls: None,
+                })
+                .collect(),
+            requests: Vec::new(),
+        }
+    }
+}
+
+impl ModelProvider for ProtocolProvider {
+    async fn complete(
+        &mut self,
+        messages: &[Message],
+        _tools: &[ToolDefinition],
+    ) -> anyhow::Result<AssistantMessage> {
+        self.requests.push(messages.to_vec());
+        self.replies.pop_front().context("缺少协议测试响应")
+    }
+}
+
 #[derive(Clone)]
 struct RoleTagProvider {
     role: ModelRole,
@@ -773,6 +804,93 @@ fn route_parser_accepts_text_around_json() -> anyhow::Result<()> {
     let decision = parse_route("根据当前讨论，建议如下：{\"action\":\"direct\"}。以上仅供参考。")?;
 
     assert!(matches!(decision.action, RouteAction::Direct));
+    Ok(())
+}
+
+#[tokio::test]
+async fn invalid_route_is_repaired_once_with_the_actual_error() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = WorkStore::open(&directory.path().join("work.db"))?;
+    let provider = ProtocolProvider::from_text(vec!["not-json", r#"{"action":"direct"}"#]);
+    let mut orchestrator = Orchestrator::new(provider, store);
+
+    let decision = orchestrator.route("普通问题", &[], &mut |_| {}).await?;
+
+    assert!(matches!(decision.action, RouteAction::Direct));
+    assert_eq!(orchestrator.provider.requests.len(), 2);
+    let feedback = orchestrator.provider.requests[1]
+        .last()
+        .and_then(|message| message.content.as_deref())
+        .expect("路由修复请求必须包含反馈");
+    assert!(feedback.contains("主 Agent 路由不是有效 JSON"));
+    assert!(feedback.contains("只修复"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn invalid_confirmation_is_repaired_once_with_the_actual_error() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = WorkStore::open(&directory.path().join("work.db"))?;
+    let provider = ProtocolProvider::from_text(vec![
+        r#"{"action":"new","objective":"验证确认修复"}"#,
+        "not-json",
+        r#"{"decision":"confirm"}"#,
+        "任务已完成",
+    ]);
+    let mut orchestrator = Orchestrator::new(provider, store);
+
+    orchestrator.handle("创建一个任务").await?;
+    let result = orchestrator.handle("确认").await?;
+
+    assert!(result.answer.contains("任务已完成"));
+    assert_eq!(orchestrator.provider.requests.len(), 4);
+    let feedback = orchestrator.provider.requests[2]
+        .last()
+        .and_then(|message| message.content.as_deref())
+        .expect("确认修复请求必须包含反馈");
+    assert!(feedback.contains("确认意图不是有效 JSON"));
+    assert!(feedback.contains("不得猜测为 confirm"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn route_protocol_repair_is_bounded_to_one_retry() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = WorkStore::open(&directory.path().join("work.db"))?;
+    let provider = ProtocolProvider::from_text(vec!["not-json", "still-not-json"]);
+    let mut orchestrator = Orchestrator::new(provider, store);
+
+    let error = orchestrator
+        .route("普通问题", &[], &mut |_| {})
+        .await
+        .expect_err("第二次无效路由必须失败");
+
+    assert!(format!("{error:#}").contains("路由修复后仍不是有效 JSON"));
+    assert_eq!(orchestrator.provider.requests.len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn invalid_confirmation_never_defaults_to_confirm() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = WorkStore::open(&directory.path().join("work.db"))?;
+    let provider = ProtocolProvider::from_text(vec![
+        r#"{"action":"new","objective":"不得自动确认"}"#,
+        "not-json",
+        "still-not-json",
+    ]);
+    let mut orchestrator = Orchestrator::new(provider, store);
+
+    orchestrator.handle("创建一个任务").await?;
+    let error = orchestrator
+        .handle("确认")
+        .await
+        .expect_err("第二次无效确认必须失败");
+
+    assert!(format!("{error:#}").contains("确认意图修复后仍不是有效 JSON"));
+    assert_eq!(orchestrator.provider.requests.len(), 3);
+    assert!(orchestrator.store.list_lanes()?.is_empty());
+    assert!(orchestrator.pending_proposal()?.is_some());
     Ok(())
 }
 

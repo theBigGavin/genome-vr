@@ -78,12 +78,19 @@ cargo test --test real_vertical_slice \
   real_go_slice_generates_go_test_evidence \
   -- --ignored --nocapture --test-threads=1
 
+# 未参与此前调优的 Python 留出场景；需要 PATH 中可用的 pytest
+cargo test --test real_holdout \
+  repairs_a_python_project_without_prior_tuning \
+  -- --ignored --nocapture --test-threads=1
+
 cargo test --test real_context_compiler -- --ignored --nocapture --test-threads=1
 
 cargo test --test real_model_routing -- --ignored --nocapture --test-threads=1
 ```
 
-工程测试在独立临时项目中启动真实 `genomed`，通过 Unix Socket 完成规划、确认、审批和后台执行，并限制可写文件和命令工作目录。测试直接复用服务生产装配，归档服务实际使用的 WorkStore；宿主会独立复验，不能只根据 Agent 的回答判断通过。Go 场景还会实际运行 `go vet ./...`、`go build ./...` 和只读 `gofmt -l .`，覆盖项目模型推荐的工程质量命令。
+工程测试在独立临时项目中启动真实 `genomed`，通过 Unix Socket 完成规划、确认、审批和后台执行，并限制可写文件和命令工作目录。测试直接复用服务生产装配，归档服务实际使用的 WorkStore；宿主会独立复验，不能只根据 Agent 的回答判断通过。Go 场景还会实际运行 `go vet ./...`、`go build ./...` 和只读 `gofmt -l .`，覆盖项目模型推荐的工程质量命令。Python 留出场景只批准 `calculator.py` 和 pytest，原测试按完整文本比较。
+
+`python3 scripts/run_evaluation.py --suite real --release <版本> --repeat 2` 可建立重复时间序列。每轮使用 `evidence/r<N>/` 独立归档，日志带 `-r<N>`，结果记录场景和轮次；失败轮次的 Token、缓存和请求成本同样保留。该脚本不会安装 pytest，运行前需自行准备隔离环境并把它加入 PATH。调用方 PATH 保持优先，`/opt/homebrew/bin` 与 `/usr/local/bin` 仅作后备，避免 `python3 -m pytest` 落到没有 pytest 的另一套解释器。
 
 ## 3. 执行模块代码地图
 
@@ -182,7 +189,7 @@ MCP Server 在 `config.extends.toml` 的 `[[mcp.servers]]` 中声明。`src/tool
 - 上下文裁剪后仍至少保留一条真实用户消息，assistant 工具调用与结果不拆组；
 - 旧工作库 `blocked_reason`、Evidence `payload_json` 迁移和 `plan_runtime` 持久化；旧展示文本不得反填为业务事实；
 - 结构化 test／artifact／media 验收的成功、失败、路径逃逸和外部命令上限；测试命令比较只读结构化载荷，覆盖退出码、JSON 等价形式、不同参数和无载荷反例；
-- 规划器与一次 JSON 修复必须给出 test 的 program／args 及其他验收必填字段；
+- 规划器与一次 JSON 修复必须给出 test 的 program／args 及其他验收必填字段；切片执行提示与失败反馈必须要求在当前工作单按精确参数运行，并保持为最后一次项目测试；
 - 真实模型端到端复验；
 - `cargo test`、`go test ./...`、npm `test` / `test:unit` / `test:integration`、`python -m pytest` / `pytest` 的命令白名单与 Evidence 分类必须共用 `src/tool/test_command.rs` 的判定，新增测试接缝时同步验证可执行性和证据有效性。工作区内 Python `.py` 脚本只作为经审批的工程入口，最长运行 300 秒，不得加入该测试判定；新增此类入口时必须覆盖真实执行、缺失文件、绝对路径、`..` 和 symlink 逃逸。
 

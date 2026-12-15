@@ -8,6 +8,7 @@ use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
 use reqwest::{StatusCode, header::RETRY_AFTER};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tracing::{debug, trace};
 
@@ -680,6 +681,7 @@ impl HttpProvider {
                 tools,
                 stream,
                 request_stream_usage,
+                self.config.logging.model_content,
                 &mut |event| {
                     if matches!(&event, StreamEvent::Text(_)) {
                         emitted = true;
@@ -781,6 +783,10 @@ fn log_preview(text: &str) -> String {
     )
 }
 
+fn log_fingerprint(text: &str) -> String {
+    format!("sha256:{}", hex::encode(Sha256::digest(text.as_bytes())))
+}
+
 // 这些参数分别属于连接、认证、协议和流式回调，合并只会增加无意义包装。
 #[allow(clippy::too_many_arguments)]
 async fn chat(
@@ -793,6 +799,7 @@ async fn chat(
     tools: &[ToolDefinition],
     stream: bool,
     request_stream_usage: bool,
+    log_model_content: bool,
     on_event: &mut dyn FnMut(StreamEvent),
 ) -> Result<AssistantMessage, ModelError> {
     on_event(StreamEvent::ModelStarted);
@@ -817,14 +824,27 @@ async fn chat(
     debug!(?tool_names, stream, "本次模型请求配置");
     let request_messages = serde_json::to_string(&request.messages)
         .unwrap_or_else(|error| format!("无法序列化请求消息日志：{error}"));
-    debug!(
-        model,
-        max_tokens,
-        messages = %log_preview(&request_messages),
-        "模型请求消息全文"
-    );
-    if let Ok(tool_definitions) = serde_json::to_string(&request.tools) {
-        trace!(tools = %log_preview(&tool_definitions), "模型请求工具定义");
+    if log_model_content {
+        debug!(
+            model,
+            max_tokens,
+            messages = %log_preview(&request_messages),
+            "模型请求消息全文"
+        );
+        if let Ok(tool_definitions) = serde_json::to_string(&request.tools) {
+            trace!(tools = %log_preview(&tool_definitions), "模型请求工具定义");
+        }
+    } else {
+        debug!(
+            model,
+            max_tokens,
+            message_count = request.messages.len(),
+            message_chars = request_messages.chars().count(),
+            tool_count = request.tools.len(),
+            request_hash = %log_fingerprint(&request_messages),
+            "模型请求摘要（内容日志已关闭）"
+        );
+        trace!(tool_count = request.tools.len(), "模型请求工具定义摘要");
     }
 
     let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
@@ -864,7 +884,7 @@ async fn chat(
     }
 
     let (reply, usage) = if stream {
-        parse_stream(response, on_event, &url).await?
+        parse_stream(response, on_event, &url, log_model_content).await?
     } else {
         let response: ChatResponse = response.json().await.map_err(ModelError::Decode)?;
         let ChatResponse { choices, usage } = response;
@@ -875,11 +895,20 @@ async fn chat(
             .map_err(|error| ModelError::Protocol(error.to_string()))?
             .message;
 
-        debug!(
-            content = %log_preview(reply.content.as_deref().unwrap_or_default()),
-            tool_calls = %serde_json::to_string(&reply.tool_calls).unwrap_or_default(),
-            "模型非流式返回全文"
-        );
+        if log_model_content {
+            debug!(
+                content = %log_preview(reply.content.as_deref().unwrap_or_default()),
+                tool_calls = %serde_json::to_string(&reply.tool_calls).unwrap_or_default(),
+                "模型非流式返回全文"
+            );
+        } else {
+            debug!(
+                content_chars = reply.content.as_deref().unwrap_or_default().chars().count(),
+                tool_call_count = reply.tool_calls.as_deref().unwrap_or_default().len(),
+                content_hash = %log_fingerprint(reply.content.as_deref().unwrap_or_default()),
+                "模型非流式返回摘要（内容日志已关闭）"
+            );
+        }
         validate_reply(&reply)?;
         if let Some(content) = reply.content.as_deref() {
             on_event(StreamEvent::Text(content.to_owned()));
@@ -938,6 +967,7 @@ async fn parse_stream(
     response: reqwest::Response,
     on_event: &mut dyn FnMut(StreamEvent),
     url: &str,
+    log_model_content: bool,
 ) -> Result<(AssistantMessage, Option<TokenUsage>), ModelError> {
     let mut stream = response.bytes_stream();
     let mut buffer = Vec::new();
@@ -964,6 +994,7 @@ async fn parse_stream(
                 &mut builders,
                 &mut usage,
                 &mut finish_reason,
+                log_model_content,
                 on_event,
             )? {
                 done = true;
@@ -984,6 +1015,7 @@ async fn parse_stream(
             &mut builders,
             &mut usage,
             &mut finish_reason,
+            log_model_content,
             on_event,
         )?;
     }
@@ -1016,17 +1048,28 @@ async fn parse_stream(
         content,
         tool_calls,
     };
-    let reasoning_log = if reasoning_content.is_empty() {
-        "(服务商未返回推理字段)".to_owned()
+    if log_model_content {
+        let reasoning_log = if reasoning_content.is_empty() {
+            "(服务商未返回推理字段)".to_owned()
+        } else {
+            log_preview(&reasoning_content)
+        };
+        debug!(
+            content = %log_preview(reply.content.as_deref().unwrap_or_default()),
+            reasoning_content = %reasoning_log,
+            tool_calls = %serde_json::to_string(&reply.tool_calls).unwrap_or_default(),
+            "模型流式返回全文"
+        );
     } else {
-        log_preview(&reasoning_content)
-    };
-    debug!(
-        content = %log_preview(reply.content.as_deref().unwrap_or_default()),
-        reasoning_content = %reasoning_log,
-        tool_calls = %serde_json::to_string(&reply.tool_calls).unwrap_or_default(),
-        "模型流式返回全文"
-    );
+        debug!(
+            content_chars = reply.content.as_deref().unwrap_or_default().chars().count(),
+            reasoning_chars = reasoning_content.chars().count(),
+            tool_call_count = reply.tool_calls.as_deref().unwrap_or_default().len(),
+            content_hash = %log_fingerprint(reply.content.as_deref().unwrap_or_default()),
+            reasoning_hash = %log_fingerprint(&reasoning_content),
+            "模型流式返回摘要（内容日志已关闭）"
+        );
+    }
     validate_reply(&reply)?;
     Ok((reply, usage))
 }
@@ -1050,6 +1093,8 @@ fn validate_stream_termination(done: bool, finish_reason: Option<&str>) -> Resul
 }
 
 /// 处理一行 SSE；网络 chunk 可以出现在任意字节位置，因此先按行重组。
+// 解析器显式接收各项可变状态，避免为内部热路径增加包装和间接状态所有权。
+#[allow(clippy::too_many_arguments)]
 fn process_sse_line(
     bytes: &[u8],
     content: &mut String,
@@ -1057,6 +1102,7 @@ fn process_sse_line(
     builders: &mut BTreeMap<usize, ToolCallBuilder>,
     usage: &mut Option<TokenUsage>,
     finish_reason: &mut Option<String>,
+    log_model_content: bool,
     on_event: &mut dyn FnMut(StreamEvent),
 ) -> Result<bool, ModelError> {
     let line = std::str::from_utf8(bytes)
@@ -1100,7 +1146,9 @@ fn process_sse_line(
         if let Some(reasoning) = choice.delta.reasoning_content
             && !reasoning.is_empty()
         {
-            trace!(fragment = %log_preview(&reasoning), "模型思考增量");
+            if log_model_content {
+                trace!(fragment = %log_preview(&reasoning), "模型思考增量");
+            }
             reasoning_content.push_str(&reasoning);
         }
 
@@ -1333,6 +1381,7 @@ mod tests {
             &mut builders,
             &mut usage,
             &mut finish_reason,
+            false,
             &mut |_| {},
         )?;
         assert_eq!(content, "正式答案");
@@ -1429,6 +1478,7 @@ mod tests {
             lanes: Default::default(),
             models: Default::default(),
             routing: Default::default(),
+            logging: Default::default(),
         };
         let mut provider =
             HttpProvider::new(reqwest::Client::new(), config).with_retry_policy(RetryPolicy {
@@ -1518,6 +1568,7 @@ mod tests {
             lanes: Default::default(),
             models: Default::default(),
             routing: Default::default(),
+            logging: Default::default(),
         };
         let mut provider = HttpProvider::new(reqwest::Client::new(), config);
         let mut streamed = String::new();
@@ -1614,6 +1665,7 @@ mod tests {
             lanes: Default::default(),
             models: Default::default(),
             routing: Default::default(),
+            logging: Default::default(),
         };
         let mut provider =
             HttpProvider::new(reqwest::Client::new(), config).with_retry_policy(RetryPolicy {

@@ -29,6 +29,7 @@ REAL = [
     ("rust-recovery", "real_vertical_slice", "real_failure_resumes_same_slice_after_restart"),
     ("node-repair", "real_vertical_slice", "real_node_slice_generates_npm_test_evidence"),
     ("go-repair", "real_vertical_slice", "real_go_slice_generates_go_test_evidence"),
+    ("python-holdout", "real_holdout", "repairs_a_python_project_without_prior_tuning"),
     ("context-long-history", "real_context_compiler", "real_long_history_uses_compact_references_without_losing_markers"),
     ("model-routing", "real_model_routing", "real_named_profile_routes_all_roles_and_preserves_usage"),
 ]
@@ -136,9 +137,10 @@ def render_summary(data: dict) -> str:
         f"- 版本：{data['release']}",
         f"- 源码：{data['source_revision']}",
         f"- 时间：{data['started_at']}",
+        f"- 每场景轮数：{data['repeat']}",
         "",
-        "| 场景 | 结果 | 墙钟秒 | 请求 | 总 Token | 重试 | 失败请求 | 缓存覆盖 | 通过工作单 |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "| 场景 | 轮次 | 结果 | 墙钟秒 | 请求 | 总 Token | 重试 | 失败请求 | 缓存覆盖 | 通过工作单 |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for result in data["results"]:
         metrics = result.get("metrics", {})
@@ -149,7 +151,7 @@ def render_summary(data: dict) -> str:
         failures = "缺失" if missing else metrics.get("failed_requests", "—")
         cache = "缺失" if missing else metrics.get("cache_observed_requests", "—")
         lines.append(
-            f"| {result['id']} | {'通过' if result['passed'] else '失败'} "
+            f"| {result['scenario']} | {result['iteration']} | {'通过' if result['passed'] else '失败'} "
             f"| {result['wall_ms'] / 1000:.2f} | {requests} "
             f"| {tokens} | {retries} | {failures} | {cache} "
             f"| {metrics.get('accepted_work_items', '—')} |"
@@ -165,9 +167,12 @@ def render_summary(data: dict) -> str:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--suite", choices=["offline", "real", "all"], default="offline")
-    parser.add_argument("--release", default="v0.4.9")
+    parser.add_argument("--release", default="v0.8.0")
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--repeat", type=int, default=1, help="每个场景独立重复运行的轮数，必须大于等于 1")
     args = parser.parse_args()
+    if args.repeat < 1:
+        parser.error("--repeat 必须大于等于 1")
     timestamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     output = args.output or ROOT / ".agent" / "evaluation" / f"{args.release}-{timestamp}"
     output = output.resolve()
@@ -175,15 +180,16 @@ def main() -> int:
     (output / "evidence").mkdir(exist_ok=True)
 
     env = os.environ.copy()
-    env["PATH"] = f"/opt/homebrew/bin:/usr/local/bin:{env.get('PATH', '')}"
+    # 尊重调用方显式准备的测试环境（如隔离 pytest venv），系统路径仅作后备。
+    env["PATH"] = f"{env.get('PATH', '')}:/opt/homebrew/bin:/usr/local/bin"
     os.environ["PATH"] = env["PATH"]
-    env["GENOME_EVAL_DIR"] = str(output / "evidence")
     # 使用短的独立路径：长输出目录叠加 Socket 后缀会超过 macOS SUN_LEN。
     env["TMPDIR"] = str(ROOT / ".agent" / "t" / f"{timestamp}-{os.getpid()}")
     Path(env["TMPDIR"]).mkdir(parents=True, exist_ok=True)
     data = {
-        "schema_version": 1,
+        "schema_version": 2,
         "release": args.release,
+        "repeat": args.repeat,
         "source_revision": command_output(["git", "rev-parse", "HEAD"]),
         "worktree_dirty": bool(command_output(["git", "status", "--porcelain"])),
         "started_at": timestamp,
@@ -194,18 +200,26 @@ def main() -> int:
         "results": [],
     }
 
-    if args.suite in {"offline", "all"}:
-        for name, command in OFFLINE:
-            data["results"].append(run_command(f"offline-{name}", command, output, env))
-    if args.suite in {"real", "all"}:
-        for name, target, test in REAL:
-            command = [
-                "cargo", "test", "--locked", "--test", target, test,
-                "--", "--ignored", "--nocapture", "--test-threads=1",
-            ]
-            result = run_command(f"real-{name}", command, output, env)
-            result["metrics"] = database_metrics(output / "evidence" / test / "work.db")
-            data["results"].append(result)
+    for iteration in range(1, args.repeat + 1):
+        round_evidence = output / "evidence" / f"r{iteration}"
+        round_evidence.mkdir(parents=True, exist_ok=True)
+        round_env = env.copy()
+        round_env["GENOME_EVAL_DIR"] = str(round_evidence)
+        if args.suite in {"offline", "all"}:
+            for name, command in OFFLINE:
+                result = run_command(f"offline-{name}-r{iteration}", command, output, round_env)
+                result.update({"scenario": name, "iteration": iteration})
+                data["results"].append(result)
+        if args.suite in {"real", "all"}:
+            for name, target, test in REAL:
+                command = [
+                    "cargo", "test", "--locked", "--test", target, test,
+                    "--", "--ignored", "--nocapture", "--test-threads=1",
+                ]
+                result = run_command(f"real-{name}-r{iteration}", command, output, round_env)
+                result.update({"scenario": name, "iteration": iteration})
+                result["metrics"] = database_metrics(round_evidence / test / "work.db")
+                data["results"].append(result)
 
     data["all_passed"] = all(result["passed"] for result in data["results"])
     (output / "results.json").write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n")

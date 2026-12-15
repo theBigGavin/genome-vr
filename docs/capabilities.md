@@ -10,7 +10,7 @@ genome doctor
 genome report efficiency
 ```
 
-`config show` 显示三层合并后的模型、限额、压缩开关、垂直切片、工作区、Skill、MCP、命名 profiles 和角色绑定，不显示 API Key。安装版编辑本地 `config/config.extends.toml`；源码版使用仓库根目录的 `config.extends.toml`。固定加载顺序仍是 base → advance → extends。
+`config show` 显示三层合并后的模型、限额、压缩开关、模型内容日志开关、垂直切片、工作区、Skill、MCP、命名 profiles 和角色绑定，不显示 API Key。安装版编辑本地 `config/config.extends.toml`；源码版使用仓库根目录的 `config.extends.toml`。固定加载顺序仍是 base → advance → extends。
 
 ## 2. 能力控制表
 
@@ -19,6 +19,7 @@ genome report efficiency
 | 默认模型 | `[model]` 的 `base_url`、`model`、`api_key` | 使用 base 的非秘密默认值，密钥来自本地扩展 | 修改 `model`，或运行 `genome config` |
 | 命名模型 | `[models.<name>]` | 不声明则没有额外 profile | 添加 profile；省略字段继承默认模型 |
 | 角色路由 | `[routing]` 的 `main`、`planning`、`worker`、`verifier` | 未绑定角色都使用默认模型 | 显式绑定或删除对应字段；未知 profile 启动即拒绝 |
+| 模型内容日志 | `logging.model_content` | `false`，只记录消息数量、字符量、工具数和 SHA-256 摘要 | 仅在明确接受敏感内容风险时设为 `true`；日志级别仍由 `RUST_LOG` 控制 |
 | 垂直切片 | `orchestration.vertical_slicing` | `true`，先规划端到端切片 | 设为 `false` 时使用单 Lane 直接执行路径 |
 | 上下文预算 | `model.max_context_chars` | `24000` 字符软预算 | 调大保留更多近期历史；不是精确 Token 硬上限 |
 | 旧工具结果压缩 | `model.compact_tool_results` | `true`，超预算后保留引用、哈希和首尾摘录 | 设为 `false` 则只裁剪旧单元，不生成压缩引用 |

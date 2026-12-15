@@ -35,7 +35,7 @@ api_key = "replace-with-your-api-key"
 
 如需更换 OpenAI 兼容服务，可在同一节覆盖 `base_url` 和 `model`。缺少模型字段时，错误信息会指向 `config.extends.toml`。`api_key` 不实现 `Debug` 输出，避免被意外打印。
 
-安装版可执行 `genome config` 打开交互向导。向导支持默认服务、OpenAI 和自定义 OpenAI 兼容服务，依次配置地址、模型、API Key、`max_tokens`、`max_steps`、`max_tool_calls` 和 `max_context_chars`，展示脱敏摘要后原子保存，并可立即检查模型连通性。`genome config edit` 保留现有值，留空 API Key 表示不修改；编辑前会在 `backups/` 创建备份。
+安装版可执行 `genome config` 打开交互向导。向导支持默认服务、OpenAI 和自定义 OpenAI 兼容服务，依次配置地址、模型、API Key、`max_tokens`、`max_steps`、`max_tool_calls`、`max_context_chars` 和模型内容日志开关，展示脱敏摘要后原子保存，并可立即检查模型连通性。`genome config edit` 保留现有值，留空 API Key 表示不修改；编辑前会在 `backups/` 创建备份。
 
 `genome config show` 查看三层合并后的生效值和配置路径，但隐藏 API Key 与 MCP 密钥。非交互环境可执行 `genome config init`，它读取 base 的模型默认值、写入本地扩展并设置 `0600` 权限；已有本地扩展时拒绝覆盖。`--base-url`、`--model` 和 `--api-key` 可用于显式配置，密钥也可通过 `GENOME_API_KEY` 提供。
 
@@ -64,6 +64,17 @@ paths = ["skills"]
 
 入库配置只包含非秘密端点和模型名，不包含 `api_key`。这些值都可以由本地扩展覆盖，限额必须大于零。`model.max_context_chars` 是单次请求的软字符预算，默认 24000；超限后由 Context Compiler 压缩旧工具结果，但不保证精确 Token 数。`model.compact_tool_results` 默认 `true`；设为 `false` 时仍保留预算和工具配对，但不生成压缩引用。`model.request_timeout_ms` 是单次 HTTP 请求超时，默认 180000ms；它不会改变整体模型步骤和重试上限，配置向导会显示并允许调整这些值。
 
+### 模型内容日志
+
+```toml
+[logging]
+model_content = false
+```
+
+`logging.model_content` 默认 `false`。关闭时，模型日志只记录请求与回答的消息数、字符量、工具数、推理长度和 SHA-256 指纹，不写入提示词全文、工具定义全文、回答全文或推理增量。显式设为 `true` 后，相应 DEBUG 日志才会记录这些内容；其中可能包含源码、密钥或其他敏感信息，应只在明确接受风险并完成日志保护后开启。
+
+该开关与 `RUST_LOG` 是两个独立维度：前者决定内容是否进入日志，后者决定哪些级别的日志实际输出。`genome config` / `genome config edit` 会展示并允许修改此开关，`genome config show` 显示生效值。关闭内容日志不会删除 Session 对话、WorkStore 任务事实或既有日志，也不是匿名化机制。
+
 ### 命名模型与角色路由
 
 可在任意层声明命名 profile，并在本地扩展中绑定执行角色：
@@ -87,7 +98,7 @@ worker = "fast"
 verifier = "strong"
 ```
 
-profile 省略的字段继承默认模型，包括端点、密钥、代理和限额。`main` 覆盖路由、讨论、确认与直接回答，`planning` 覆盖结构化规划，`worker` 覆盖 Lane，`verifier` 覆盖结果复核；省略角色则使用默认模型。相同 profile 在多个角色间复用客户端。未定义 profile、空模型／密钥／地址或零值限额会在启动时拒绝，不静默降级。模型编辑只替换本地 `model` 和 `proxy` 表，保留 profiles、routing 及其他扩展。
+profile 省略的字段继承默认模型，包括端点、密钥、代理和限额。`main` 覆盖路由、讨论、确认与直接回答，`planning` 覆盖结构化规划，`worker` 覆盖 Lane，`verifier` 覆盖结果复核；省略角色则使用默认模型。相同 profile 在多个角色间复用客户端。未定义 profile、空模型／密钥／地址或零值限额会在启动时拒绝，不静默降级。模型编辑只替换本地 `model`、`proxy` 和 `logging` 表，保留 profiles、routing 及其他扩展。
 
 ## 5. 高级编排层
 

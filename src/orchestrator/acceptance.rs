@@ -54,7 +54,9 @@ pub(super) fn structured_acceptance_failure(
                         "当前工作单存在匹配的真实测试成功证据".to_owned()
                     } else {
                         format!(
-                            "缺少当前工作单的真实测试成功证据：{program} {}",
+                            "缺少当前工作单的真实测试成功证据：{program} {}；\
+                             请在最后修改后以完全一致的 program/args 成功运行，并确保它是当前工作单最后一次项目测试；\
+                             历史工作单、不同参数、test_stale 或失败结果均无效",
                             args.join(" ")
                         )
                     },

@@ -11,7 +11,7 @@ pub(super) enum RouteAction {
     New,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 pub(super) struct RouteDecision {
     pub(super) action: RouteAction,
     pub(super) lane_id: Option<String>,
@@ -151,7 +151,31 @@ impl<P: ModelProvider> Orchestrator<P> {
             })
             .await?;
         let content = reply.content.context("确认意图分析没有返回文本")?;
-        let decision = parse_confirmation_decision(&content)?;
+        let decision = match parse_confirmation_decision(&content) {
+            Ok(decision) => decision,
+            Err(first_error) => {
+                warn!(error = %format!("{first_error:#}"), proposal_id = %proposal.id, "确认意图协议无效，进行一次紧凑 JSON 修复");
+                messages.push(Message::text("assistant", content));
+                messages.push(Message::text(
+                    "user",
+                    format!(
+                        "上次确认意图输出未通过解析，实际错误：{first_error:#}。只修复该错误，\
+                         只返回一个完整、紧凑的确认意图 JSON，不要 Markdown、解释或代码块。\
+                         无法确定时必须返回 unclear，不得猜测为 confirm。"
+                    ),
+                ));
+                let repaired = self
+                    .provider_for(ModelRole::Main)
+                    .complete_streaming(&messages, &[], &mut |event| {
+                        if !matches!(&event, StreamEvent::Text(_) | StreamEvent::Finished) {
+                            on_event(event);
+                        }
+                    })
+                    .await?;
+                let repaired = repaired.content.context("确认意图修复没有返回文本")?;
+                parse_confirmation_decision(&repaired).context("确认意图修复后仍不是有效 JSON")?
+            }
+        };
         debug!(proposal_id = %proposal.id, decision = ?decision, "用户确认意图分析完成");
         Ok(decision)
     }
@@ -503,7 +527,30 @@ impl<P: ModelProvider> Orchestrator<P> {
             })
             .await?;
         let content = reply.content.context("路由器没有返回文本")?;
-        let decision = parse_route(&content)?;
+        let decision = match parse_route(&content) {
+            Ok(decision) => decision,
+            Err(first_error) => {
+                warn!(error = %format!("{first_error:#}"), "路由协议无效，进行一次紧凑 JSON 修复");
+                messages.push(Message::text("assistant", content));
+                messages.push(Message::text(
+                    "user",
+                    format!(
+                        "上次路由输出未通过解析，实际错误：{first_error:#}。只修复该错误，\
+                         只返回一个完整、紧凑的路由 JSON，不要 Markdown、解释或代码块。"
+                    ),
+                ));
+                let repaired = self
+                    .provider_for(ModelRole::Main)
+                    .complete_streaming(&messages, &[], &mut |event| {
+                        if !matches!(&event, StreamEvent::Text(_) | StreamEvent::Finished) {
+                            on_event(event);
+                        }
+                    })
+                    .await?;
+                let repaired = repaired.content.context("路由修复没有返回文本")?;
+                parse_route(&repaired).context("路由修复后仍不是有效 JSON")?
+            }
+        };
 
         debug!(
             action = ?decision.action,

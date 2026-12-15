@@ -67,6 +67,9 @@ pub struct Config {
 
     #[serde(default)]
     pub routing: crate::model_routing::ModelRoutingConfig,
+
+    #[serde(default)]
+    pub logging: LoggingConfig,
 }
 
 #[derive(Clone, Deserialize)]
@@ -85,6 +88,13 @@ impl Default for OrchestrationConfig {
 
 const fn default_vertical_slicing() -> bool {
     true
+}
+
+/// 模型内容日志默认关闭；日志级别与内容开关共同生效。
+#[derive(Clone, Default, Deserialize)]
+pub struct LoggingConfig {
+    #[serde(default)]
+    pub model_content: bool,
 }
 
 #[derive(Clone, Deserialize)]
@@ -165,6 +175,8 @@ struct RawConfig {
     models: BTreeMap<String, crate::model_routing::NamedModelConfig>,
     #[serde(default)]
     routing: crate::model_routing::ModelRoutingConfig,
+    #[serde(default)]
+    logging: LoggingConfig,
     #[serde(default)]
     model: Option<ModelField>,
 }
@@ -497,6 +509,7 @@ impl Config {
             lanes: raw.lanes,
             models: raw.models,
             routing: raw.routing,
+            logging: raw.logging,
         };
 
         if config.workspace.scan_timeout_ms == 0 {
@@ -614,6 +627,7 @@ model = "test"
         assert_eq!(defaults.max_tool_calls, 32);
         assert_eq!(defaults.max_context_chars, 24_000);
         assert!(defaults.compact_tool_results);
+        assert!(!defaults.logging.model_content);
         assert_eq!(defaults.request_timeout_ms, 180_000);
         assert!(defaults.tools.builtin.contains(&"read_file".to_owned()));
         assert!(defaults.tools.builtin.contains(&"search_text".to_owned()));
@@ -630,6 +644,9 @@ max_tool_calls = 64
 max_context_chars = 32000
 compact_tool_results = false
 request_timeout_ms = 240000
+
+[logging]
+model_content = true
 "#,
         )
         .unwrap();
@@ -639,6 +656,7 @@ request_timeout_ms = 240000
         assert_eq!(custom.max_tool_calls, 64);
         assert_eq!(custom.max_context_chars, 32_000);
         assert!(!custom.compact_tool_results);
+        assert!(custom.logging.model_content);
         assert_eq!(custom.request_timeout_ms, 240_000);
     }
 

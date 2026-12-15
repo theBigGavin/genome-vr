@@ -269,9 +269,12 @@ impl RealDaemon {
                 self.root.join(&self.allowed_write).display()
             );
             let write_allowed = detail.starts_with(&file);
-            let command_allowed = self.allowed_programs.iter().any(|program| {
-                detail.starts_with(&format!("模型请求执行命令：{program} "))
-                    && detail.contains(&format!("工作目录：{}", self.root.display()))
+            let command_allowed = parse_command_detail(detail).is_some_and(|(program, args)| {
+                detail.contains(&format!("工作目录：{}", self.root.display()))
+                    && self
+                        .allowed_programs
+                        .iter()
+                        .any(|rule| command_rule_matches(rule, &program, &args))
             });
             let runbook_allowed = self.runbook_allowed(detail);
             let _ = daemon_request(
@@ -313,9 +316,29 @@ impl RealDaemon {
                     && self
                         .allowed_programs
                         .iter()
-                        .any(|program| program == &step.program)
+                        .any(|rule| command_rule_matches(rule, &step.program, &step.args))
             })
     }
+}
+
+fn parse_command_detail(detail: &str) -> Option<(String, Vec<String>)> {
+    let command = detail.lines().next()?.strip_prefix("模型请求执行命令：")?;
+    let (program, args) = command.split_once(' ')?;
+    let args = serde_json::from_str(args).ok()?;
+    Some((program.to_owned(), args))
+}
+
+pub(crate) fn command_rule_matches(rule: &str, program: &str, args: &[String]) -> bool {
+    let mut expected = rule.split_whitespace();
+    if expected.next() != Some(program) {
+        return false;
+    }
+    let expected = expected.collect::<Vec<_>>();
+    args.len() >= expected.len()
+        && args
+            .iter()
+            .zip(expected)
+            .all(|(actual, expected)| actual == expected)
 }
 
 impl Drop for RealDaemon {

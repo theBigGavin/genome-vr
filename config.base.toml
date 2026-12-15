@@ -12,6 +12,10 @@ compact_tool_results = true
 # 单次 HTTP 请求超时；整体模型步骤仍受有界重试上限约束。
 request_timeout_ms = 180000
 
+[logging]
+# 默认仅记录摘要；true 仍需 DEBUG/TRACE 级别，且可能包含敏感内容。
+model_content = false
+
 [tools]
 builtin = [
     "read_file",

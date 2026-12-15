@@ -205,6 +205,9 @@ impl SliceContract {
         format!(
             "当前垂直切片：{}\n切片价值：{}\n执行内容：\n{}\n验收条件：{}\n测试接缝：{}\n\
              结构化执行合同：{}\n\
+             若 acceptance 包含 test，必须在当前工作单的最后修改之后，以完全一致的 program/args 成功运行它，\
+             并将它保持为当前工作单的最后一次项目测试；其他测试必须排在它之前，恢复或补充读取后仍需重跑。\
+             历史工作单、不同参数或 test_stale 均不能验收。\n\
              该切片必须独立实现、验证和审查；不要把它退化为只完成某个技术层。\n原始目标：{}",
             self.title,
             self.value,
@@ -519,11 +522,11 @@ mod tests {
             ```"#,
         )?;
         assert_eq!(plan.slices().len(), 1);
-        assert!(
-            plan.slices()[0]
-                .execution_prompt("目标")
-                .contains("垂直切片")
-        );
+        let prompt = plan.slices()[0].execution_prompt("目标");
+        assert!(prompt.contains("垂直切片"));
+        assert!(prompt.contains("完全一致的 program/args"));
+        assert!(prompt.contains("最后一次项目测试"));
+        assert!(prompt.contains("test_stale"));
         Ok(())
     }
 
