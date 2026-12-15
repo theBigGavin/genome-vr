@@ -905,6 +905,7 @@ async fn loopback_read_gateway_enforces_auth_version_pagination_and_rate_limits(
     .await?;
     assert_eq!(evidence["items"].as_array().unwrap().len(), 1);
     assert_eq!(evidence["has_more"], true);
+    let first_evidence_id = evidence["items"][0]["id"].as_str().unwrap();
     let cursor = evidence["next_cursor"].as_str().unwrap();
     let (_, remaining_evidence) = gateway_get(
         &client,
@@ -914,7 +915,13 @@ async fn loopback_read_gateway_enforces_auth_version_pagination_and_rate_limits(
         Some("1"),
     )
     .await?;
-    assert_eq!(remaining_evidence["items"][0]["kind"], "test_success");
+    assert_ne!(remaining_evidence["items"][0]["id"], first_evidence_id);
+    let mut evidence_kinds = vec![
+        evidence["items"][0]["kind"].as_str().unwrap(),
+        remaining_evidence["items"][0]["kind"].as_str().unwrap(),
+    ];
+    evidence_kinds.sort_unstable();
+    assert_eq!(evidence_kinds, ["test_success", "tool_result"]);
     assert_eq!(remaining_evidence["has_more"], false);
     assert!(remaining_evidence["items"][0].get("payload_json").is_none());
 

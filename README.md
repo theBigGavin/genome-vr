@@ -91,7 +91,7 @@ cargo test --test real_model_routing -- --ignored --nocapture --test-threads=1
 
 # Python 留出场景还需要 PATH 中可用的 pytest。
 # 全量时间序列按场景独立归档每轮 WorkStore 与日志：
-python3 scripts/run_evaluation.py --suite real --release v0.10.0 --repeat 2
+python3 scripts/run_evaluation.py --suite real --release v0.10.1 --repeat 2
 ```
 
 测试约定与新增能力的方法见[开发指南](docs/development.md)。GitHub Actions 会在 push 和 pull request 时自动执行同一套默认质量门禁，真实模型测试不在 CI 中运行。

@@ -70,4 +70,4 @@ python3 scripts/run_evaluation.py \
 - [v0.7.0 模型路由与能力面板](evaluations/v0.7.0.md)：命名模型、四角色路由、配置可见性和八项真实验收。
 - [v0.8.0 核心稳定、隐私与双轮评测](evaluations/v0.8.0.md)：模型内容日志、有界协议修复、Python 留出、三轮候选失败证据和最终九场景双轮结果。
 - [v0.9.0 loopback 只读节点接口](evaluations/v0.9.0.md)：认证、版本协商、稳定游标、限流、访问层集成证据和九场景双轮回归。
-- [v0.10.0 原生 iOS 与 STCP 验证](evaluations/v0.10.0.md)：SwiftUI、Keychain、GoMobile、独立 frps 认证、真实宿主 STCP 链路和手机验收边界。
+- [v0.10.1 原生 iOS 与 STCP 验证](evaluations/v0.10.1.md)：SwiftUI、Keychain、GoMobile、独立 frps 认证、真实宿主 STCP 链路、稳定分页修正和手机验收边界。

@@ -768,6 +768,53 @@ mod tests {
     }
 
     #[test]
+    fn evidence_pages_use_id_as_same_timestamp_tiebreaker() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = WorkStore::open(&directory.path().join("work.db"))?;
+        let lane = store.create_lane("测试同时间戳 Evidence 分页")?;
+        let item = store.create_work_item(&lane.id, "test", Value::Null)?;
+        store.add_evidence(
+            &item.id,
+            "tool_result",
+            "lane://test/0",
+            "sha256:0",
+            "第一条",
+        )?;
+        store.add_evidence(
+            &item.id,
+            "test_success",
+            "test://cargo",
+            "sha256:1",
+            "第二条",
+        )?;
+        let timestamp = Utc::now().to_rfc3339();
+        store.connection.execute(
+            "UPDATE evidence SET created_at = ?1 WHERE work_item_id = ?2",
+            params![timestamp, item.id],
+        )?;
+        let mut expected = store.evidence_for_work_item(&item.id)?;
+        expected.sort_by(|left, right| left.id.cmp(&right.id));
+
+        let first = store.evidence_for_work_item_page(&item.id, None, 1)?;
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].id, expected[0].id);
+        let second = store.evidence_for_work_item_page(
+            &item.id,
+            Some((first[0].created_at, first[0].id.clone())),
+            1,
+        )?;
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].id, expected[1].id);
+        let remaining = store.evidence_for_work_item_page(
+            &item.id,
+            Some((second[0].created_at, second[0].id.clone())),
+            1,
+        )?;
+        assert!(remaining.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn expired_worker_lease_returns_work_to_ready() -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
         let mut store = WorkStore::open(&directory.path().join("work.db"))?;
