@@ -123,9 +123,9 @@ jobs:
           distribution: temurin
           java-version: "21"
 
-      - name: Configure Android SDK
-        uses: android-actions/setup-android@v3
-
       - name: Run shared JVM core tests
         working-directory: apps/genome-android
+        env:
+          ANDROID_HOME: /usr/local/lib/android/sdk
+          ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
         run: ./gradlew :core:test --no-daemon
