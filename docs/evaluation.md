@@ -20,7 +20,7 @@ Genome 采用“快速离线内环 + 真实模型诊断外环”的双速评测�
 | `model-routing` | 模型路由 | 四个角色绑定同一真实模型的命名 profile，读取项目并运行 Cargo 测试 | 账本只有目标 profile 且有 Token，真实项目名正确，宿主独立复验通过 |
 | 默认完整测试 | 离线内环 | 运行库、二进制、生命周期、MCP、文档和发布检查 | 全部通过；真实模型测试仍显式忽略 |
 
-真实任务使用项目已有 `tests/model_provider_compat.rs` 与 `tests/real_vertical_slice.rs`。四个工程场景启动隔离的真实 `genomed`，通过 Unix Socket 走完规划、确认、审批和后台执行，并归档 daemon 实际使用的 WorkStore；审批器只接受夹具根目录内的预期文件和命令。模型选择 Runbook 时，还会解析并校验完整清单，只批准步骤程序均属于该场景白名单且未声明网络的请求，夹具额外的 git 等步骤仍拒绝。它们不是任意命令放行，也不会访问用户真实服务。
+真实任务使用项目已有 `tests/model_provider_compat.rs`、`tests/real_vertical_slice.rs`、`tests/real_context_compiler.rs` 与 `tests/real_model_routing.rs`。四个工程场景启动隔离的真实 `genomed`，通过 Unix Socket 走完规划、确认、审批和后台执行，并归档 daemon 实际使用的 WorkStore；审批器只接受夹具根目录内的预期文件和命令。模型选择 Runbook 时，还会解析并校验完整清单，只批准步骤程序均属于该场景白名单且未声明网络的请求，夹具额外的 git 等步骤仍拒绝。它们不是任意命令放行，也不会访问用户真实服务。
 
 ## 3. 指标与判读
 

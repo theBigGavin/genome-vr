@@ -5,6 +5,7 @@ use std::{fs, path::Path};
 const REQUIRED_DOCUMENTS: &[&str] = &[
     "README.md",
     "AGENTS.md",
+    "docs/genome-design.md",
     "docs/architecture.md",
     "docs/configuration.md",
     "docs/capabilities.md",
@@ -33,6 +34,28 @@ fn required_design_documents_and_readme_links_exist() {
             "README 链接指向不存在的文档：docs/{target}"
         );
     }
+}
+
+#[test]
+fn overall_design_baseline_separates_current_target_and_deferred() {
+    let design = fs::read_to_string("docs/genome-design.md").expect("缺少总体设计基线");
+    for expected in [
+        "**当前**",
+        "**目标**",
+        "**暂缓**",
+        "统一概念模型",
+        "防止继续拼凑的工程门禁",
+        "M0：设计一致性",
+        "手机 App",
+        "frps",
+    ] {
+        assert!(design.contains(expected), "总体设计缺少：{expected}");
+    }
+    let readme = fs::read_to_string("README.md").expect("无法读取 README");
+    assert!(readme.contains("](docs/genome-design.md)"));
+    let architecture = fs::read_to_string("docs/architecture.md").expect("无法读取架构");
+    assert!(!architecture.contains("确认后，规划器"));
+    assert!(!readme.contains("模型规划协议失败会降级为单个完整切片"));
 }
 
 #[test]

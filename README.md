@@ -90,6 +90,7 @@ cargo test --test real_context_compiler -- --ignored --nocapture --test-threads=
 
 ## 设计文档
 
+- [Genome 总体设计基线](docs/genome-design.md)：产品、概念、目标架构、数据、资源、安全、运维和阶段退出门禁。
 - [Genome 工程守则](AGENTS.md)：修改本项目的智能体必须遵守的一页式工程约束。
 - [架构总览](docs/architecture.md)：控制面、执行面、数据权属、模块边界和并发模型。
 - [应用场景：手机 App 内嵌 frpc 管理设备集群](docs/scenarios/app-cluster.md)：frps／STCP 组网、定向派单、远程审批、手机断连恢复和分阶段落地；当前仅为设计。
@@ -106,6 +107,6 @@ cargo test --test real_context_compiler -- --ignored --nocapture --test-threads=
 
 - 结构化测试成功证据目前支持 `cargo test`、`go test ./...`、`npm test` / `npm run test`（含 unit/integration 脚本）以及 `python -m pytest` / `pytest`，其他测试接缝仍需扩展；
 - 文件与媒体参数可由宿主结构化验收，但字幕、视觉语义和美观度仍需专门复核；DAG 全局预算不是 Token 预算；
-- 模型规划协议失败会降级为单个完整切片，避免阻塞交付，但不代表规划质量理想；
+- 模型 TaskPlan 无效时只允许一次带真实错误的修复，仍失败则明确失败；只有旧提案的一次性规划兼容路径允许单切片降级，不能把降级描述为普遍质量能力；
 - 当前是单宿主 SQLite 架构，不是分布式多机调度系统；
 - `config.extends.toml` 是本地明文配置，生产环境需要额外的密钥管理方式。
