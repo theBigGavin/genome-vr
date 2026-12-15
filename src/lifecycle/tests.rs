@@ -74,6 +74,41 @@ async fn config_init_and_doctor_validate_a_real_installation() -> anyhow::Result
     Ok(())
 }
 
+#[tokio::test]
+async fn offline_doctor_skips_gateway_network_probe_but_checks_local_state() -> anyhow::Result<()> {
+    let (_directory, paths) = installed_fixture()?;
+    config_init(
+        &paths,
+        ConfigInitOptions {
+            api_key: Some("test-secret".to_owned()),
+            base_url: Some("https://example.invalid/v1".to_owned()),
+            model: Some("test-model".to_owned()),
+        },
+    )?;
+    let mut local = fs::read_to_string(paths.local_config())?;
+    local.push_str(
+        "\n[gateway]\nenabled = true\nbind = \"127.0.0.1:18080\"\nauth_token = \"offline-doctor-token\"\n",
+    );
+    fs::write(paths.local_config(), local)?;
+    let report = doctor::run(
+        &paths,
+        doctor::DoctorOptions {
+            offline: true,
+            ..Default::default()
+        },
+    )
+    .await?;
+    assert!(report.healthy, "{report:?}");
+    let gateway = report
+        .checks
+        .iter()
+        .find(|check| check.name == "gateway")
+        .unwrap();
+    assert_eq!(gateway.status, doctor::CheckStatus::Warn);
+    assert!(gateway.message.contains("离线模式"));
+    Ok(())
+}
+
 #[test]
 fn service_version_mismatch_requires_a_restart() {
     let outdated = DaemonResponse {

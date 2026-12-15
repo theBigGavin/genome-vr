@@ -695,6 +695,7 @@ async fn handle_lifecycle_command() -> anyhow::Result<bool> {
                     "--json" => options.json = true,
                     "--require-service" => options.require_service = true,
                     "--model" => options.check_model = true,
+                    "--offline" => options.offline = true,
                     flag => bail!("未知 doctor 参数：{flag}"),
                 }
             }

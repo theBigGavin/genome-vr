@@ -131,8 +131,16 @@ async fn start(paths: &AppPaths) -> anyhow::Result<()> {
             return Err(error);
         }
     }
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    status(paths).await
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        match status(paths).await {
+            Ok(()) => return Ok(()),
+            Err(error) if std::time::Instant::now() >= deadline => {
+                return Err(error).context("服务启动后 30 秒内未就绪");
+            }
+            Err(_) => tokio::time::sleep(std::time::Duration::from_millis(250)).await,
+        }
+    }
 }
 
 async fn stop(paths: &AppPaths) -> anyhow::Result<()> {

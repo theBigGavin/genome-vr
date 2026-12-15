@@ -501,6 +501,11 @@ async fn background_failure_is_reported_and_persisted() -> anyhow::Result<()> {
 #[test]
 fn update_rollback_and_failed_update_recovery_preserve_user_data() -> anyhow::Result<()> {
     let fixture = Fixture::new()?;
+    let mut local = fs::read_to_string(fixture.paths.local_config())?;
+    local.push_str(
+        "\n[gateway]\nenabled = true\nbind = \"127.0.0.1:18080\"\nauth_token = \"offline-update-token\"\n",
+    );
+    fs::write(fixture.paths.local_config(), local)?;
     let archive = release_package(&fixture, "v0.2.0", "good-marker", false)?;
     let checksums = archive.with_extension("sha256");
     let status = fixture
@@ -530,7 +535,10 @@ fn update_rollback_and_failed_update_recovery_preserve_user_data() -> anyhow::Re
     assert!(!status.success(), "损坏更新包不应通过验收");
     assert!(!fs::read_to_string(fixture.paths.base_config())?.contains("broken-marker"));
     assert!(fs::read_to_string(fixture.paths.local_config())?.contains("test-secret"));
-    let doctor = fixture.command().args(["doctor", "--json"]).output()?;
+    let doctor = fixture
+        .command()
+        .args(["doctor", "--json", "--offline"])
+        .output()?;
     assert!(doctor.status.success(), "{doctor:?}");
     Ok(())
 }

@@ -188,12 +188,12 @@ async fn install_archive(
             return Err(error).context("更新备份失败，未修改现有安装");
         }
     };
-    let mut result = match install_files(paths, &staging, &executable) {
-        Ok(()) => verify_install(paths, &executable),
-        Err(error) => Err(error),
-    };
+    let mut result = install_files(paths, &staging, &executable);
     if result.is_ok() && was_running {
         result = service::run(paths, ServiceAction::Start).await;
+    }
+    if result.is_ok() {
+        result = verify_install(paths, &executable, was_running).await;
     }
     if let Err(error) = result {
         let restore = restore_backup(paths, &backup, &executable);
@@ -280,9 +280,31 @@ fn install_files(paths: &AppPaths, staging: &Path, executable: &Path) -> anyhow:
     Ok(())
 }
 
-fn verify_install(paths: &AppPaths, executable: &Path) -> anyhow::Result<()> {
-    let output = Command::new(executable)
-        .args(["doctor", "--json"])
+async fn verify_install(paths: &AppPaths, executable: &Path, online: bool) -> anyhow::Result<()> {
+    if !online {
+        return verify_install_once(paths, executable, false);
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        match verify_install_once(paths, executable, true) {
+            Ok(()) => return Ok(()),
+            Err(error) if std::time::Instant::now() >= deadline => {
+                return Err(error).context("新二进制服务与网关在 30 秒内未通过验收");
+            }
+            Err(_) => tokio::time::sleep(Duration::from_millis(250)).await,
+        }
+    }
+}
+
+fn verify_install_once(paths: &AppPaths, executable: &Path, online: bool) -> anyhow::Result<()> {
+    let mut command = Command::new(executable);
+    command.args(["doctor", "--json"]);
+    if online {
+        command.arg("--require-service");
+    } else {
+        command.arg("--offline");
+    }
+    let output = command
         .env("GENOME_HOME", paths.root())
         .output()
         .context("无法执行新二进制的 doctor 验收")?;
@@ -316,10 +338,10 @@ async fn rollback(paths: &AppPaths) -> anyhow::Result<()> {
     }
     let executable = env::current_exe()?;
     restore_backup(paths, &latest, &executable)?;
-    verify_install(paths, &executable)?;
     if was_running {
         service::run(paths, ServiceAction::Start).await?;
     }
+    verify_install(paths, &executable, was_running).await?;
     println!("已从备份回滚：{}", latest.display());
     Ok(())
 }
@@ -351,4 +373,41 @@ fn restore_backup(paths: &AppPaths, backup: &Path, executable: &Path) -> anyhow:
         }
     }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn online_verification_retries_transient_doctor_failures() -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir()?;
+        let paths = AppPaths::with_root(directory.path().join("genome"));
+        let executable = directory.path().join("genome-vr");
+        let attempts = directory.path().join("attempts");
+        fs::write(
+            &executable,
+            format!(
+                r#"#!/bin/sh
+count=$(cat "{}" 2>/dev/null || echo 0)
+count=$((count + 1))
+echo "$count" > "{}"
+if [ "$count" -lt 3 ]; then
+  echo '{{"healthy":false,"checks":[]}}'
+  exit 1
+fi
+echo '{{"healthy":true,"checks":[]}}'
+"#,
+                attempts.display(),
+                attempts.display()
+            ),
+        )?;
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755))?;
+
+        verify_install(&paths, &executable, true).await?;
+        assert_eq!(fs::read_to_string(attempts)?.trim(), "3");
+        Ok(())
+    }
 }

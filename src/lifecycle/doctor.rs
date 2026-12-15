@@ -28,6 +28,7 @@ pub struct DoctorOptions {
     pub json: bool,
     pub require_service: bool,
     pub check_model: bool,
+    pub offline: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -113,7 +114,9 @@ pub async fn run(paths: &AppPaths, options: DoctorOptions) -> anyhow::Result<Doc
             if options.check_model {
                 check_model(&config, &mut report).await;
             }
-            if config.gateway.enabled {
+            if config.gateway.enabled && options.offline {
+                report.push("gateway", CheckStatus::Warn, "离线模式未执行网关网络检查");
+            } else if config.gateway.enabled {
                 check_gateway(&config, &mut report).await;
             }
         }
