@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "color": {
+    "accent": { "light": "#4F46E5", "dark": "#A5B4FC" },
+    "accentSoft": { "light": "#E9E7FD", "dark": "#302D55" },
+    "background": { "light": "#F5F5F7", "dark": "#000000" },
+    "surface": { "light": "#FFFFFF", "dark": "#1C1C1E" },
+    "surfaceSubtle": { "light": "#F0F0F4", "dark": "#2C2C2E" },
+    "text": { "light": "#1D1D1F", "dark": "#F5F5F7" },
+    "textSecondary": { "light": "#6E6E73", "dark": "#A1A1A6" },
+    "success": { "light": "#16A34A", "dark": "#4ADE80" },
+    "warning": { "light": "#D97706", "dark": "#FBBF24" },
+    "warningSoft": { "light": "#FFF3DF", "dark": "#3B2B12" },
+    "error": { "light": "#DC2626", "dark": "#F87171" }
+  },
+  "spacing": { "small": 8, "medium": 12, "row": 14, "screen": 16, "section": 18 },
+  "radius": { "metric": 12, "row": 14, "card": 18 },
+  "component": { "statusDot": 10, "connectionIcon": 42 },
+  "typography": {
+    "screenTitle": "native headline / bold",
+    "sectionTitle": "native title3 / semibold",
+    "body": "native body / regular",
+    "bodyEmphasis": "native body / medium",
+    "caption": "native caption / regular"
+  }
+}

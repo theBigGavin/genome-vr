@@ -167,7 +167,7 @@ def render_summary(data: dict) -> str:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--suite", choices=["offline", "real", "all"], default="offline")
-    parser.add_argument("--release", default="v0.10.3")
+    parser.add_argument("--release", default="v0.11.0")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--repeat", type=int, default=1, help="每个场景独立重复运行的轮数，必须大于等于 1")
     args = parser.parse_args()

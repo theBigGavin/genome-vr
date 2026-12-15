@@ -31,6 +31,8 @@ genome report efficiency
 | Evidence 与证据时效 | WorkStore 和宿主验收器 | 始终启用 | 不提供关闭开关；不能绕过当前工作单、真实结果或时序要求 |
 | loopback 只读网关 | `[gateway]` 的 `enabled`、`bind`、`auth_token` 与资源限额 | 默认关闭，不监听 TCP | 仅在 loopback 启用；必须配置独立 token；支持版本、游标分页、限流和 doctor，不支持写入 |
 | iOS 只读客户端 | `apps/genome-ios/` 原生项目；节点配置在 App 内，凭据在 Keychain | 已有源码、构建／链接和宿主 STCP 证据 | 不提供派单或审批；模拟器／真机 UI、锁屏和功耗仍待验收 |
+| Android 只读客户端 | `apps/genome-android/` 原生项目；凭据由 Android Keystore 加密 | 源码、独立 JVM 核心测试、GoMobile AAR；设备结果单独记录 | 不提供派单或审批；不借用车机、模拟器或 iOS 结果替代真机验收 |
+| 双端设计 token | `apps/design-tokens.json` 与双端 `DesignTokens` | 颜色、间距、圆角和组件尺寸同源 | 字体使用原生动态层级；一致不等于强迫导航控件相同 |
 | 代理 | `proxy.mode`、`proxy.url`、`proxy.no_proxy` | 默认跟随系统代理 | 可设为 `off` 或显式 `url`，并配置排除规则 |
 
 ## 3. 不应混淆的边界

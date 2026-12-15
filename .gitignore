@@ -11,3 +11,12 @@ experience/calculator/Cargo.lock
 *.backup
 .ios-build/
 /apps/genome-ios/Vendor/
+/apps/genome-android/.gradle/
+/apps/genome-android/.android-build/
+/apps/genome-android/.kotlin/
+/apps/genome-android/build/
+/apps/genome-android/app/build/
+/apps/genome-android/core/build/
+/apps/genome-android/local.properties
+/apps/genome-android/app/libs/*.aar
+/apps/genome-android/app/libs/FrpMobile-*.jar

@@ -110,3 +110,22 @@ jobs:
             apps/genome-ios/Genome/Persistence.swift \
             apps/genome-ios/Tests/CoreTests.swift
           .agent/ios-tests/core
+
+  android-core:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install JDK 21
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Configure Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Run shared JVM core tests
+        working-directory: apps/genome-android
+        run: ./gradlew :core:test --no-daemon

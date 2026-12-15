@@ -301,3 +301,11 @@ Go visitor 在 `apps/genome-ios/frp-mobile/` 运行 `go test -tags noweb ./...`�
 `python3 scripts/test_stcp_local.py` 创建任务自有的 frps、mini1 frpc 代理和宿主 Go visitor，通过真实 `/v1/status` 验收并清理进程。它使用测试 SSH 反向端口解决两端 loopback 的可达性，不把 SSH 或 Tailscale 当作 App 的组网方案。该脚本不包含真机 UI、后台或功耗验收。
 
 CI 的 `quality` 增加 Go visitor 测试，`ios-core` 在 macOS 上运行 Swift 核心测试。真实模拟器／真机预览仍需要匹配 Xcode 的 CoreSimulator 和已安装 runtime。
+
+## 18. Android 与双端设计验证
+
+Android 工程位于 `apps/genome-android/`，使用 Kotlin、Compose、OkHttp 和 GoMobile AAR。`:core` 是不依赖 Android 设备或 AAR 的 JVM 模块，运行 `./gradlew :core:test --no-daemon` 即可验证真实 HTTP、模型、分页、游标和配置校验。完整 APK 通过共享 `native-build.sh` 构建，使用 JDK 21、SDK 35 和 Build Tools 35.0.1。
+
+双端颜色、间距、圆角和组件尺寸以 `apps/design-tokens.json` 为基线；文档测试同时检查 iOS／Android 实现数值，防止漂移。CI 的 `android-core` 在 Ubuntu 上使用 JDK 21 运行 JVM 核心测试。
+
+设备验收通过任务自有的 Android 模拟器进行，不抢占已有模拟器，也不因实体手机出现在 ADB 中就自动使用。APK 构建、截图文件存在和启动回执都不能替代人工观察界面与交互。锁屏、切网、后台和功耗分别记录。

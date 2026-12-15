@@ -14,6 +14,7 @@ const REQUIRED_DOCUMENTS: &[&str] = &[
     "docs/development.md",
     "docs/evaluation.md",
     "docs/installation.md",
+    "docs/mobile-clients.md",
     "docs/maintenance.md",
     "docs/decisions.md",
     "docs/scenarios/app-cluster.md",
@@ -297,4 +298,57 @@ fn loopback_access_is_documented_as_authenticated_and_read_only() {
     assert!(implementation.contains("DaemonRequest::SessionEvents"));
     assert!(!implementation.contains("DaemonRequest::Prompt"));
     assert!(!implementation.contains("DaemonRequest::Approve"));
+}
+
+#[test]
+fn mobile_clients_share_design_tokens_and_android_core_ci() {
+    for path in [
+        "apps/genome-ios/Genome/DesignTokens.swift",
+        "apps/genome-android/app/src/main/java/com/thebiggavin/genome/DesignTokens.kt",
+        "apps/genome-android/core/src/main/java/com/thebiggavin/genome/NodeClient.kt",
+        "apps/genome-android/app/src/main/java/com/thebiggavin/genome/FrpVisitor.kt",
+        "docs/mobile-clients.md",
+    ] {
+        assert!(Path::new(path).is_file(), "缺少双端客户端文件：{path}");
+    }
+    let tokens: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string("apps/design-tokens.json").expect("缺少双端设计 token"),
+    )
+    .expect("设计 token 不是有效 JSON");
+    let swift = fs::read_to_string("apps/genome-ios/Genome/DesignTokens.swift").unwrap();
+    let android = fs::read_to_string(
+        "apps/genome-android/app/src/main/java/com/thebiggavin/genome/DesignTokens.kt",
+    )
+    .unwrap();
+    for (name, value) in tokens["color"].as_object().unwrap() {
+        let hex = value["light"].as_str().unwrap().trim_start_matches('#');
+        assert!(
+            swift.contains(&format!("static let {name}")),
+            "iOS 缺少颜色 {name}"
+        );
+        assert!(
+            android.contains(&format!("fun {name}()")),
+            "Android 缺少颜色 {name}"
+        );
+        assert!(swift.contains(hex), "iOS 颜色 {name} 数值不一致");
+        assert!(android.contains(hex), "Android 颜色 {name} 数值不一致");
+    }
+    for (name, kotlin_name) in [
+        ("small", "smallSpacing"),
+        ("medium", "mediumSpacing"),
+        ("row", "rowSpacing"),
+        ("screen", "screenPadding"),
+        ("section", "sectionSpacing"),
+    ] {
+        let value = tokens["spacing"][name].as_i64().unwrap();
+        assert!(swift.contains(&format!("{kotlin_name}: CGFloat = {value}")));
+        assert!(android.contains(&format!("{kotlin_name} = {value}.dp")));
+    }
+    let workflow = fs::read_to_string(".github/workflows/ci.yml").expect("缺少 CI 工作流");
+    for expected in ["android-core:", "./gradlew :core:test --no-daemon"] {
+        assert!(
+            workflow.contains(expected),
+            "CI 缺少 Android 核心门禁：{expected}"
+        );
+    }
 }

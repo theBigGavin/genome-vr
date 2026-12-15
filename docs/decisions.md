@@ -301,3 +301,13 @@
 **边界**：当前证据只包括 Swift 核心测试、Go 测试、Xcode 模拟器构建／链接，以及宿主 Go visitor 通过临时 frps 读取 mini1 的真实状态。CoreSimulator 与 Xcode 不匹配使模拟器 UI 预览暂不可用；没有真机、锁屏、切网、frps 重启或功耗结论。App 不提供任务写入、审批或产物下载，M3 不因此提前完成。
 
 **否决**：网页套壳；把 frpc 作为不存在的 iOS 子进程；在 UserDefaults 或源码保存 token／secretKey；把凭据打印到日志；手写 STCP；把宿主探针或编译成功冒充真机可用；为了预览绕过或修改系统 CoreSimulator。
+
+## ADR-032：Android 原生 Compose 与双端同源设计 token
+
+**决定**：在 `apps/genome-android/` 建立 Kotlin／Jetpack Compose 只读客户端，复用 GoMobile 生成的 Android AAR。节点模型与 OkHttp 协议客户端拆到独立 `:core` JVM 模块，使 JSON、分页、防重复、游标和错误处理可以在无模拟器、无 AAR 的环境中测试。节点非秘密配置进入应用私有 SharedPreferences，三类凭据由 Android Keystore 管理的 AES-GCM 密钥分别加密。仅允许 loopback 域名的明文 HTTP，其他域名禁止明文。
+
+**原因**：用户要求 iOS 与 Android 同时支持，且设计 token 多端一致。原生 Compose 保留 Android 的导航、键盘和可访问性能力；独立 JVM 核心降低 CI 和设备无关逻辑的成本。`apps/design-tokens.json`、iOS `DesignTokens.swift` 与 Android `DesignTokens.kt` 固定同一组颜色、间距、圆角和组件尺寸，避免两端逐步漂移。
+
+**边界**：Compose 与 SwiftUI 的控件和导航不需要像素级相同，字体遵循各自动态层级。JVM 测试、APK 编译和宿主 STCP 都不能替代 Android 模拟器／真机的 UI、Keystore、锁屏、切网、后台和功耗验收。实体手机不因被 ADB 发现就自动成为测试目标。
+
+**否决**：网页套壳；为复用代码而自写 STCP；明文保存凭据；把 `:core` 绑定到 Android 设备才能运行；抢占已有模拟器或实体手机；把 iOS 的证据直接写成 Android 已通过。

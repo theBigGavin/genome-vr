@@ -1,0 +1,2 @@
+# 保留 Gradle 官方 Windows 包装器的 CRLF，不把行尾当成代码空白错误。
+*.bat text eol=crlf whitespace=cr-at-eol

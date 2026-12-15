@@ -212,9 +212,9 @@ App 必须展示节点、Lane、工作单、请求类型、文件差异或脱敏
 
 ### 阶段 B：手机单节点 STCP 只读通道
 
-**部分已实现**：原生 SwiftUI 只读界面、真实 HTTP 客户端、Keychain 凭据、GoMobile visitor 和停止／就绪等待已落地；App 已完成 Xcode 构建与静态链接，宿主 Go visitor 已通过临时 frps 和 mini1 的真实 STCP 读取。测试脚本 `scripts/test_stcp_local.py` 使用任务自有进程和合成 frp 凭据，并在结束后清理。
+**部分已实现**：原生 SwiftUI 与 Android Compose 只读界面、真实 HTTP 客户端、Keychain／Android Keystore 凭据、GoMobile visitor 和停止／就绪等待已落地；双端共用 `apps/design-tokens.json`。iOS 已完成 Xcode 构建与静态链接，宿主 Go visitor 已通过临时 frps 和 mini1 的真实 STCP 读取。测试脚本 `scripts/test_stcp_local.py` 使用任务自有进程和合成 frp 凭据，并在结束后清理。
 
-**仍未完成**：模拟器／真机 UI、锁屏、切网、frps 重启、端口冲突、后台行为和功耗验收。本机 CoreSimulator 与 Xcode 不匹配使当前模拟器预览受阻；不把这些宿主结果冒充手机可用。仍不提供任务写入。
+**仍未完成**：双端各自的模拟器／真机 UI、锁屏、切网、frps 重启、端口冲突、后台行为和功耗验收。本机 CoreSimulator 与 Xcode 不匹配使 iOS 模拟器预览受阻；Android 设备结果单独记录。不把这些宿主结果冒充手机可用。仍不提供任务写入。
 
 ### 阶段 C：双节点远程执行闭环
 

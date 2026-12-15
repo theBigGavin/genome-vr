@@ -1,0 +1,261 @@
+package com.thebiggavin.genome
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.List
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import java.text.DateFormat
+import java.util.Date
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun MainScreen(model: AppViewModel) {
+    val state = model.state
+    Scaffold(
+        containerColor = DesignTokens.background(),
+        topBar = {
+            TopAppBar(
+                title = { Text("Genome", fontWeight = FontWeight.Bold) },
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = DesignTokens.background()),
+                actions = {
+                    IconButton(
+                        onClick = model::refresh,
+                        enabled = !state.isConnecting && state.profile != null,
+                        modifier = Modifier.testTag("refresh-button"),
+                    ) { Icon(Icons.Default.Refresh, contentDescription = "刷新节点") }
+                    IconButton(onClick = model::showSettings, modifier = Modifier.testTag("settings-button")) {
+                        Icon(Icons.Default.Settings, contentDescription = "节点设置")
+                    }
+                },
+            )
+        },
+    ) { insets ->
+        LazyColumn(
+            modifier = Modifier.fillMaxSize().padding(insets),
+            contentPadding = androidx.compose.foundation.layout.PaddingValues(DesignTokens.screenPadding),
+            verticalArrangement = Arrangement.spacedBy(DesignTokens.sectionSpacing),
+        ) {
+            item { ConnectionHeader(state) }
+            state.connectionError?.let { error -> item { ErrorCard(error, model::connect) } }
+            if (state.profile == null) {
+                item {
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(vertical = DesignTokens.sectionSpacing),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(DesignTokens.mediumSpacing),
+                    ) {
+                        Text("还没有节点", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+                        Text("先配置 mini1 和独立凭据，再建立只读连接。", color = DesignTokens.textSecondary())
+                        Button(onClick = model::showSettings, modifier = Modifier.testTag("configure-node-button")) {
+                            Text("配置 mini1")
+                        }
+                    }
+                }
+            } else {
+                item { StatusSection(state) }
+                item { LanesSection(state) }
+            }
+        }
+    }
+    if (state.showingSettings) NodeSettingsDialog(model)
+}
+
+@Composable
+private fun ConnectionHeader(state: AppUiState) {
+    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.semantics(mergeDescendants = true) {}) {
+        Box(
+            modifier = Modifier
+                .size(DesignTokens.connectionIcon)
+                .background(DesignTokens.accentSoft(), RoundedCornerShape(DesignTokens.mediumSpacing)),
+            contentAlignment = Alignment.Center,
+        ) { Icon(Icons.Default.Info, contentDescription = null, tint = DesignTokens.accent()) }
+        Spacer(Modifier.size(DesignTokens.mediumSpacing))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(state.profile?.name ?: "未配置节点", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+            Text(
+                when {
+                    state.isConnecting || state.isLoading -> "正在通过 STCP 读取节点"
+                    state.connectionError != null -> "连接需要处理"
+                    state.status != null -> "STCP · 只读 · 已同步"
+                    else -> "仅读取，不提交任务"
+                },
+                style = MaterialTheme.typography.bodyMedium,
+                color = DesignTokens.textSecondary(),
+            )
+        }
+        Box(
+            Modifier.size(DesignTokens.statusDot).background(
+                if (state.connectionError != null) DesignTokens.warning()
+                else if (state.status == null) DesignTokens.textSecondary()
+                else DesignTokens.success(),
+                CircleShape,
+            )
+        )
+    }
+}
+
+@Composable
+private fun ErrorCard(message: String, retry: () -> Unit) {
+    Card(
+        shape = RoundedCornerShape(DesignTokens.rowRadius),
+        colors = CardDefaults.cardColors(containerColor = DesignTokens.warningSoft()),
+    ) {
+        Column(
+            modifier = Modifier.padding(DesignTokens.rowSpacing),
+            verticalArrangement = Arrangement.spacedBy(DesignTokens.smallSpacing),
+        ) {
+            Row(horizontalArrangement = Arrangement.spacedBy(DesignTokens.smallSpacing)) {
+                Icon(Icons.Default.Warning, contentDescription = null, tint = DesignTokens.warning())
+                Text(message, color = DesignTokens.text(), modifier = Modifier.weight(1f))
+            }
+            TextButton(onClick = retry, modifier = Modifier.testTag("retry-connection-button")) { Text("重试连接") }
+        }
+    }
+}
+
+@Composable
+private fun StatusSection(state: AppUiState) {
+    Card(
+        shape = RoundedCornerShape(DesignTokens.cardRadius),
+        colors = CardDefaults.cardColors(containerColor = DesignTokens.surface()),
+    ) {
+        Column(
+            modifier = Modifier.padding(DesignTokens.screenPadding),
+            verticalArrangement = Arrangement.spacedBy(DesignTokens.mediumSpacing),
+        ) {
+            Text("节点概览", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+            state.status?.let { status ->
+                Row(horizontalArrangement = Arrangement.spacedBy(DesignTokens.smallSpacing)) {
+                    Metric("Lane", status.lanes, Icons.Default.List, Modifier.weight(1f))
+                    Metric("后台执行", status.backgroundActive, Icons.Default.PlayArrow, Modifier.weight(1f))
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(DesignTokens.smallSpacing)) {
+                    Metric("待确认", status.pendingProposals, Icons.Default.CheckCircle, Modifier.weight(1f))
+                    Metric("待审批", status.pendingApprovalCount, Icons.Default.Warning, Modifier.weight(1f))
+                }
+                Text(
+                    "${status.version} · ${status.model}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = DesignTokens.textSecondary(),
+                )
+            } ?: if (state.isLoading) {
+                Row(horizontalArrangement = Arrangement.spacedBy(DesignTokens.smallSpacing)) {
+                    CircularProgressIndicator(Modifier.size(DesignTokens.screenPadding), strokeWidth = DesignTokens.smallSpacing / 4)
+                    Text("正在读取真实节点状态", color = DesignTokens.textSecondary())
+                }
+            } else Unit
+            state.lastUpdated?.let {
+                Text(
+                    "更新于 ${DateFormat.getTimeInstance().format(Date(it))}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = DesignTokens.textSecondary(),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun Metric(title: String, value: Int, icon: ImageVector, modifier: Modifier = Modifier) {
+    Card(
+        modifier = modifier,
+        shape = RoundedCornerShape(DesignTokens.metricRadius),
+        colors = CardDefaults.cardColors(containerColor = DesignTokens.surfaceSubtle()),
+    ) {
+        Row(modifier = Modifier.padding(DesignTokens.mediumSpacing), verticalAlignment = Alignment.CenterVertically) {
+            Icon(icon, contentDescription = null, tint = DesignTokens.accent())
+            Spacer(Modifier.size(DesignTokens.smallSpacing))
+            Column {
+                Text("$value", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+                Text(title, style = MaterialTheme.typography.labelMedium, color = DesignTokens.textSecondary())
+            }
+        }
+    }
+}
+
+@Composable
+private fun LanesSection(state: AppUiState) {
+    Column(verticalArrangement = Arrangement.spacedBy(DesignTokens.smallSpacing)) {
+        Text("任务 Lane", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+        if (state.lanes.isEmpty() && state.status != null && !state.isLoading) {
+            Column(
+                modifier = Modifier.fillMaxWidth().height(180.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center,
+            ) {
+                Text("暂无任务", style = MaterialTheme.typography.titleMedium)
+                Text("节点还没有 Lane；这里只展示真实工作记录。", color = DesignTokens.textSecondary())
+            }
+        }
+        state.lanes.forEach { lane -> LaneRow(lane) }
+        Text("只读摘要 · 不保存节点完整历史", style = MaterialTheme.typography.labelSmall, color = DesignTokens.textSecondary())
+    }
+}
+
+@Composable
+private fun LaneRow(lane: LaneSummary) {
+    Card(
+        modifier = Modifier.fillMaxWidth().testTag("lane-${lane.id}"),
+        shape = RoundedCornerShape(DesignTokens.rowRadius),
+        colors = CardDefaults.cardColors(containerColor = DesignTokens.surface()),
+    ) {
+        Column(modifier = Modifier.padding(DesignTokens.rowSpacing), verticalArrangement = Arrangement.spacedBy(DesignTokens.smallSpacing)) {
+            Row(modifier = Modifier.fillMaxWidth()) {
+                Text(lane.latestWorkStatus ?: "active", style = MaterialTheme.typography.labelMedium, color = DesignTokens.accent())
+                Spacer(Modifier.weight(1f))
+                Text(
+                    lane.updatedAt,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = DesignTokens.textSecondary(),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Text(lane.objective, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
+            lane.summary?.takeIf { it.isNotEmpty() }?.let {
+                Text(it, style = MaterialTheme.typography.bodySmall, color = DesignTokens.textSecondary(), maxLines = 3, overflow = TextOverflow.Ellipsis)
+            }
+        }
+    }
+}

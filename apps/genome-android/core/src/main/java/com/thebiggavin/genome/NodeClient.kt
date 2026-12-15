@@ -1,0 +1,126 @@
+package com.thebiggavin.genome
+
+import java.io.IOException
+import java.net.Proxy
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.serialization.KSerializer
+import kotlinx.serialization.serializer
+import okhttp3.Call
+import okhttp3.Callback
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.ResponseBody
+
+interface NodeClient {
+    suspend fun status(): NodeStatus
+    suspend fun allLanes(): List<LaneSummary>
+    suspend fun sessionEvents(id: String, after: ULong?, limit: Int): EventPage<SessionEventSummary>
+}
+
+class HttpNodeClient(
+    private val baseUrl: String,
+    private val token: String,
+    private val client: OkHttpClient = defaultHttpClient(),
+) : NodeClient {
+    override suspend fun status(): NodeStatus = get("/v1/status", emptyMap())
+
+    override suspend fun allLanes(): List<LaneSummary> {
+        var cursor: String? = null
+        val records = mutableListOf<LaneSummary>()
+        val identifiers = mutableSetOf<String>()
+        repeat(100) {
+            val query = mutableMapOf("limit" to "100")
+            cursor?.let { query["cursor"] = it }
+            val page: Page<LaneSummary> = get("/v1/lanes", query)
+            for (lane in page.items) {
+                require(identifiers.add(lane.id)) { "节点返回了重复记录，已停止分页" }
+                records += lane
+            }
+            if (!page.hasMore) return records
+            val next = page.nextCursor
+            require(!next.isNullOrEmpty() && next != cursor) { "节点分页游标无效" }
+            cursor = next
+        }
+        throw IOException("节点分页超过 100 页上限")
+    }
+
+    override suspend fun sessionEvents(id: String, after: ULong?, limit: Int): EventPage<SessionEventSummary> {
+        val query = mutableMapOf("limit" to limit.toString())
+        after?.let { query["after"] = it.toString() }
+        return get("/v1/sessions/$id/events", query)
+    }
+
+    private suspend inline fun <reified T> get(path: String, query: Map<String, String>): T =
+        get(path, query, serializer())
+
+    private suspend fun <T> get(path: String, query: Map<String, String>, serializer: KSerializer<T>): T {
+        val builder = baseUrl.toHttpUrl().newBuilder().encodedPath(path)
+        query.forEach { (name, value) -> builder.addQueryParameter(name, value) }
+        val request = Request.Builder()
+            .url(builder.build())
+            .get()
+            .header("Authorization", "Bearer $token")
+            .header("X-Genome-Protocol", "1")
+            .header("Accept", "application/json")
+            .build()
+        val body = execute(request)
+        return GenomeJson.decodeFromString(serializer, body)
+    }
+
+    private suspend fun execute(request: Request): String = suspendCancellableCoroutine { continuation ->
+        val call = client.newCall(request)
+        continuation.invokeOnCancellation { call.cancel() }
+        call.enqueue(object : Callback {
+            override fun onFailure(call: Call, error: IOException) {
+                if (continuation.isActive) continuation.resumeWith(Result.failure(error))
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                try {
+                    response.use {
+                        val bytes = it.body.readBounded()
+                        val text = bytes.toString(Charsets.UTF_8)
+                        if (!it.isSuccessful) {
+                            val message = runCatching {
+                                GenomeJson.decodeFromString(NodeErrorResponse.serializer(), text).error.message
+                            }.getOrDefault("HTTP ${it.code}")
+                            continuation.resumeWith(Result.failure(IOException(message)))
+                            return
+                        }
+                        continuation.resumeWith(Result.success(text))
+                    }
+                } catch (error: Throwable) {
+                    if (continuation.isActive) continuation.resumeWith(Result.failure(error))
+                }
+            }
+        })
+    }
+
+    companion object {
+        fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
+            .proxy(Proxy.NO_PROXY)
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(10, TimeUnit.SECONDS)
+            .callTimeout(30, TimeUnit.SECONDS)
+            .build()
+    }
+}
+
+private fun ResponseBody?.readBounded(): ByteArray {
+    requireNotNull(this) { "节点返回了空响应" }
+    val output = java.io.ByteArrayOutputStream()
+    val buffer = ByteArray(8192)
+    byteStream().use { input ->
+        while (output.size() <= 1_048_576) {
+            val count = input.read(buffer, 0, minOf(buffer.size, 1_048_577 - output.size()))
+            if (count < 0) break
+            output.write(buffer, 0, count)
+        }
+    }
+    val bytes = output.toByteArray()
+    require(bytes.size <= 1_048_576) { "节点响应超过 1 MiB 上限" }
+    return bytes
+}

@@ -6,7 +6,7 @@ struct ContentView: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 18) {
+                LazyVStack(alignment: .leading, spacing: DesignTokens.sectionSpacing) {
                     connectionHeader
                     if let connectionError = model.connectionError {
                         ErrorCard(message: connectionError) {
@@ -30,9 +30,9 @@ struct ContentView: View {
                         lanesSection
                     }
                 }
-                .padding()
+                .padding(DesignTokens.screenPadding)
             }
-            .background(Color(.systemGroupedBackground))
+            .background(DesignTokens.background)
             .navigationTitle("Genome")
             .toolbar {
                 ToolbarItemGroup(placement: .topBarTrailing) {
@@ -62,26 +62,28 @@ struct ContentView: View {
                 NodeSettingsView(model: model)
             }
         }
+        .tint(DesignTokens.accent)
     }
 
     private var connectionHeader: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: DesignTokens.mediumSpacing) {
             Image(systemName: "network")
                 .font(.title2)
-                .foregroundStyle(Color.accentColor)
-                .frame(width: 42, height: 42)
-                .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
+                .foregroundStyle(DesignTokens.accent)
+                .frame(width: DesignTokens.connectionIcon, height: DesignTokens.connectionIcon)
+                .background(DesignTokens.accentSoft, in: RoundedRectangle(cornerRadius: DesignTokens.mediumSpacing))
             VStack(alignment: .leading, spacing: 3) {
                 Text(model.profile?.name ?? "未配置节点")
                     .font(.headline)
+                    .foregroundStyle(DesignTokens.text)
                 Text(connectionSubtitle)
                     .font(.subheadline)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(DesignTokens.textSecondary)
             }
             Spacer()
             Circle()
                 .fill(statusColor)
-                .frame(width: 10, height: 10)
+                .frame(width: DesignTokens.statusDot, height: DesignTokens.statusDot)
                 .accessibilityHidden(true)
         }
         .accessibilityElement(children: .combine)
@@ -95,16 +97,17 @@ struct ContentView: View {
     }
 
     private var statusColor: Color {
-        if model.connectionError != nil { return .orange }
-        return model.nodes.status == nil ? .secondary : .green
+        if model.connectionError != nil { return DesignTokens.warning }
+        return model.nodes.status == nil ? DesignTokens.textSecondary : DesignTokens.success
     }
 
     private var statusSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: DesignTokens.mediumSpacing) {
             Text("节点概览")
                 .font(.title3.weight(.semibold))
+                .foregroundStyle(DesignTokens.text)
             if let status = model.nodes.status {
-                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
+                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: DesignTokens.smallSpacing) {
                     MetricView(title: "Lane", value: status.lanes, icon: "point.split.diamondpath")
                     MetricView(title: "后台执行", value: status.backgroundActive, icon: "bolt.horizontal.circle")
                     MetricView(title: "待确认", value: status.pendingProposals, icon: "checkmark.circle.badge.questionmark")
@@ -112,31 +115,32 @@ struct ContentView: View {
                 }
                 Text("\(status.version) · \(status.model)")
                     .font(.footnote)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(DesignTokens.textSecondary)
                     .lineLimit(2)
             } else if model.nodes.isLoading {
                 HStack {
                     ProgressView()
                     Text("正在读取真实节点状态")
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(DesignTokens.textSecondary)
                 }
                 .frame(maxWidth: .infinity, alignment: .center)
-                .padding()
+                .padding(DesignTokens.screenPadding)
             }
             if let lastUpdated = model.nodes.lastUpdated {
                 Text("更新于 \(lastUpdated.formatted(date: .omitted, time: .standard))")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(DesignTokens.textSecondary)
             }
         }
-        .padding(16)
-        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18))
+        .padding(DesignTokens.screenPadding)
+        .background(DesignTokens.surface, in: RoundedRectangle(cornerRadius: DesignTokens.cardRadius))
     }
 
     private var lanesSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: DesignTokens.smallSpacing) {
             Text("任务 Lane")
                 .font(.title3.weight(.semibold))
+                .foregroundStyle(DesignTokens.text)
             if model.nodes.lanes.isEmpty && model.nodes.phase == .ready {
                 ContentUnavailableView(
                     "暂无任务",
@@ -147,12 +151,12 @@ struct ContentView: View {
             } else {
                 ForEach(model.nodes.lanes) { lane in
                     LaneRow(lane: lane)
-                        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
+                        .background(DesignTokens.surface, in: RoundedRectangle(cornerRadius: DesignTokens.rowRadius))
                 }
             }
             Text("只读摘要 · 不保存节点完整历史")
                 .font(.caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(DesignTokens.textSecondary)
         }
     }
 }
@@ -163,20 +167,21 @@ private struct MetricView: View {
     let icon: String
 
     var body: some View {
-        HStack {
+        HStack(spacing: DesignTokens.smallSpacing) {
             Image(systemName: icon)
-                .foregroundStyle(Color.accentColor)
+                .foregroundStyle(DesignTokens.accent)
             VStack(alignment: .leading) {
                 Text(value, format: .number)
                     .font(.title2.weight(.semibold))
+                    .foregroundStyle(DesignTokens.text)
                 Text(title)
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(DesignTokens.textSecondary)
             }
             Spacer()
         }
-        .padding(12)
-        .background(Color(.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
+        .padding(DesignTokens.mediumSpacing)
+        .background(DesignTokens.surfaceSubtle, in: RoundedRectangle(cornerRadius: DesignTokens.metricRadius))
     }
 }
 
@@ -184,28 +189,29 @@ private struct LaneRow: View {
     let lane: LaneSummary
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 7) {
+        VStack(alignment: .leading, spacing: DesignTokens.smallSpacing) {
             HStack {
                 Text(lane.latestWorkStatus ?? "active")
                     .font(.caption.weight(.medium))
-                    .foregroundStyle(Color.accentColor)
+                    .foregroundStyle(DesignTokens.accent)
                 Spacer()
                 Text(lane.updatedAt)
                     .font(.caption2)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(DesignTokens.textSecondary)
                     .lineLimit(1)
             }
             Text(lane.objective)
                 .font(.body.weight(.medium))
+                .foregroundStyle(DesignTokens.text)
                 .fixedSize(horizontal: false, vertical: true)
             if let summary = lane.summary, !summary.isEmpty {
                 Text(summary)
                     .font(.footnote)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(DesignTokens.textSecondary)
                     .lineLimit(3)
             }
         }
-        .padding(14)
+        .padding(DesignTokens.rowSpacing)
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier("lane-\(lane.id)")
     }
@@ -216,17 +222,18 @@ private struct ErrorCard: View {
     let retry: () -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: DesignTokens.mediumSpacing) {
             Label(message, systemImage: "exclamationmark.triangle")
                 .font(.callout)
+                .foregroundStyle(DesignTokens.text)
                 .fixedSize(horizontal: false, vertical: true)
             Button("重试连接", action: retry)
                 .buttonStyle(.bordered)
                 .accessibilityIdentifier("retry-connection-button")
         }
-        .padding(14)
+        .padding(DesignTokens.rowSpacing)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 14))
+        .background(DesignTokens.warningSoft, in: RoundedRectangle(cornerRadius: DesignTokens.rowRadius))
     }
 }
 
