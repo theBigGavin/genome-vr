@@ -42,6 +42,12 @@ fn app_cluster_scenario_is_explicitly_design_only() {
     assert!(scenario.contains("双节点长期修复任务"));
     assert!(scenario.contains("远程审批"));
     assert!(scenario.contains("WorkStore"));
+    assert!(scenario.contains("手机 App 内嵌 frpc"));
+    assert!(scenario.contains("STCP visitor"));
+    assert!(scenario.contains("serverName"));
+    assert!(scenario.contains("secretKey"));
+    assert!(scenario.contains("bindAddr"));
+    assert!(scenario.contains("不引入 Tailscale 或其他 VPN"));
 }
 
 #[test]

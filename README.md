@@ -92,7 +92,7 @@ cargo test --test real_context_compiler -- --ignored --nocapture --test-threads=
 
 - [Genome 工程守则](AGENTS.md)：修改本项目的智能体必须遵守的一页式工程约束。
 - [架构总览](docs/architecture.md)：控制面、执行面、数据权属、模块边界和并发模型。
-- [应用场景：App 管理设备集群](docs/scenarios/app-cluster.md)：配对、定向派单、远程审批、断连恢复和分阶段落地；当前仅为设计。
+- [应用场景：手机 App 内嵌 frpc 管理设备集群](docs/scenarios/app-cluster.md)：frps／STCP 组网、定向派单、远程审批、手机断连恢复和分阶段落地；当前仅为设计。
 - [能力、开关与生效值](docs/capabilities.md)：用户可读的默认行为、配置入口、查看方法和安全边界。
 - [配置设计](docs/configuration.md)：固定三层、合并规则、Lane 角色、Skill、MCP 与安全边界。
 - [安装、服务与更新](docs/installation.md)：Release、安装目录、doctor、launchd、审批客户端、更新与回滚。
