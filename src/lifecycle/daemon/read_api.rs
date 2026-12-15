@@ -24,20 +24,24 @@ fn page_limit(limit: usize) -> anyhow::Result<usize> {
 }
 
 fn encode_cursor(timestamp: DateTime<Utc>, id: &str) -> String {
-    let micros = timestamp.timestamp_micros();
-    format!("{micros}:{id}")
+    // 数据库按 RFC3339 文本比较；游标必须保留相同精度，不能截断到微秒。
+    format!(
+        "{}:{id}",
+        timestamp.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)
+    )
 }
 
 fn decode_cursor(cursor: Option<&str>) -> anyhow::Result<Option<RecordCursor>> {
     let Some(cursor) = cursor else {
         return Ok(None);
     };
-    let (micros, id) = cursor.split_once(':').context("游标格式无效")?;
+    let (timestamp, id) = cursor.rsplit_once(':').context("游标格式无效")?;
     if id.is_empty() {
         bail!("游标缺少记录 ID");
     }
-    let micros = micros.parse::<i64>().context("游标时间戳无效")?;
-    let timestamp = DateTime::from_timestamp_micros(micros).context("游标时间戳超出范围")?;
+    let timestamp = DateTime::parse_from_rfc3339(timestamp)
+        .context("游标时间戳无效")?
+        .with_timezone(&Utc);
     Ok(Some(RecordCursor {
         timestamp,
         id: id.to_owned(),
@@ -279,7 +283,8 @@ mod tests {
 
     #[test]
     fn record_cursor_round_trip_and_rejects_invalid_values() -> anyhow::Result<()> {
-        let timestamp = Utc::now();
+        let timestamp = DateTime::parse_from_rfc3339("2026-12-15T10:34:10.123456789+00:00")?
+            .with_timezone(&Utc);
         let encoded = encode_cursor(timestamp, "lane-1");
         let decoded = decode_cursor(Some(&encoded))?.expect("合法游标");
         assert_eq!(decoded.timestamp, timestamp);

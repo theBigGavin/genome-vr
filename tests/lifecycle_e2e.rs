@@ -853,6 +853,11 @@ async fn loopback_read_gateway_enforces_auth_version_pagination_and_rate_limits(
         lane_ids.push(lane.id);
     }
     let work_item_id = work_item_id.unwrap();
+    // 强制纳秒时间戳相同，经过真实 HTTP 游标往返后仍不得重复或遗漏。
+    rusqlite::Connection::open(fixture.paths.agent_dir().join("default/work.db"))?.execute(
+        "UPDATE evidence SET created_at = ?1 WHERE work_item_id = ?2",
+        rusqlite::params!["2026-12-15T10:34:10.123456789+00:00", work_item_id],
+    )?;
 
     let (_, first_lanes) = gateway_get(
         &client,

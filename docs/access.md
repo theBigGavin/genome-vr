@@ -72,7 +72,7 @@ Session 不返回完整消息或工具参数；工作单不返回完整输入；
 - Session 事件按持久化 `seq` 升序，用 `after=<上一页最后的 seq>` 续拉；
 - Lane 按 `updated_at DESC, id DESC` 排序；
 - 工作单和 Evidence 按 `created_at ASC, id ASC` 排序；
-- Lane、工作单和 Evidence 的游标由宿主生成，调用方应视为不透明字符串，不自行构造；
+- Lane、工作单和 Evidence 的游标由宿主生成，调用方应视为不透明字符串，不自行构造；游标保留 RFC3339 原始精度，避免数据库时间文本与截断时间比较造成重复；
 - 单条 Session 记录超过 2 MB 会明确失败，不静默截断损坏记录。
 
 示例：
