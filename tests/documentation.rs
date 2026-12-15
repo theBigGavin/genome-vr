@@ -127,6 +127,8 @@ fn release_lifecycle_assets_and_recovery_tests_exist() {
     for platform in ["darwin-arm64", "darwin-x86_64", "SHA256SUMS"] {
         assert!(release.contains(platform), "Release 工作流缺少：{platform}");
     }
+    assert!(release.contains("runner.workspace }}/genome-tmp"));
+    assert!(release.contains("mkdir -p \"$TMPDIR\""));
     let installer = fs::read_to_string("scripts/install.sh").unwrap();
     for expected in [
         ".zshenv",

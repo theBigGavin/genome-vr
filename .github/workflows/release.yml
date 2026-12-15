@@ -18,6 +18,7 @@ jobs:
   build:
     env:
       RELEASE_VERSION: ${{ inputs.version || github.ref_name }}
+      TMPDIR: ${{ runner.workspace }}/genome-tmp
     strategy:
       fail-fast: false
       matrix:
@@ -33,6 +34,8 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      - name: Prepare isolated temporary directory
+        run: mkdir -p "$TMPDIR"
       - run: cargo test --locked -- --test-threads=2
       - name: Import optional Apple signing identity
         if: vars.MACOS_SIGNING_ENABLED == 'true'
