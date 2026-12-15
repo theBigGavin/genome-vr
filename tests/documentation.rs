@@ -14,6 +14,7 @@ const REQUIRED_DOCUMENTS: &[&str] = &[
     "docs/installation.md",
     "docs/maintenance.md",
     "docs/decisions.md",
+    "docs/scenarios/app-cluster.md",
 ];
 
 #[test]
@@ -32,6 +33,15 @@ fn required_design_documents_and_readme_links_exist() {
             "README 链接指向不存在的文档：docs/{target}"
         );
     }
+}
+
+#[test]
+fn app_cluster_scenario_is_explicitly_design_only() {
+    let scenario = fs::read_to_string("docs/scenarios/app-cluster.md").expect("缺少 App 集群场景");
+    assert!(scenario.contains("尚未实现集群网络、App 或跨机执行"));
+    assert!(scenario.contains("双节点长期修复任务"));
+    assert!(scenario.contains("远程审批"));
+    assert!(scenario.contains("WorkStore"));
 }
 
 #[test]
