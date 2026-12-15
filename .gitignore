@@ -9,3 +9,5 @@ experience/calculator/target/
 experience/calculator/Cargo.lock
 *.bak
 *.backup
+.ios-build/
+/apps/genome-ios/Vendor/

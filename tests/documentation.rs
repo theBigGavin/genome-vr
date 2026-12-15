@@ -246,6 +246,10 @@ fn ci_workflow_covers_quality_gates_without_real_model_calls() {
         "cargo clippy --all-targets -- -D warnings",
         "cargo test --test documentation",
         "cargo test --locked --test lifecycle_e2e",
+        "go test -tags noweb ./...",
+        "working-directory: apps/genome-ios/frp-mobile",
+        "ios-core:",
+        "xcrun swiftc -swift-version 5",
         "python3 scripts/check_release.py",
         "git diff --check",
     ] {

@@ -291,3 +291,13 @@
 **边界**：当前只有 GET 读取，不提供 Prompt、审批、远程裁决、产物下载或任意文件读取；没有命令幂等实现，不能用 GET 冒充写入幂等。Bearer token 只证明持有凭据，不等于设备身份、签名或端到端加密。Session 摘要和 Evidence 描述仍可能敏感，必须认证并保护传输。日志正文、完整工具参数和 Evidence payload 不直接外发。手机、frpc、frps、跨机 DAG 和远程写入仍是后续阶段。
 
 **否决**：手写 HTTP 解析；绑定 `0.0.0.0` 或局域网地址；默认开启 TCP；与模型密钥或 frp `secretKey` 共用凭据；由网关直接写 WorkStore；为追求方便返回完整 Session、日志或任意文件；把 loopback 可用宣称为手机或集群可用。
+
+## ADR-031：手机端采用原生 SwiftUI 与可停止的 GoMobile visitor
+
+**决定**：在 `apps/genome-ios/` 建立原生 SwiftUI 只读客户端。节点非秘密配置进入 UserDefaults，网关 token、frp secretKey 与可选的 frps 认证 token 分别进入 Keychain；HTTP 客户端复用现有 `/v1` 协议，带 Bearer 和版本头，并对 Lane 分页做重复 ID 与停滞游标检查。frp 使用固定 v0.72.1 的官方 `client.Service`，经 GoMobile 生成静态 XCFramework；Swift 负责启动、停止、错误读取和最长 15 秒的版本就绪等待。frps token 只负责服务端登录认证，不与 STCP secretKey 或网关 Bearer token 混用；未配置时不向 visitor 传递认证字段。frp 使用 `noweb`，不嵌入无关 Dashboard。
+
+**原因**：用户需要真实手机 App 和 frpc 内嵌，而不是网页套壳或 Tailscale。原生 SwiftUI 与平台 Keychain 更适合生命周期、可访问性和凭据保护。直接复用 frp 官方 Service 与配置校验，避免自己实现 STCP；构建时使用 `noweb` 和 SDK 对应的框架路径，并显式链接 Go 所需的 `libresolv`。
+
+**边界**：当前证据只包括 Swift 核心测试、Go 测试、Xcode 模拟器构建／链接，以及宿主 Go visitor 通过临时 frps 读取 mini1 的真实状态。CoreSimulator 与 Xcode 不匹配使模拟器 UI 预览暂不可用；没有真机、锁屏、切网、frps 重启或功耗结论。App 不提供任务写入、审批或产物下载，M3 不因此提前完成。
+
+**否决**：网页套壳；把 frpc 作为不存在的 iOS 子进程；在 UserDefaults 或源码保存 token／secretKey；把凭据打印到日志；手写 STCP；把宿主探针或编译成功冒充真机可用；为了预览绕过或修改系统 CoreSimulator。

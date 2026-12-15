@@ -93,4 +93,4 @@ HTTP 请求体上限为 1 KiB；默认请求超时为 5 秒。读取结果有页
 
 ## 7. 与手机场景的关系
 
-本接口是未来 STCP visitor 的节点端目标，不包含 frpc。手机 App、frps、远程写入、审批和跨机 DAG 仍是后续阶段；不得因为本机 HTTP 可用就宣称集群已经可用。完整边界见[手机 App 内嵌 frpc 管理设备集群](scenarios/app-cluster.md)。
+本接口是 STCP visitor 的节点端目标，不包含 frpc。已有[原生 iOS 只读客户端](../apps/genome-ios/README.md)及宿主 STCP 验收，但手机真机、锁屏和切网仍未完成，远程写入、审批和跨机 DAG 仍是后续阶段；不得因为本机 HTTP 或宿主 STCP 可用就宣称集群已经可用。完整边界见[手机 App 内嵌 frpc 管理设备集群](scenarios/app-cluster.md)。

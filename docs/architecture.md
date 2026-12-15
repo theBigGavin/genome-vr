@@ -62,6 +62,7 @@ Genome 解决的是长期协作问题，而不只是单次提示词补全：
 |---|---|---|
 | `src/main.rs` | 进程入口、TUI／附着客户端流程和生命周期命令分发 | 配置装配、具体审批实现、任务路由和验收判断 |
 | `src/host.rs`（二进制模块） | 前台与 daemon 共用的配置、Session、工具、Skill、MCP、Orchestrator 装配 | 用户交互、任务状态机 |
+| `apps/genome-ios/` | 原生 SwiftUI 只读客户端、Keychain 凭据和 GoMobile STCP visitor | 在 App 内复制任务状态机、执行工具或绕过节点 API |
 | `src/approvals.rs`（二进制模块） | CLI／TUI 的文件、命令和 MCP 人工审批 | 服务审批 broker、权限绕过 |
 | `src/bin/genomed.rs` | 后台服务入口，复用主程序的完整宿主装配 | 独立实现另一套执行逻辑 |
 | `src/lifecycle.rs` | 安装／开发目录、配置初始化、本地服务协议 | 任务路由、模型验收 |

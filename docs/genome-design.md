@@ -313,10 +313,10 @@ config.base.toml → config.advance.toml → config.extends.toml
 
 ### M3：手机单节点只读闭环
 
-- 真实手机内嵌 frpc，经 frps STCP 连接 mini1；
-- 验证锁屏、挂起、切网、frps 重启、端口冲突和功耗；
+- **当前**：已有原生 SwiftUI 只读客户端、Keychain 凭据、GoMobile frpc visitor 和有界就绪等待；Xcode 构建／静态链接及宿主 Go STCP 到 mini1 的真实读取已通过；
+- **目标**：在真实手机上验证内嵌 frpc、锁屏、挂起、切网、frps 重启、端口冲突和功耗；
 - 只读节点、任务、Evidence 和日志摘要，事件可续拉；
-- 未通过这些验收时不宣称手机可用。
+- 当前模拟器 UI 受本机 CoreSimulator 与 Xcode 不匹配影响，未做真机验收；不宣称手机已经可用。
 
 ### M4：双节点远程执行闭环
 

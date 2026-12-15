@@ -281,3 +281,23 @@ cargo test --locked --test lifecycle_e2e loopback_ -- --test-threads=1 --nocaptu
 ```
 
 真实集成测试使用临时 genomed、独立 loopback 端口和本地 WorkStore，不访问真实模型。覆盖未认证拒绝、协议协商、Session 多页与事件续拉、Lane／工作单／Evidence 游标、非法参数、日志元数据、POST 405、doctor 网关检查，以及独立低额度实例的 429。配置测试还覆盖缺失／短 token、非 loopback 绑定、配置编辑保留和 token 不进入摘要。不要把只读接口测试写成远程执行或手机验收。
+
+## 17. iOS 与 STCP 验证
+
+原生客户端位于 `apps/genome-ios/`。Swift 核心测试直接编译真实模型、HTTP 客户端、NodeStore 和配置持久化，不依赖模拟器：
+
+```bash
+xcrun swiftc -swift-version 5 -o .agent/ios-tests/core \
+  apps/genome-ios/Genome/Models.swift \
+  apps/genome-ios/Genome/NodeClient.swift \
+  apps/genome-ios/Genome/NodeStore.swift \
+  apps/genome-ios/Genome/Persistence.swift \
+  apps/genome-ios/Tests/CoreTests.swift
+.agent/ios-tests/core
+```
+
+Go visitor 在 `apps/genome-ios/frp-mobile/` 运行 `go test -tags noweb ./...`。生成 XCFramework 需要项目隔离的 GoMobile／gobind 工具，并使用 `-tags noweb`；App 的 Xcode 构建设置按 SDK 选择模拟器或设备框架，并链接 `libresolv`。生成的框架和 `.ios-build/` 不入库。
+
+`python3 scripts/test_stcp_local.py` 创建任务自有的 frps、mini1 frpc 代理和宿主 Go visitor，通过真实 `/v1/status` 验收并清理进程。它使用测试 SSH 反向端口解决两端 loopback 的可达性，不把 SSH 或 Tailscale 当作 App 的组网方案。该脚本不包含真机 UI、后台或功耗验收。
+
+CI 的 `quality` 增加 Go visitor 测试，`ios-core` 在 macOS 上运行 Swift 核心测试。真实模拟器／真机预览仍需要匹配 Xcode 的 CoreSimulator 和已安装 runtime。

@@ -1,0 +1,105 @@
+import Foundation
+
+struct NodeStatus: Decodable, Equatable, Sendable {
+    let version: String
+    let model: String
+    let session: String
+    let lanes: Int
+    let backgroundActive: Int
+    let pendingProposals: Int
+    let pendingApprovalCount: Int
+    let toolCount: Int
+}
+
+struct LaneSummary: Decodable, Identifiable, Equatable, Sendable {
+    let id: String
+    let objective: String
+    let summary: String?
+    let updatedAt: String
+    let latestWorkStatus: String?
+}
+
+struct SessionEventSummary: Decodable, Identifiable, Equatable, Sendable {
+    let seq: UInt64
+    let recordedAt: String?
+    let role: String
+    let contentChars: Int
+    let contentPreview: String
+    let toolCallCount: Int
+
+    var id: UInt64 { seq }
+}
+
+struct EvidenceSummary: Decodable, Identifiable, Equatable, Sendable {
+    let id: String
+    let workItemID: String
+    let kind: String
+    let artifactLocation: String
+    let contentHash: String
+    let description: String
+    let hasStructuredPayload: Bool
+    let createdAt: String
+}
+
+struct Page<Model: Decodable>: Decodable {
+    let items: [Model]
+    let nextCursor: String?
+    let hasMore: Bool
+}
+
+struct EventPage<Model: Decodable>: Decodable {
+    let items: [Model]
+    let nextCursor: UInt64?
+    let hasMore: Bool
+}
+
+struct NodeProfile: Codable, Equatable, Sendable {
+    var id: String
+    var name: String
+    var frpsHost: String
+    var frpsPort: Int
+    var serverName: String
+    var visitorPort: Int
+
+    static let initial = NodeProfile(
+        id: "mini1",
+        name: "mini1",
+        frpsHost: "",
+        frpsPort: 7000,
+        serverName: "genome-mini1",
+        visitorPort: 28080
+    )
+}
+
+enum LoadPhase: Equatable {
+    case idle
+    case loading
+    case ready
+    case failed(String)
+}
+
+enum AppError: LocalizedError, Equatable {
+    case missingProfile
+    case missingCredentials
+    case invalidProfile(String)
+    case visitorUnavailable
+    case duplicateRecord
+    case invalidCursor
+
+    var errorDescription: String? {
+        switch self {
+        case .missingProfile:
+            return "请先配置 mini1 节点"
+        case .missingCredentials:
+            return "请配置网关 token 和 frp secretKey"
+        case .invalidProfile(let reason):
+            return reason
+        case .visitorUnavailable:
+            return "当前构建没有可用的 frpc visitor"
+        case .duplicateRecord:
+            return "节点返回了重复记录，已停止分页"
+        case .invalidCursor:
+            return "节点分页游标无效"
+        }
+    }
+}

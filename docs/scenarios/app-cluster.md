@@ -78,6 +78,10 @@ secretKey = "<mini1-独立密钥>"
 localIP = "127.0.0.1"
 localPort = 18080
 
+[proxies.transport]
+useEncryption = true
+useCompression = false
+
 # 手机 App 内嵌 frpc：只监听手机 loopback
 [[visitors]]
 name = "visit-mini1"
@@ -86,9 +90,13 @@ serverName = "genome-mini1"
 secretKey = "<mini1-独立密钥>"
 bindAddr = "127.0.0.1"
 bindPort = 28080
+
+[visitors.transport]
 useEncryption = true
 useCompression = false
 ```
+
+当前 frp v0.72.1 的代理加密／压缩字段位于代理的 `transport` 表；节点代理示例应使用 `[proxies.transport]`，不要沿用旧版顶层 `useEncryption`／`useCompression`。visitor 自身仍使用 `transport.useEncryption = true` 与 `transport.useCompression = false`。
 
 - 多台节点使用不同 `serverName` 和独立密钥，App 为每个 visitor 分配不同的本机端口；
 - `serverName` 只是目标名称，不代替认证；`secretKey` 与 frps 的全局连接凭据是不同层次的秘密；
@@ -204,7 +212,9 @@ App 必须展示节点、Lane、工作单、请求类型、文件差异或脱敏
 
 ### 阶段 B：手机单节点 STCP 只读通道
 
-在一台真实手机和 mini1 上内嵌／运行 frpc，通过 frps STCP visitor 连通。验证锁屏、切网、frps 重启、端口冲突和事件续拉；仍不提供任务写入。
+**部分已实现**：原生 SwiftUI 只读界面、真实 HTTP 客户端、Keychain 凭据、GoMobile visitor 和停止／就绪等待已落地；App 已完成 Xcode 构建与静态链接，宿主 Go visitor 已通过临时 frps 和 mini1 的真实 STCP 读取。测试脚本 `scripts/test_stcp_local.py` 使用任务自有进程和合成 frp 凭据，并在结束后清理。
+
+**仍未完成**：模拟器／真机 UI、锁屏、切网、frps 重启、端口冲突、后台行为和功耗验收。本机 CoreSimulator 与 Xcode 不匹配使当前模拟器预览受阻；不把这些宿主结果冒充手机可用。仍不提供任务写入。
 
 ### 阶段 C：双节点远程执行闭环
 

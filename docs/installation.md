@@ -252,3 +252,9 @@ genome config show
 ```
 
 doctor 在启用状态下使用 Bearer 凭据直接读取 `/v1/status`，不经过系统代理；`config show` 不显示 token。接口不支持远程派单、审批、写文件或日志正文。字段和本地 curl 示例见[loopback 只读节点接口](access.md)。
+
+## 10. iOS 客户端当前交付方式
+
+当前 iOS 客户端以 `apps/genome-ios/` 的原生源码提供，不包含在节点 Release 的 macOS 命令行安装包中，也不生成可冒充 iPhone 安装的模拟器 ZIP。构建需要 Xcode；实际运行还需要匹配的 CoreSimulator／iOS runtime 或真机。节点侧只需启用并验收 loopback 只读网关，不需要在节点上安装 GoMobile。
+
+App 内嵌 frpc 的生成和当前 STCP 验收范围见[开发指南](development.md)与[Genome iOS](../apps/genome-ios/README.md)。没有真机验收前，不提供面向普通用户的手机安装承诺。
