@@ -72,3 +72,4 @@ python3 scripts/run_evaluation.py \
 - [v0.9.0 loopback 只读节点接口](evaluations/v0.9.0.md)：认证、版本协商、稳定游标、限流、访问层集成证据和九场景双轮回归。
 - [v0.10.3 原生 iOS、稳定游标与更新验收](evaluations/v0.10.3.md)：SwiftUI、Keychain、GoMobile、独立 frps 认证、高精度游标、服务就绪等待和 mini1 更新边界。
 - [v0.11.0 双端移动客户端验证](evaluations/v0.11.0.md)：Android Compose、独立 JVM 核心、Android Keystore、双端设计 token、APK 与设备验收边界。
+- [v0.11.1 双端展示与真机连接验证](evaluations/v0.11.1.md)：状态语义、精简时间、长任务展开、双端构建和 Android 真机首屏证据。

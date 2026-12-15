@@ -22,6 +22,7 @@ data class AppUiState(
     val connectionError: String? = null,
     val showingSettings: Boolean = false,
     val lastUpdated: Long? = null,
+    val expandedLanes: Set<String> = emptySet(),
 )
 
 class AppViewModel(
@@ -50,6 +51,11 @@ class AppViewModel(
 
     fun showSettings() { state = state.copy(showingSettings = true) }
     fun dismissSettings() { state = state.copy(showingSettings = false) }
+    fun toggleLane(id: String) {
+        state = state.copy(expandedLanes = state.expandedLanes.toMutableSet().apply {
+            if (!add(id)) remove(id)
+        })
+    }
 
     fun connect() {
         viewModelScope.launch {

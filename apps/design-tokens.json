@@ -16,6 +16,13 @@
   "spacing": { "small": 8, "medium": 12, "row": 14, "screen": 16, "section": 18 },
   "radius": { "metric": 12, "row": 14, "card": 18 },
   "component": { "statusDot": 10, "connectionIcon": 42 },
+  "status": {
+    "succeeded": "success",
+    "failed": "error",
+    "needs_intervention": "warning",
+    "running": "accent",
+    "default": "accent"
+  },
   "typography": {
     "screenTitle": "native headline / bold",
     "sectionTitle": "native title3 / semibold",

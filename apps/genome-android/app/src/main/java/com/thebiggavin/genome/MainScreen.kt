@@ -94,7 +94,7 @@ fun MainScreen(model: AppViewModel) {
                 }
             } else {
                 item { StatusSection(state) }
-                item { LanesSection(state) }
+                item { LanesSection(state, model) }
             }
         }
     }
@@ -215,7 +215,7 @@ private fun Metric(title: String, value: Int, icon: ImageVector, modifier: Modif
 }
 
 @Composable
-private fun LanesSection(state: AppUiState) {
+private fun LanesSection(state: AppUiState, model: AppViewModel) {
     Column(verticalArrangement = Arrangement.spacedBy(DesignTokens.smallSpacing)) {
         Text("任务 Lane", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
         if (state.lanes.isEmpty() && state.status != null && !state.isLoading) {
@@ -228,33 +228,60 @@ private fun LanesSection(state: AppUiState) {
                 Text("节点还没有 Lane；这里只展示真实工作记录。", color = DesignTokens.textSecondary())
             }
         }
-        state.lanes.forEach { lane -> LaneRow(lane) }
+        state.lanes.forEach { lane ->
+            LaneRow(lane, state.expandedLanes.contains(lane.id)) { model.toggleLane(lane.id) }
+        }
         Text("只读摘要 · 不保存节点完整历史", style = MaterialTheme.typography.labelSmall, color = DesignTokens.textSecondary())
     }
 }
 
 @Composable
-private fun LaneRow(lane: LaneSummary) {
+private fun LaneRow(lane: LaneSummary, expanded: Boolean, onToggle: () -> Unit) {
+    val statusColor = when (LanePresentation.statusKind(lane.latestWorkStatus)) {
+        LaneStatusKind.SUCCESS -> DesignTokens.success()
+        LaneStatusKind.FAILURE -> DesignTokens.error()
+        LaneStatusKind.WARNING -> DesignTokens.warning()
+        LaneStatusKind.ACTIVE -> DesignTokens.accent()
+    }
     Card(
         modifier = Modifier.fillMaxWidth().testTag("lane-${lane.id}"),
         shape = RoundedCornerShape(DesignTokens.rowRadius),
         colors = CardDefaults.cardColors(containerColor = DesignTokens.surface()),
+        onClick = onToggle,
     ) {
         Column(modifier = Modifier.padding(DesignTokens.rowSpacing), verticalArrangement = Arrangement.spacedBy(DesignTokens.smallSpacing)) {
             Row(modifier = Modifier.fillMaxWidth()) {
-                Text(lane.latestWorkStatus ?: "active", style = MaterialTheme.typography.labelMedium, color = DesignTokens.accent())
+                Text(lane.latestWorkStatus ?: "active", style = MaterialTheme.typography.labelMedium, color = statusColor)
                 Spacer(Modifier.weight(1f))
                 Text(
-                    lane.updatedAt,
+                    LanePresentation.timestamp(lane.updatedAt),
                     style = MaterialTheme.typography.labelSmall,
                     color = DesignTokens.textSecondary(),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
+                Spacer(Modifier.size(DesignTokens.smallSpacing))
+                Text(
+                    if (expanded) "收起" else "展开",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = DesignTokens.textSecondary(),
+                )
             }
-            Text(lane.objective, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
+            Text(
+                lane.objective,
+                style = MaterialTheme.typography.bodyLarge,
+                fontWeight = FontWeight.Medium,
+                maxLines = if (expanded) Int.MAX_VALUE else 3,
+                overflow = TextOverflow.Ellipsis,
+            )
             lane.summary?.takeIf { it.isNotEmpty() }?.let {
-                Text(it, style = MaterialTheme.typography.bodySmall, color = DesignTokens.textSecondary(), maxLines = 3, overflow = TextOverflow.Ellipsis)
+                Text(
+                    it,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = DesignTokens.textSecondary(),
+                    maxLines = if (expanded) Int.MAX_VALUE else 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
         }
     }

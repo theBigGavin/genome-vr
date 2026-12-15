@@ -150,8 +150,12 @@ struct ContentView: View {
                 .frame(minHeight: 180)
             } else {
                 ForEach(model.nodes.lanes) { lane in
-                    LaneRow(lane: lane)
-                        .background(DesignTokens.surface, in: RoundedRectangle(cornerRadius: DesignTokens.rowRadius))
+                    LaneRow(
+                        lane: lane,
+                        expanded: model.expandedLanes.contains(lane.id),
+                        onToggle: { model.toggleLane(lane.id) }
+                    )
+                    .background(DesignTokens.surface, in: RoundedRectangle(cornerRadius: DesignTokens.rowRadius))
                 }
             }
             Text("只读摘要 · 不保存节点完整历史")
@@ -187,32 +191,51 @@ private struct MetricView: View {
 
 private struct LaneRow: View {
     let lane: LaneSummary
+    let expanded: Bool
+    let onToggle: () -> Void
+
+    private var statusColor: Color {
+        switch LanePresentation.statusKind(lane.latestWorkStatus) {
+        case .success: DesignTokens.success
+        case .failure: DesignTokens.error
+        case .warning: DesignTokens.warning
+        case .active: DesignTokens.accent
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: DesignTokens.smallSpacing) {
             HStack {
                 Text(lane.latestWorkStatus ?? "active")
                     .font(.caption.weight(.medium))
-                    .foregroundStyle(DesignTokens.accent)
+                    .foregroundStyle(statusColor)
                 Spacer()
-                Text(lane.updatedAt)
+                Text(LanePresentation.timestamp(lane.updatedAt))
                     .font(.caption2)
                     .foregroundStyle(DesignTokens.textSecondary)
                     .lineLimit(1)
+                Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                    .font(.caption2)
+                    .foregroundStyle(DesignTokens.textSecondary)
             }
             Text(lane.objective)
                 .font(.body.weight(.medium))
                 .foregroundStyle(DesignTokens.text)
+                .lineLimit(expanded ? nil : 3)
                 .fixedSize(horizontal: false, vertical: true)
             if let summary = lane.summary, !summary.isEmpty {
                 Text(summary)
                     .font(.footnote)
                     .foregroundStyle(DesignTokens.textSecondary)
-                    .lineLimit(3)
+                    .lineLimit(expanded ? nil : 2)
             }
         }
         .padding(DesignTokens.rowSpacing)
+        .contentShape(Rectangle())
+        .onTapGesture(perform: onToggle)
         .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityHint(expanded ? "收起任务详情" : "展开任务详情")
         .accessibilityIdentifier("lane-\(lane.id)")
     }
 }

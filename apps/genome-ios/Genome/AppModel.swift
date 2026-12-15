@@ -8,6 +8,7 @@ final class AppModel {
     var showingSettings = false
     var isConnecting = false
     var connectionError: String?
+    var expandedLanes: Set<String> = []
 
     private let profileStore: ProfileStore
     private let keychain: KeychainStore
@@ -95,6 +96,14 @@ final class AppModel {
             await connect()
         } catch {
             connectionError = error.localizedDescription
+        }
+    }
+
+    func toggleLane(_ id: String) {
+        if expandedLanes.contains(id) {
+            expandedLanes.remove(id)
+        } else {
+            expandedLanes.insert(id)
         }
     }
 

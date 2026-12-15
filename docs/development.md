@@ -292,6 +292,7 @@ xcrun swiftc -swift-version 5 -o .agent/ios-tests/core \
   apps/genome-ios/Genome/NodeClient.swift \
   apps/genome-ios/Genome/NodeStore.swift \
   apps/genome-ios/Genome/Persistence.swift \
+  apps/genome-ios/Genome/LanePresentation.swift \
   apps/genome-ios/Tests/CoreTests.swift
 .agent/ios-tests/core
 ```

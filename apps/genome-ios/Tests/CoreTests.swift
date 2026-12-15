@@ -37,6 +37,7 @@ struct CoreTests {
         try await testHTTPClientAndPagination()
         try await testStoreRefresh()
         try testProfilePersistence()
+        try testLanePresentation()
         print("Genome iOS core tests passed")
     }
 
@@ -102,6 +103,19 @@ struct CoreTests {
         try store.save(profile)
         let restored = try store.load()
         try expect(restored == profile, "节点配置保存后无法恢复")
+    }
+
+    private static func testLanePresentation() throws {
+        try expect(LanePresentation.statusKind("succeeded") == .success, "成功状态语义错误")
+        try expect(LanePresentation.statusKind("FAILED") == .failure, "失败状态语义错误")
+        try expect(LanePresentation.statusKind("needs_intervention") == .warning, "人工介入状态语义错误")
+        try expect(LanePresentation.statusKind("running") == .active, "运行状态语义错误")
+        let timestamp = LanePresentation.timestamp(
+            "2026-12-11T08:29:40.423565+00:00",
+            timeZone: TimeZone(identifier: "Asia/Shanghai")!
+        )
+        try expect(timestamp == "12-11 16:29", "时间格式错误：\(timestamp)")
+        try expect(LanePresentation.timestamp("not-a-time") == "not-a-time", "非法时间不应被吞掉")
     }
 }
 
