@@ -344,6 +344,27 @@ fn mobile_clients_share_design_tokens_and_android_core_ci() {
         assert!(swift.contains(&format!("{kotlin_name}: CGFloat = {value}")));
         assert!(android.contains(&format!("{kotlin_name} = {value}.dp")));
     }
+    let manifest = fs::read_to_string("apps/genome-android/app/src/main/AndroidManifest.xml")
+        .expect("缺少 Android Manifest");
+    for expected in [
+        "android:icon=\"@mipmap/ic_launcher\"",
+        "android:roundIcon=\"@mipmap/ic_launcher_round\"",
+        "android.intent.action.MAIN",
+        "android.intent.category.LAUNCHER",
+    ] {
+        assert!(
+            manifest.contains(expected),
+            "Android 启动入口缺少：{expected}"
+        );
+    }
+    for path in [
+        "apps/genome-android/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml",
+        "apps/genome-android/app/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml",
+        "apps/genome-android/app/src/main/res/drawable/ic_launcher_foreground.xml",
+        "apps/genome-android/app/src/androidTest/java/com/thebiggavin/genome/NodeFlowTest.kt",
+    ] {
+        assert!(Path::new(path).is_file(), "缺少 Android 验收资源：{path}");
+    }
     let workflow = fs::read_to_string(".github/workflows/ci.yml").expect("缺少 CI 工作流");
     for expected in ["android-core:", "./gradlew :core:test --no-daemon"] {
         assert!(

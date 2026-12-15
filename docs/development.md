@@ -309,4 +309,6 @@ Android 工程位于 `apps/genome-android/`，使用 Kotlin、Compose、OkHttp �
 
 双端颜色、间距、圆角和组件尺寸以 `apps/design-tokens.json` 为基线；文档测试同时检查 iOS／Android 实现数值，防止漂移。CI 的 `android-core` 在 Ubuntu 上使用 JDK 21 运行 JVM 核心测试。
 
-设备验收通过任务自有的 Android 模拟器进行，不抢占已有模拟器，也不因实体手机出现在 ADB 中就自动使用。APK 构建、截图文件存在和启动回执都不能替代人工观察界面与交互。锁屏、切网、后台和功耗分别记录。
+设备验收优先使用任务自有的 Android 模拟器；实体手机必须由用户明确指定。本次用户指定 ZTE A2023P 后，使用 `app/src/androidTest/.../NodeFlowTest.kt` 驱动真实 Compose 控件，避免键盘遮挡下的坐标误点。测试通过 instrumentation 参数读取网关 token、STCP secretKey 和 frps token，输出不得打印这些值。构建测试 APK 后使用 `adb -s <序列号> install` 和 `am instrument` 显式限定设备，不使用会安装到所有设备的 Gradle install 任务。
+
+APK 构建、截图文件存在和启动回执都不能替代界面观察与交互。锁屏、前后台、frpc 重启、切网、长期后台、图标视觉和功耗分别记录。

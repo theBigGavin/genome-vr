@@ -1,6 +1,6 @@
 package com.thebiggavin.genome
 
-import java.time.Instant
+import java.time.OffsetDateTime
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
@@ -18,6 +18,8 @@ object LanePresentation {
     @JvmStatic
     @JvmOverloads
     fun timestamp(raw: String, zone: ZoneId = ZoneId.systemDefault()): String = runCatching {
-        DateTimeFormatter.ofPattern("MM-dd HH:mm").withZone(zone).format(Instant.parse(raw))
+        DateTimeFormatter.ofPattern("MM-dd HH:mm").withZone(zone).format(
+            OffsetDateTime.parse(raw, DateTimeFormatter.ISO_OFFSET_DATE_TIME).toInstant()
+        )
     }.getOrDefault(raw)
 }

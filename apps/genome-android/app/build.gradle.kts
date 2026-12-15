@@ -14,8 +14,9 @@ android {
         applicationId = "com.thebiggavin.genome"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "0.11.1"
+        versionCode = 3
+        versionName = "0.11.2"
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
     compileOptions {
@@ -42,4 +43,7 @@ dependencies {
     debugImplementation(libs.compose.ui.tooling)
     testImplementation(libs.junit)
     testImplementation(libs.mockwebserver)
+    androidTestImplementation(libs.compose.ui.test.junit4)
+    androidTestImplementation(libs.test.ext.junit)
+    androidTestImplementation(libs.test.runner)
 }

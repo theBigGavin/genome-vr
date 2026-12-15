@@ -35,4 +35,6 @@ cd apps/genome-android
 ./gradlew assembleDebug
 ```
 
-App 只允许 `127.0.0.1`／`localhost` 的明文 HTTP，其他域名仍禁止明文。App 不提供派单、审批、写文件、完整日志或 Evidence payload 下载。模拟器／真机 UI、锁屏、切网、后台和功耗必须单独验收，不能由编译或宿主 STCP 结果推断。
+App 只允许 `127.0.0.1`／`localhost` 的明文 HTTP，其他域名仍禁止明文。App 不提供派单、审批、写文件、完整日志或 Evidence payload 下载。
+
+`app/src/androidTest/.../NodeFlowTest.kt` 在指定真机上驱动真实配置、Keystore、frpc 和节点读取，并验证 Android 运行时的纳秒时间解析。运行时使用 instrumentation 参数 `gateway`、`frpSecret`、`frpsToken` 传入秘密，不得打印参数值；构建与执行均通过 `adb -s <序列号>` 显式限定设备。启动图标、Lane 交互、锁屏、切网、后台和功耗分别验收，不能由编译或宿主 STCP 结果推断。
