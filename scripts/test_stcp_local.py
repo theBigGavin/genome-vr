@@ -89,7 +89,7 @@ def main() -> None:
         run(["ssh", "mini1", f"mkdir -p {shlex.quote(REMOTE)}"], timeout=30)
         run(
             ["scp", str(TOOLS / "bin" / "frpc"), f"mini1:{shlex.quote(REMOTE + '/frpc')}"],
-            timeout=60,
+            timeout=180,
         )
         visitor_config = f'''serverAddr = "{host_ip}"
 serverPort = {frps_port}
