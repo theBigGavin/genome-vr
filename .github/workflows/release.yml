@@ -18,7 +18,7 @@ jobs:
   build:
     env:
       RELEASE_VERSION: ${{ inputs.version || github.ref_name }}
-      TMPDIR: ${{ runner.workspace }}/genome-tmp
+      TMPDIR: ${{ github.workspace }}/genome-tmp
     strategy:
       fail-fast: false
       matrix:
