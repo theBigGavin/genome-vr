@@ -29,6 +29,7 @@ genome report efficiency
 | 文件与命令审批 | 宿主审批器；服务使用 `approvals` / `approve` | 写入和命令默认需要明确批准 | 只能批准或拒绝具体请求，没有全局“关闭审批” |
 | 后台执行 | 安装并运行 `genomed`；确认提案后由服务接管 | 退出客户端不取消后台任务 | 停止服务会停止新执行；恢复仍按原 DAG 和确认进行 |
 | Evidence 与证据时效 | WorkStore 和宿主验收器 | 始终启用 | 不提供关闭开关；不能绕过当前工作单、真实结果或时序要求 |
+| loopback 只读网关 | `[gateway]` 的 `enabled`、`bind`、`auth_token` 与资源限额 | 默认关闭，不监听 TCP | 仅在 loopback 启用；必须配置独立 token；支持版本、游标分页、限流和 doctor，不支持写入 |
 | 代理 | `proxy.mode`、`proxy.url`、`proxy.no_proxy` | 默认跟随系统代理 | 可设为 `off` 或显式 `url`，并配置排除规则 |
 
 ## 3. 不应混淆的边界

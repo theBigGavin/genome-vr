@@ -16,15 +16,21 @@ use tokio::{
 };
 use uuid::Uuid;
 
+mod read_api;
+use read_api::{
+    evidence_page_response, lane_page_response, log_summary_response, session_events_response,
+    work_item_page_response,
+};
+
 use crate::{
     background::{BackgroundEvent, BackgroundResult},
-    config::WorkspaceConfig,
+    config::{GatewayConfig, WorkspaceConfig},
     context::build_context,
     discussion::ProposalAction,
     lifecycle::{AppPaths, DaemonRequest, DaemonResponse},
     model::{HttpProvider, Message, StreamEvent},
     orchestrator::Orchestrator,
-    session::Session,
+    session::{Session, read_event_page},
     tool::{CommandApprover, McpApprover, RunRunbookTool, Tool, WriteApprover},
     work::WorkStore,
 };
@@ -176,6 +182,7 @@ pub struct DaemonRuntime {
     pub orchestrator: Orchestrator<HttpProvider>,
     pub background_events: tokio::sync::mpsc::UnboundedReceiver<BackgroundEvent>,
     pub approvals: ApprovalHub,
+    pub gateway: GatewayConfig,
     pub workspace: WorkspaceConfig,
     pub workspace_fallback: PathBuf,
     pub model: String,
@@ -255,6 +262,15 @@ async fn run_inner(runtime: DaemonRuntime) -> anyhow::Result<()> {
             let _ = background_sender.send(event);
         }
     });
+    let mut gateway = if runtime.gateway.enabled {
+        let paths = runtime.paths.clone();
+        let config = runtime.gateway.clone();
+        Some(tokio::task::spawn_local(async move {
+            crate::lifecycle::access::serve(paths, config).await
+        }))
+    } else {
+        None
+    };
     let approvals = runtime.approvals;
     let stop = Arc::new(Notify::new());
     println!("Genome 服务已启动：{}", socket.display());
@@ -262,6 +278,18 @@ async fn run_inner(runtime: DaemonRuntime) -> anyhow::Result<()> {
     loop {
         tokio::select! {
             _ = stop.notified() => break,
+            result = async {
+                match &mut gateway {
+                    Some(task) => match task.await {
+                        Ok(result) => result,
+                        Err(error) => Err(anyhow::anyhow!("只读网关任务失败：{error}")),
+                    },
+                    None => std::future::pending::<anyhow::Result<()>>().await,
+                }
+            } => {
+                result.context("只读网关运行失败")?;
+                bail!("只读网关意外退出");
+            }
             accepted = listener.accept() => {
                 let (stream, _) = accepted.context("接受服务连接失败")?;
                 let state = Arc::clone(&state);
@@ -431,6 +459,34 @@ async fn handle_connection(
                     message: sessions.join("\n"),
                     data: serde_json::json!({ "current": current, "sessions": sessions }),
                 }
+            }
+            DaemonRequest::SessionEvents { id, after, limit } => {
+                let state = state.lock().await;
+                session_events_response(&state, &id, after, limit)?
+            }
+            DaemonRequest::LanePage { cursor, limit } => {
+                let state = state.lock().await;
+                lane_page_response(&state, cursor.as_deref(), limit)?
+            }
+            DaemonRequest::WorkItemPage {
+                lane_id,
+                cursor,
+                limit,
+            } => {
+                let state = state.lock().await;
+                work_item_page_response(&state, &lane_id, cursor.as_deref(), limit)?
+            }
+            DaemonRequest::EvidencePage {
+                work_item_id,
+                cursor,
+                limit,
+            } => {
+                let state = state.lock().await;
+                evidence_page_response(&state, &work_item_id, cursor.as_deref(), limit)?
+            }
+            DaemonRequest::LogSummary => {
+                let state = state.lock().await;
+                log_summary_response(&state)?
             }
             DaemonRequest::NewSession => {
                 let mut state = state.lock().await;

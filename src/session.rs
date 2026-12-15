@@ -1,6 +1,6 @@
 use std::{
-    fs::{self, OpenOptions},
-    io::Write,
+    fs::{self, File, OpenOptions},
+    io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
 };
 
@@ -181,6 +181,70 @@ impl Session {
     }
 }
 
+/// 只读访问层使用的单条 Session 事件；调用方决定如何裁剪正文。
+#[derive(Debug)]
+pub struct SessionEventRecord {
+    pub seq: u64,
+    pub recorded_at: Option<DateTime<Utc>>,
+    pub message: Message,
+}
+
+#[derive(Debug)]
+pub struct SessionEventPage {
+    pub events: Vec<SessionEventRecord>,
+    pub has_more: bool,
+}
+
+/// 按持久化序号读取一页，不创建或修改 Session，也不依赖一次性广播。
+pub fn read_event_page(
+    path: &Path,
+    after: Option<u64>,
+    limit: usize,
+) -> anyhow::Result<SessionEventPage> {
+    if limit == 0 {
+        bail!("Session 事件分页大小必须大于 0");
+    }
+    let reader = BufReader::new(
+        File::open(path)
+            .with_context(|| format!("无法读取 Session 事件文件：{}", path.display()))?,
+    );
+    let mut events = Vec::with_capacity(limit.min(100));
+    let mut has_more = false;
+    let mut legacy_seq = 0_u64;
+    for (index, line) in reader.lines().enumerate() {
+        let line = line.with_context(|| format!("无法读取 Session 第 {} 行", index + 1))?;
+        if line.len() > 2_000_000 {
+            bail!("Session 第 {} 行超过 2 MB 读取上限", index + 1);
+        }
+        if line.trim().is_empty() {
+            continue;
+        }
+        let record: StoredRecord = serde_json::from_str(&line)
+            .with_context(|| format!("会话文件第 {} 行不是有效记录", index + 1))?;
+        let (seq, recorded_at, message) = match record {
+            StoredRecord::Event(event) => (event.seq, Some(event.recorded_at), event.message),
+            StoredRecord::LegacyMessage(message) => {
+                let seq = legacy_seq;
+                legacy_seq += 1;
+                (seq, None, message)
+            }
+        };
+        if after.is_some_and(|cursor| seq <= cursor) {
+            continue;
+        }
+        if events.len() == limit {
+            has_more = true;
+            break;
+        }
+        events.push(SessionEventRecord {
+            seq,
+            recorded_at,
+            message,
+        });
+    }
+    Ok(SessionEventPage { events, has_more })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -223,6 +287,33 @@ mod tests {
             Some("测试系统规则")
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn event_pages_resume_after_the_last_persisted_sequence() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("session.jsonl");
+        let mut session = Session::load_or_create(&path, "系统规则")?;
+        let checkpoint = session.messages().len();
+        session.messages_mut().extend([
+            Message::text("user", "第一条"),
+            Message::text("assistant", "第二条"),
+        ]);
+        session.commit(checkpoint)?;
+
+        let first = read_event_page(&path, None, 2)?;
+        assert_eq!(first.events.len(), 2);
+        assert!(first.has_more);
+        assert_eq!(first.events[0].seq, 0);
+        assert_eq!(first.events[1].seq, 1);
+        let second = read_event_page(&path, Some(first.events[1].seq), 2)?;
+        assert_eq!(second.events.len(), 1);
+        assert_eq!(second.events[0].seq, 2);
+        assert!(!second.has_more);
+        let empty = read_event_page(&path, Some(2), 2)?;
+        assert!(empty.events.is_empty());
+        assert!(!empty.has_more);
         Ok(())
     }
 

@@ -70,6 +70,36 @@ pub struct Config {
 
     #[serde(default)]
     pub logging: LoggingConfig,
+
+    #[serde(default)]
+    pub gateway: GatewayConfig,
+}
+
+/// loopback 只读网关；凭据只从本地扩展读取，不进入展示或日志。
+#[derive(Clone, Deserialize)]
+#[serde(default)]
+pub struct GatewayConfig {
+    pub enabled: bool,
+    pub bind: String,
+    pub auth_token: Option<String>,
+    pub request_timeout_ms: u64,
+    pub requests_per_second: u32,
+    pub burst: u32,
+    pub max_page_size: usize,
+}
+
+impl Default for GatewayConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bind: "127.0.0.1:18080".to_owned(),
+            auth_token: None,
+            request_timeout_ms: 5_000,
+            requests_per_second: 20,
+            burst: 40,
+            max_page_size: 100,
+        }
+    }
 }
 
 #[derive(Clone, Deserialize)]
@@ -177,6 +207,8 @@ struct RawConfig {
     routing: crate::model_routing::ModelRoutingConfig,
     #[serde(default)]
     logging: LoggingConfig,
+    #[serde(default)]
+    gateway: GatewayConfig,
     #[serde(default)]
     model: Option<ModelField>,
 }
@@ -510,8 +542,37 @@ impl Config {
             models: raw.models,
             routing: raw.routing,
             logging: raw.logging,
+            gateway: raw.gateway,
         };
 
+        let bind = config
+            .gateway
+            .bind
+            .parse::<std::net::SocketAddr>()
+            .context("gateway.bind 必须是明确的 IP:端口")?;
+        if !bind.ip().is_loopback() {
+            bail!("gateway.bind 只能绑定 loopback 地址，不得监听局域网或公网");
+        }
+        if config.gateway.enabled {
+            let token = config
+                .gateway
+                .auth_token
+                .as_deref()
+                .map(str::trim)
+                .filter(|token| !token.is_empty())
+                .context("启用 gateway 时必须在 config.extends.toml 配置 auth_token")?;
+            if token.chars().count() < 16 {
+                bail!("gateway.auth_token 至少需要 16 个字符");
+            }
+        }
+        if config.gateway.request_timeout_ms == 0
+            || config.gateway.requests_per_second == 0
+            || config.gateway.burst == 0
+            || config.gateway.max_page_size == 0
+            || config.gateway.max_page_size > 500
+        {
+            bail!("gateway 的超时、速率和 burst 必须大于 0，max_page_size 必须在 1..=500");
+        }
         if config.workspace.scan_timeout_ms == 0 {
             bail!("workspace.scan_timeout_ms 必须大于 0");
         }
@@ -607,6 +668,70 @@ fn merge_toml(base: &mut toml::Value, overlay: toml::Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gateway_requires_loopback_and_a_private_credential() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("gateway.toml");
+        fs::write(
+            &path,
+            r#"base_url = "http://localhost:1234"
+api_key = "secret"
+model = "test"
+"#,
+        )?;
+        let defaults = Config::load_layers(std::slice::from_ref(&path))?;
+        assert!(!defaults.gateway.enabled);
+        assert_eq!(defaults.gateway.bind, "127.0.0.1:18080");
+        assert_eq!(defaults.gateway.max_page_size, 100);
+
+        fs::write(
+            &path,
+            r#"base_url = "http://localhost:1234"
+api_key = "secret"
+model = "test"
+[gateway]
+enabled = true
+auth_token = "short"
+"#,
+        )?;
+        assert!(Config::load_layers(std::slice::from_ref(&path)).is_err());
+
+        fs::write(
+            &path,
+            r#"base_url = "http://localhost:1234"
+api_key = "secret"
+model = "test"
+[gateway]
+enabled = true
+bind = "0.0.0.0:18080"
+auth_token = "0123456789abcdef"
+"#,
+        )?;
+        let error = match Config::load_layers(std::slice::from_ref(&path)) {
+            Ok(_) => panic!("非 loopback 地址必须被拒绝"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("loopback"));
+
+        fs::write(
+            &path,
+            r#"base_url = "http://localhost:1234"
+api_key = "secret"
+model = "test"
+[gateway]
+enabled = true
+auth_token = "0123456789abcdef"
+"#,
+        )?;
+        let enabled = Config::load_layers(std::slice::from_ref(&path))?;
+        assert!(enabled.gateway.enabled);
+        assert_eq!(
+            enabled.gateway.auth_token.as_deref(),
+            Some("0123456789abcdef")
+        );
+        Ok(())
+    }
 
     #[test]
     fn limits_have_defaults_and_can_be_overridden() {

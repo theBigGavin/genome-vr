@@ -238,3 +238,11 @@ default = "/path/to/your/project"
 启用 `vertical_slicing` 时，新任务在确认前生成结构化 `TaskPlan`，包含任务类型、事实、未决问题、能力缺口、备选方案、选定路径、切片、风险、自然语言预算和数值 `execution_budget`。切片同时保留散文说明与产物输入输出、独占资源、结构化验收、重试及失败策略。规划只开放 `read_file`、`list_dir`、`search_text` 和无副作用的 `probe_capability`，不开放写文件、命令执行或未知副作用的 MCP。规划原始 JSON 作为 Discussion 笔记保存并参与目标版本哈希，执行直接采用已确认切片，不重复调用规划模型；讨论后会更新规划，旧提案没有结构化笔记时保留原有一次性切片规划路径。无效或截断的规划 JSON 最多进行一次紧凑修复，修复请求包含实际解析或宿主校验错误、受支持测试形式及 `inputs`／`outputs` 禁交集要求；修复后仍无效则明确失败，不静默退化为单切片。校验错误包含具体的非法测试程序和参数，便于定位。预算默认值、硬上限、并行窗口、熔断及结构化验收见[执行、恢复与证据](execution-and-evidence.md)。
 
 能力过滤不是操作系统沙箱。文件路径 canonicalize 检查、命令白名单和 TUI 审批共同构成应用层边界；执行不受信任项目时仍应使用操作系统级隔离。
+
+## 12. loopback 只读网关
+
+`[gateway]` 控制可选的节点 HTTP 只读接口，默认 `enabled = false`，不监听 TCP。`bind` 只接受数字 loopback `IP:端口`，默认 `127.0.0.1:18080`；启用时必须在本地扩展中设置至少 16 字符的独立 `auth_token`，不得写入入库配置。
+
+`request_timeout_ms`、`requests_per_second` 和 `burst` 必须大于零；`max_page_size` 必须在 1–500，默认 100。模型配置向导会保留该表，`config show` 显示生效值与“已配置（隐藏）”，不显示 token。修改后需要重启服务，doctor 会检查已启用网关的真实认证读取。
+
+完整端点、游标、错误、摘要裁剪和安全边界见[loopback 只读节点接口](access.md)。

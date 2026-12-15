@@ -16,6 +16,15 @@ request_timeout_ms = 180000
 # 默认仅记录摘要；true 仍需 DEBUG/TRACE 级别，且可能包含敏感内容。
 model_content = false
 
+[gateway]
+# 默认关闭；只允许 loopback。启用时在 config.extends.toml 设置独立 auth_token。
+enabled = false
+bind = "127.0.0.1:18080"
+request_timeout_ms = 5000
+requests_per_second = 20
+burst = 40
+max_page_size = 100
+
 [tools]
 builtin = [
     "read_file",

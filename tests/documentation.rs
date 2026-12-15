@@ -7,6 +7,7 @@ const REQUIRED_DOCUMENTS: &[&str] = &[
     "AGENTS.md",
     "docs/genome-design.md",
     "docs/architecture.md",
+    "docs/access.md",
     "docs/configuration.md",
     "docs/capabilities.md",
     "docs/execution-and-evidence.md",
@@ -271,4 +272,25 @@ fn ci_workflow_quotes_yaml_mapping_colons_in_run_commands() {
             index + 1
         );
     }
+}
+
+#[test]
+fn loopback_access_is_documented_as_authenticated_and_read_only() {
+    let document = fs::read_to_string("docs/access.md").expect("缺少只读访问文档");
+    for expected in [
+        "enabled = true",
+        "auth_token",
+        "X-Genome-Protocol: 1",
+        "next_cursor",
+        "has_more",
+        "不包含日志正文",
+        "仍是后续阶段",
+    ] {
+        assert!(document.contains(expected), "只读访问文档缺少：{expected}");
+    }
+    let implementation = fs::read_to_string("src/lifecycle/access.rs").expect("缺少访问层实现");
+    assert!(implementation.contains("DaemonRequest::Status"));
+    assert!(implementation.contains("DaemonRequest::SessionEvents"));
+    assert!(!implementation.contains("DaemonRequest::Prompt"));
+    assert!(!implementation.contains("DaemonRequest::Approve"));
 }

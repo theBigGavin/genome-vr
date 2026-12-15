@@ -15,6 +15,7 @@ Genome 是一个纯 Rust 编写的长期工程智能体。它面向“同一会�
 - **DAG 有硬边界**：产物依赖、共享资源和结构化验收由宿主解析；切片数、固定并行窗口、领取、恢复、累计耗时及重复错误均有预算，熔断后明确标记人工处理。
 - **宿主掌握最终裁决权**：能力过滤、审批、工具执行、测试证据、证据时效和状态迁移由 Rust 实施，模型自述不等于事实；测试验收只读独立结构化载荷，不解析展示文本。
 - **能力按 Lane 隔离**：角色、Skill 和 MCP 可按类型配置；过滤快照不会影响其他 Lane。
+- **loopback 只读接口**：默认关闭，启用后通过独立 Bearer 凭据、版本协商、稳定游标和限流读取节点状态、Lane、工作单与 Evidence 摘要；不支持远程写入。
 
 ## 快速开始
 
@@ -89,7 +90,7 @@ cargo test --test real_model_routing -- --ignored --nocapture --test-threads=1
 
 # Python 留出场景还需要 PATH 中可用的 pytest。
 # 全量时间序列按场景独立归档每轮 WorkStore 与日志：
-python3 scripts/run_evaluation.py --suite real --release v0.8.0 --repeat 2
+python3 scripts/run_evaluation.py --suite real --release v0.9.0 --repeat 2
 ```
 
 测试约定与新增能力的方法见[开发指南](docs/development.md)。GitHub Actions 会在 push 和 pull request 时自动执行同一套默认质量门禁，真实模型测试不在 CI 中运行。
@@ -99,6 +100,7 @@ python3 scripts/run_evaluation.py --suite real --release v0.8.0 --repeat 2
 - [Genome 总体设计基线](docs/genome-design.md)：产品、概念、目标架构、数据、资源、安全、运维和阶段退出门禁。
 - [Genome 工程守则](AGENTS.md)：修改本项目的智能体必须遵守的一页式工程约束。
 - [架构总览](docs/architecture.md)：控制面、执行面、数据权属、模块边界和并发模型。
+- [loopback 只读节点接口](docs/access.md)：默认关闭的认证只读 API、版本协商、游标、限流、资源和隐私边界。
 - [应用场景：手机 App 内嵌 frpc 管理设备集群](docs/scenarios/app-cluster.md)：frps／STCP 组网、定向派单、远程审批、手机断连恢复和分阶段落地；当前仅为设计。
 - [能力、开关与生效值](docs/capabilities.md)：用户可读的默认行为、配置入口、查看方法和安全边界。
 - [配置设计](docs/configuration.md)：固定三层、合并规则、Lane 角色、Skill、MCP 与安全边界。

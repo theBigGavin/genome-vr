@@ -7,7 +7,7 @@ use chrono::Utc;
 use genome_vr::{
     agent::AgentLimits,
     background::BackgroundEvent,
-    config::WorkspaceConfig,
+    config::{GatewayConfig, WorkspaceConfig},
     lifecycle::{
         AppPaths,
         daemon::{ApprovalHub, ServiceCommandApprover, ServiceMcpApprover, ServiceWriteApprover},
@@ -36,6 +36,7 @@ pub(super) struct Host {
     pub orchestrator: Orchestrator<HttpProvider>,
     pub background_events: tokio::sync::mpsc::UnboundedReceiver<BackgroundEvent>,
     pub approval_hub: Option<ApprovalHub>,
+    pub gateway_config: GatewayConfig,
     pub workspace_config: WorkspaceConfig,
     pub default_workspace: PathBuf,
     pub model_name: String,
@@ -65,6 +66,7 @@ pub(super) async fn bootstrap(
     let mcp_config = config.mcp.clone();
     let mut skills_config = config.skills.clone();
     let orchestration_config = config.orchestration.clone();
+    let gateway_config = config.gateway.clone();
     let workspace_config = config.workspace.clone();
     let lane_profiles = config.lanes.clone();
     if !paths.is_development() {
@@ -194,6 +196,7 @@ pub(super) async fn bootstrap(
         orchestrator,
         background_events,
         approval_hub,
+        gateway_config,
         workspace_config,
         default_workspace,
         model_name,

@@ -240,3 +240,15 @@ genome service logs
 - 服务 Socket 不存在：检查服务是否安装、是否异常退出；
 - 待审批任务：运行 `genome approvals`，不要重复提交相同任务；
 - 更新失败：查看 `backups/` 和自动恢复输出，必要时执行 `genome update --rollback`。
+
+## 9. 可选 loopback 只读网关
+
+默认安装不监听 TCP。需要本机工具或后续 STCP 节点通道时，在 `config/config.extends.toml` 配置 `[gateway]`，设置 `enabled = true`、loopback `bind` 和独立 `auth_token`，然后执行：
+
+```bash
+genome service restart
+genome doctor --require-service
+genome config show
+```
+
+doctor 在启用状态下使用 Bearer 凭据直接读取 `/v1/status`，不经过系统代理；`config show` 不显示 token。接口不支持远程派单、审批、写文件或日志正文。字段和本地 curl 示例见[loopback 只读节点接口](access.md)。

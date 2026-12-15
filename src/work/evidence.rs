@@ -117,6 +117,53 @@ impl WorkStore {
         Ok(records)
     }
 
+    pub fn evidence_for_work_item_page(
+        &self,
+        work_item_id: &str,
+        after: Option<(DateTime<Utc>, String)>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<EvidenceRecord>> {
+        let has_cursor = after.is_some();
+        let (created_at, id) = after
+            .map(|(created_at, id)| (created_at.to_rfc3339(), id))
+            .unwrap_or_default();
+        let limit = i64::try_from(limit).context("Evidence 分页大小超出范围")?;
+        let mut statement = self.connection.prepare(
+            "SELECT id, work_item_id, kind, artifact_location, content_hash, description, payload_json, created_at
+             FROM evidence
+             WHERE work_item_id = ?1
+               AND (?2 = 0 OR created_at > ?3 OR (created_at = ?3 AND id > ?4))
+             ORDER BY created_at, id LIMIT ?5",
+        )?;
+        let records = statement
+            .query_map(
+                params![work_item_id, has_cursor as i64, created_at, id, limit],
+                |row| {
+                    let created_at = row.get::<_, String>(7)?;
+                    let created_at =
+                        DateTime::parse_from_rfc3339(&created_at).map_err(|error| {
+                            rusqlite::Error::FromSqlConversionFailure(
+                                7,
+                                rusqlite::types::Type::Text,
+                                Box::new(error),
+                            )
+                        })?;
+                    Ok(EvidenceRecord {
+                        id: row.get(0)?,
+                        work_item_id: row.get(1)?,
+                        kind: row.get(2)?,
+                        artifact_location: row.get(3)?,
+                        content_hash: row.get(4)?,
+                        description: row.get(5)?,
+                        payload_json: row.get(6)?,
+                        created_at: created_at.with_timezone(&Utc),
+                    })
+                },
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(records)
+    }
+
     pub fn delete_evidence_for_work_item(&self, work_item_id: &str) -> anyhow::Result<()> {
         self.connection.execute(
             "DELETE FROM evidence WHERE work_item_id = ?1",

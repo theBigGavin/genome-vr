@@ -25,6 +25,8 @@ Genome 解决的是长期协作问题，而不只是单次提示词补全：
 
 本地 TUI 与附着 TUI 复用同一 Ratatui 呈现层，genomed 持有配置、工具、Skill、MCP、Session、Orchestrator 和恢复逻辑。流式协议发送模型文本、阶段、工具事件、后台事件和完成事件；客户端断开只停止写回，不取消主请求或后台 Lane。服务统一消费后台完成事件，先把成功或失败写入发起任务的 Session，再向附着的客户端广播，不依赖后续对话触发持久化。服务审批通过 broker 投递给客户端，超时或未知审批 ID 均拒绝。服务使用 `LocalSet` 在同一本地执行上下文持有非 `Sync` 的 SQLite / Orchestrator 状态，不把它强行跨线程共享。欢迎页使用内嵌的 Chafa 真彩色 ANSI 素材，`ansi-to-tui` 负责样式转换，并根据终端尺寸选择完整或紧凑图，不引入运行时图片或 Chafa 依赖。安装目录由 `AppPaths` 统一裁决；源码运行保留仓库配置，安装运行使用用户数据目录。
 
+可选的 loopback 只读网关由 genomed 同生命周期托管。HTTP 层只处理认证、版本协商、限流、超时和分页参数，再通过现有 Unix Socket 调用 genomed 的只读命令；它不直接打开数据库，不提供 Prompt、审批或文件写入入口。daemon 的 `read_api` 子模块负责从 WorkStore 和 Session 生成有界摘要。
+
 ```text
 用户 / TUI / 服务客户端
     │
@@ -65,6 +67,8 @@ Genome 解决的是长期协作问题，而不只是单次提示词补全：
 | `src/lifecycle.rs` | 安装／开发目录、配置初始化、本地服务协议 | 任务路由、模型验收 |
 | `src/lifecycle/config_wizard.rs` | 交互配置向导、脱敏摘要、原子编辑和密钥无回显读取 | 新增第四层配置或明文展示密钥 |
 | `src/lifecycle/daemon.rs` | Unix Socket、服务对话、后台结果写回和审批 broker | 默认批准、跨线程强行共享 SQLite |
+| `src/lifecycle/access.rs` | loopback HTTP 只读适配、认证、版本、限流、超时和分页参数 | 直接读写 WorkStore、远程执行、审批或暴露 Unix Socket |
+| `src/lifecycle/daemon/read_api.rs` | Session／Lane／工作单／Evidence 的有界摘要和游标读取 | 任务状态修改、完整日志或工具参数外发 |
 | `src/lifecycle/doctor.rs` | 目录、配置、权限、WorkStore 和服务健康检查 | 自动删除或改写用户数据 |
 | `src/lifecycle/service.rs` | launchd 注册、启停、状态、日志与卸载 | 任务调度与执行 |
 | `src/lifecycle/update.rs` | Release 下载校验、备份、替换、验收与回滚 | 无备份覆盖用户配置和工作数据 |

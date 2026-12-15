@@ -1,5 +1,6 @@
 //! 安装后的目录、配置初始化与本地服务协议。
 
+pub mod access;
 pub mod config_wizard;
 pub mod daemon;
 pub mod doctor;
@@ -269,16 +270,50 @@ pub enum DaemonRequest {
     Health,
     Status,
     Events,
-    StreamPrompt { text: String },
+    StreamPrompt {
+        text: String,
+    },
     Sessions,
+    SessionEvents {
+        id: String,
+        after: Option<u64>,
+        limit: usize,
+    },
+    LanePage {
+        cursor: Option<String>,
+        limit: usize,
+    },
+    WorkItemPage {
+        lane_id: String,
+        cursor: Option<String>,
+        limit: usize,
+    },
+    EvidencePage {
+        work_item_id: String,
+        cursor: Option<String>,
+        limit: usize,
+    },
+    LogSummary,
     NewSession,
-    UseSession { id: String },
+    UseSession {
+        id: String,
+    },
     History,
-    Prompt { text: String },
+    Prompt {
+        text: String,
+    },
     Approvals,
-    Approve { id: String, approved: bool },
-    ResolveIntervention { lane_id: String, resolution: String },
-    Runbook { book: crate::runbook::Runbook },
+    Approve {
+        id: String,
+        approved: bool,
+    },
+    ResolveIntervention {
+        lane_id: String,
+        resolution: String,
+    },
+    Runbook {
+        book: crate::runbook::Runbook,
+    },
     Stop,
 }
 

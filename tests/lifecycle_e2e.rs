@@ -654,4 +654,388 @@ fn launchd_registration_and_uninstall_use_isolated_plist_and_command() -> anyhow
     Ok(())
 }
 
+#[tokio::test]
+async fn loopback_read_gateway_enforces_auth_version_pagination_and_rate_limits()
+-> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let address = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+    let mut local = fs::read_to_string(fixture.paths.local_config())?;
+    local.push_str(&format!(
+        "\n[gateway]\nenabled = true\nbind = \"{address}\"\nauth_token = \"integration-gateway-token\"\nrequest_timeout_ms = 5000\nrequests_per_second = 1000\nburst = 1000\nmax_page_size = 2\n"
+    ));
+    fs::write(fixture.paths.local_config(), local)?;
+    let child = Command::new(fixture.prefix.join("bin/genomed"))
+        .env("GENOME_HOME", fixture.paths.root())
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut child = ChildGuard(Some(child));
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if daemon_request(&fixture.paths, DaemonRequest::Health)
+            .await
+            .is_ok()
+        {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "服务启动超时");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let client = reqwest::Client::builder().no_proxy().build()?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let version = loop {
+        if let Ok(response) = client
+            .get(format!("http://{address}/v1/version"))
+            .send()
+            .await
+            && response.status() == reqwest::StatusCode::OK
+        {
+            break response.json::<serde_json::Value>().await?;
+        }
+        assert!(std::time::Instant::now() < deadline, "网关启动超时");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(version["protocol"], 1);
+    assert_eq!(version["read_only"], true);
+    assert_eq!(version["version"], env!("CARGO_PKG_VERSION"));
+
+    let (status, _) = gateway_get(&client, address, "/v1/status", None, None).await?;
+    assert_eq!(status, reqwest::StatusCode::UNAUTHORIZED);
+    let (status, _) = gateway_get(
+        &client,
+        address,
+        "/v1/status",
+        Some("integration-gateway-token"),
+        Some("2"),
+    )
+    .await?;
+    assert_eq!(status, reqwest::StatusCode::BAD_REQUEST);
+    let (status, body) = gateway_get(
+        &client,
+        address,
+        "/v1/status",
+        Some("integration-gateway-token"),
+        Some("1"),
+    )
+    .await?;
+    assert_eq!(status, reqwest::StatusCode::OK);
+    assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(body["pending_approval_count"], 0);
+    assert!(body.get("pending_approvals").is_none());
+    for path in [
+        "/v1/lanes?limit=3",
+        "/v1/lanes?cursor=invalid",
+        "/v1/sessions/not-found/events",
+    ] {
+        let (status, _) = gateway_get(
+            &client,
+            address,
+            path,
+            Some("integration-gateway-token"),
+            Some("1"),
+        )
+        .await?;
+        assert_eq!(status, reqwest::StatusCode::BAD_REQUEST, "路径：{path}");
+    }
+
+    let mut session_ids = vec!["default".to_owned()];
+    for _ in 0..2 {
+        let created = daemon_request(&fixture.paths, DaemonRequest::NewSession).await?;
+        session_ids.push(created.data["id"].as_str().unwrap().to_owned());
+    }
+    daemon_request(
+        &fixture.paths,
+        DaemonRequest::UseSession {
+            id: "default".to_owned(),
+        },
+    )
+    .await?;
+    let session_path = fixture.paths.sessions_dir().join("default.jsonl");
+    let mut session = genome_vr::session::Session::load_or_create(&session_path, "ignored")?;
+    let checkpoint = session.messages().len();
+    session.messages_mut().extend([
+        genome_vr::model::Message::text("user", "第一条事件"),
+        genome_vr::model::Message::text("assistant", "第二条事件"),
+    ]);
+    session.commit(checkpoint)?;
+
+    let (_, first_sessions) = gateway_get(
+        &client,
+        address,
+        "/v1/sessions?limit=2",
+        Some("integration-gateway-token"),
+        Some("1"),
+    )
+    .await?;
+    assert_eq!(first_sessions["items"].as_array().unwrap().len(), 2);
+    assert_eq!(first_sessions["has_more"], true);
+    let cursor = first_sessions["next_cursor"].as_str().unwrap();
+    let (_, remaining_sessions) = gateway_get(
+        &client,
+        address,
+        &format!("/v1/sessions?limit=2&cursor={cursor}"),
+        Some("integration-gateway-token"),
+        Some("1"),
+    )
+    .await?;
+    let mut actual_sessions = first_sessions["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item.as_str().unwrap().to_owned())
+        .collect::<Vec<_>>();
+    actual_sessions.extend(
+        remaining_sessions["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item.as_str().unwrap().to_owned()),
+    );
+    session_ids.sort();
+    actual_sessions.sort();
+    assert_eq!(actual_sessions, session_ids);
+    assert_eq!(remaining_sessions["has_more"], false);
+
+    let (_, first_events) = gateway_get(
+        &client,
+        address,
+        "/v1/sessions/default/events?limit=2",
+        Some("integration-gateway-token"),
+        Some("1"),
+    )
+    .await?;
+    assert_eq!(first_events["items"][0]["seq"], 0);
+    assert_eq!(first_events["items"][1]["seq"], 1);
+    assert_eq!(first_events["has_more"], true);
+    let after = first_events["next_cursor"].as_u64().unwrap();
+    let (_, second_events) = gateway_get(
+        &client,
+        address,
+        &format!("/v1/sessions/default/events?limit=2&after={after}"),
+        Some("integration-gateway-token"),
+        Some("1"),
+    )
+    .await?;
+    assert_eq!(second_events["items"].as_array().unwrap().len(), 1);
+    assert_eq!(second_events["items"][0]["seq"], 2);
+    assert_eq!(second_events["has_more"], false);
+
+    let store =
+        genome_vr::work::WorkStore::open(&fixture.paths.agent_dir().join("default/work.db"))?;
+    let mut lane_ids = Vec::new();
+    let mut work_item_id = None;
+    for index in 0..3 {
+        let lane = store.create_lane(&format!("网关测试 Lane {index}"))?;
+        let item = store.create_work_item(
+            &lane.id,
+            "vertical_slice",
+            serde_json::json!({"index": index}),
+        )?;
+        store.add_evidence(
+            &item.id,
+            "tool_result",
+            "lane://test/0",
+            "sha256:0",
+            "第一条证据",
+        )?;
+        store.add_evidence(
+            &item.id,
+            "test_success",
+            "test://cargo",
+            "sha256:1",
+            "第二条证据",
+        )?;
+        if index == 0 {
+            work_item_id = Some(item.id);
+        }
+        lane_ids.push(lane.id);
+    }
+    let work_item_id = work_item_id.unwrap();
+
+    let (_, first_lanes) = gateway_get(
+        &client,
+        address,
+        "/v1/lanes?limit=2",
+        Some("integration-gateway-token"),
+        Some("1"),
+    )
+    .await?;
+    assert_eq!(first_lanes["items"].as_array().unwrap().len(), 2);
+    assert_eq!(first_lanes["has_more"], true);
+    let cursor = first_lanes["next_cursor"].as_str().unwrap();
+    let (_, second_lanes) = gateway_get(
+        &client,
+        address,
+        &format!("/v1/lanes?limit=2&cursor={cursor}"),
+        Some("integration-gateway-token"),
+        Some("1"),
+    )
+    .await?;
+    let mut actual_lanes = first_lanes["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(second_lanes["items"].as_array().unwrap())
+        .map(|item| item["id"].as_str().unwrap().to_owned())
+        .collect::<Vec<_>>();
+    lane_ids.sort();
+    actual_lanes.sort();
+    assert_eq!(actual_lanes, lane_ids);
+    assert_eq!(second_lanes["has_more"], false);
+
+    let (_, items) = gateway_get(
+        &client,
+        address,
+        &format!("/v1/lanes/{}/work-items?limit=2", actual_lanes[0]),
+        Some("integration-gateway-token"),
+        Some("1"),
+    )
+    .await?;
+    assert_eq!(items["items"].as_array().unwrap().len(), 1);
+    assert_eq!(items["items"][0]["status"], "pending");
+    let (_, evidence) = gateway_get(
+        &client,
+        address,
+        &format!("/v1/work-items/{work_item_id}/evidence?limit=1"),
+        Some("integration-gateway-token"),
+        Some("1"),
+    )
+    .await?;
+    assert_eq!(evidence["items"].as_array().unwrap().len(), 1);
+    assert_eq!(evidence["has_more"], true);
+    let cursor = evidence["next_cursor"].as_str().unwrap();
+    let (_, remaining_evidence) = gateway_get(
+        &client,
+        address,
+        &format!("/v1/work-items/{work_item_id}/evidence?limit=1&cursor={cursor}"),
+        Some("integration-gateway-token"),
+        Some("1"),
+    )
+    .await?;
+    assert_eq!(remaining_evidence["items"][0]["kind"], "test_success");
+    assert_eq!(remaining_evidence["has_more"], false);
+    assert!(remaining_evidence["items"][0].get("payload_json").is_none());
+
+    let (_, logs) = gateway_get(
+        &client,
+        address,
+        "/v1/logs/summary",
+        Some("integration-gateway-token"),
+        Some("1"),
+    )
+    .await?;
+    assert_eq!(logs["includes_content"], false);
+    assert!(logs["total_files"].as_u64().unwrap() >= 1);
+
+    let write = client
+        .post(format!("http://{address}/v1/status"))
+        .header("authorization", "Bearer integration-gateway-token")
+        .header("x-genome-protocol", "1")
+        .send()
+        .await?;
+    assert_eq!(write.status(), reqwest::StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(store.list_lanes()?.len(), 3);
+    let doctor = fixture
+        .command()
+        .args(["doctor", "--require-service", "--json"])
+        .output()?;
+    assert!(doctor.status.success(), "{doctor:?}");
+    let doctor: serde_json::Value = serde_json::from_slice(&doctor.stdout)?;
+    assert!(
+        doctor["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|check| { check["name"] == "gateway" && check["status"] == "pass" })
+    );
+
+    let stop = daemon_request(&fixture.paths, DaemonRequest::Stop).await?;
+    assert!(stop.ok);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if child.0.as_mut().unwrap().try_wait()?.is_some() {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "服务未优雅退出");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn loopback_gateway_rate_limits_authenticated_requests() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let address = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+    let mut local = fs::read_to_string(fixture.paths.local_config())?;
+    local.push_str(&format!(
+        "\n[gateway]\nenabled = true\nbind = \"{address}\"\nauth_token = \"integration-gateway-token\"\nrequests_per_second = 1\nburst = 1\n"
+    ));
+    fs::write(fixture.paths.local_config(), local)?;
+    let child = Command::new(fixture.prefix.join("bin/genomed"))
+        .env("GENOME_HOME", fixture.paths.root())
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let _child = ChildGuard(Some(child));
+    let client = reqwest::Client::builder().no_proxy().build()?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(response) = client
+            .get(format!("http://{address}/v1/version"))
+            .send()
+            .await
+            && response.status() == reqwest::StatusCode::OK
+        {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "网关启动超时");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let (first, _) = gateway_get(
+        &client,
+        address,
+        "/v1/status",
+        Some("integration-gateway-token"),
+        Some("1"),
+    )
+    .await?;
+    assert_eq!(first, reqwest::StatusCode::OK);
+    let (second, body) = gateway_get(
+        &client,
+        address,
+        "/v1/status",
+        Some("integration-gateway-token"),
+        Some("1"),
+    )
+    .await?;
+    assert_eq!(second, reqwest::StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(body["error"]["code"], "rate_limited");
+    let stop = daemon_request(&fixture.paths, DaemonRequest::Stop).await?;
+    assert!(stop.ok);
+    Ok(())
+}
+
+async fn gateway_get(
+    client: &reqwest::Client,
+    address: std::net::SocketAddr,
+    path: &str,
+    token: Option<&str>,
+    protocol: Option<&str>,
+) -> anyhow::Result<(reqwest::StatusCode, serde_json::Value)> {
+    let mut request = client.get(format!("http://{address}{path}"));
+    if let Some(token) = token {
+        request = request.header("authorization", format!("Bearer {token}"));
+    }
+    if let Some(protocol) = protocol {
+        request = request.header("x-genome-protocol", protocol);
+    }
+    let response = request.send().await?;
+    let status = response.status();
+    let body = response.json().await?;
+    Ok((status, body))
+}
+
 use std::io::Write;

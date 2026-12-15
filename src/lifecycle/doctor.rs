@@ -113,6 +113,9 @@ pub async fn run(paths: &AppPaths, options: DoctorOptions) -> anyhow::Result<Doc
             if options.check_model {
                 check_model(&config, &mut report).await;
             }
+            if config.gateway.enabled {
+                check_gateway(&config, &mut report).await;
+            }
         }
         Err(error) => report.push("config", CheckStatus::Fail, format!("{error:#}")),
     }
@@ -175,6 +178,61 @@ pub(crate) fn service_version_issue(response: &crate::lifecycle::DaemonResponse)
         response.message,
         env!("CARGO_PKG_VERSION")
     ))
+}
+
+async fn check_gateway(config: &crate::config::Config, report: &mut DoctorReport) {
+    let client = match reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_millis(config.gateway.request_timeout_ms))
+        .build()
+    {
+        Ok(client) => client,
+        Err(error) => {
+            report.push("gateway", CheckStatus::Fail, error.to_string());
+            return;
+        }
+    };
+    let url = format!("http://{}/v1/status", config.gateway.bind);
+    let result = client
+        .get(&url)
+        .bearer_auth(config.gateway.auth_token.as_deref().unwrap_or_default())
+        .header("x-genome-protocol", "1")
+        .send()
+        .await;
+    match result {
+        Ok(response) if response.status() == reqwest::StatusCode::OK => {
+            match response.json::<serde_json::Value>().await {
+                Ok(body) if body["version"] == env!("CARGO_PKG_VERSION") => {
+                    report.push(
+                        "gateway",
+                        CheckStatus::Pass,
+                        format!("loopback 只读网关健康 · {}", config.gateway.bind),
+                    );
+                }
+                Ok(body) => report.push(
+                    "gateway",
+                    CheckStatus::Fail,
+                    format!("网关版本不匹配：{}", body["version"]),
+                ),
+                Err(error) => report.push(
+                    "gateway",
+                    CheckStatus::Fail,
+                    format!("网关响应不是有效 JSON：{error}"),
+                ),
+            }
+        }
+        Ok(response) => report.push(
+            "gateway",
+            CheckStatus::Fail,
+            format!("只读网关返回 HTTP {}", response.status()),
+        ),
+        Err(error) => report.push(
+            "gateway",
+            CheckStatus::Fail,
+            format!("无法访问已启用的 loopback 只读网关：{error}"),
+        ),
+    }
 }
 
 async fn check_model(config: &crate::config::Config, report: &mut DoctorReport) {

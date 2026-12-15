@@ -304,7 +304,7 @@ fn config_edit_backups_are_atomic_and_summary_hides_keys() -> anyhow::Result<()>
     )?;
     let mut existing = fs::read_to_string(paths.local_config())?;
     existing.push_str(
-        "\n[models.routed]\nmodel = \"preserved-model\"\n\n[routing]\nworker = \"routed\"\n",
+        "\n[models.routed]\nmodel = \"preserved-model\"\n\n[routing]\nworker = \"routed\"\n\n[gateway]\nenabled = true\nauth_token = \"gateway-secret-0123456789\"\n",
     );
     fs::write(paths.local_config(), existing)?;
     config_wizard::write_model_settings(
@@ -349,8 +349,11 @@ fn config_edit_backups_are_atomic_and_summary_hides_keys() -> anyhow::Result<()>
     assert!(summary.contains("routed"));
     assert!(summary.contains("角色 worker：routed"));
     assert!(summary.contains("API Key：已配置（隐藏）"));
+    assert!(summary.contains("只读网关：true"));
+    assert!(summary.contains("网关认证：已配置（隐藏）"));
     assert!(!summary.contains("old-secret"));
     assert!(!summary.contains("new-secret"));
+    assert!(!summary.contains("gateway-secret-0123456789"));
     Ok(())
 }
 

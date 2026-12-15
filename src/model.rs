@@ -1479,6 +1479,7 @@ mod tests {
             models: Default::default(),
             routing: Default::default(),
             logging: Default::default(),
+            gateway: Default::default(),
         };
         let mut provider =
             HttpProvider::new(reqwest::Client::new(), config).with_retry_policy(RetryPolicy {
@@ -1569,6 +1570,7 @@ mod tests {
             models: Default::default(),
             routing: Default::default(),
             logging: Default::default(),
+            gateway: Default::default(),
         };
         let mut provider = HttpProvider::new(reqwest::Client::new(), config);
         let mut streamed = String::new();
@@ -1666,6 +1668,7 @@ mod tests {
             models: Default::default(),
             routing: Default::default(),
             logging: Default::default(),
+            gateway: Default::default(),
         };
         let mut provider =
             HttpProvider::new(reqwest::Client::new(), config).with_retry_policy(RetryPolicy {

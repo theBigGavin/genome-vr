@@ -263,6 +263,79 @@ impl WorkStore {
         Ok(lanes)
     }
 
+    /// 供只读访问层使用的 keyset 分页，按更新时间倒序并以 ID 消除同时间戳歧义。
+    pub fn list_lanes_page(
+        &self,
+        after: Option<(DateTime<Utc>, String)>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<LaneInfo>> {
+        let has_cursor = after.is_some();
+        let (updated_at, id) = after
+            .map(|(updated_at, id)| (updated_at.to_rfc3339(), id))
+            .unwrap_or_default();
+        let limit = i64::try_from(limit).context("Lane 分页大小超出范围")?;
+        let mut statement = self.connection.prepare(
+            "SELECT l.id, l.objective, l.summary, l.updated_at,
+                    (SELECT w.status FROM work_items w
+                     WHERE w.lane_id = l.id ORDER BY w.updated_at DESC LIMIT 1)
+             FROM lanes l
+             WHERE (?1 = 0 OR l.updated_at < ?2 OR (l.updated_at = ?2 AND l.id < ?3))
+             ORDER BY l.updated_at DESC, l.id DESC LIMIT ?4",
+        )?;
+        let rows = statement
+            .query_map(params![has_cursor as i64, updated_at, id, limit], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows.into_iter()
+            .map(|(id, objective, summary, updated_at, status)| {
+                Ok(LaneInfo {
+                    id,
+                    objective,
+                    summary,
+                    updated_at: DateTime::parse_from_rfc3339(&updated_at)?.with_timezone(&Utc),
+                    latest_work_status: status
+                        .map(|value| WorkStatus::from_str(&value))
+                        .transpose()?,
+                })
+            })
+            .collect()
+    }
+
+    pub fn lane_work_items_page(
+        &self,
+        lane_id: &str,
+        after: Option<(DateTime<Utc>, String)>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<WorkItem>> {
+        let has_cursor = after.is_some();
+        let (created_at, id) = after
+            .map(|(created_at, id)| (created_at.to_rfc3339(), id))
+            .unwrap_or_default();
+        let limit = i64::try_from(limit).context("工作单分页大小超出范围")?;
+        let mut statement = self.connection.prepare(
+            "SELECT id, lane_id, kind, status, input_json, result_json, blocked_reason,
+                    assigned_worker, lease_expires_at, attempt, version, created_at, updated_at
+             FROM work_items
+             WHERE lane_id = ?1
+               AND (?2 = 0 OR created_at > ?3 OR (created_at = ?3 AND id > ?4))
+             ORDER BY created_at, id LIMIT ?5",
+        )?;
+        let items = statement
+            .query_map(
+                params![lane_id, has_cursor as i64, created_at, id, limit],
+                row_to_work_item,
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(items)
+    }
+
     pub fn append_lane_message(&self, lane_id: &str, message: &Message) -> anyhow::Result<()> {
         self.connection.execute(
             "INSERT INTO lane_messages (lane_id, message_json, created_at)

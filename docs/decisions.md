@@ -281,3 +281,13 @@
 **边界**：内容开关不替代 `RUST_LOG` 的级别和输出控制，也不等于全链路脱敏；WorkStore 和 Session 仍按职责保存任务事实与对话。SHA-256 指纹可用于定位相同内容，但不是匿名化承诺。修复只处理协议格式，不放宽路由动作、确认枚举、DAG 或权限校验；规划、路由、确认各自最多一次，不形成跨阶段重试循环。
 
 **否决**：默认记录完整模型内容；把哈希称为加密或匿名化；用日志开关关闭 WorkStore 事实；静默略过无效路由；把无效确认当成同意；无限请求模型修复 JSON。
+
+## ADR-030：loopback 只读访问层复用 daemon，不直接开放数据或执行
+
+**决定**：新增默认关闭的 `[gateway]`。只允许数字 loopback 地址，启用时必须有独立 Bearer token；HTTP 层使用 axum／tower 提供路由、提取、超时和中间件，通过现有 Unix Socket 调用 genomed 的只读请求。Session 事件按序号续拉，Lane、工作单和 Evidence 使用“时间戳＋ID”的 keyset 游标；响应只包含有界摘要，日志只提供文件元数据。共享令牌桶、请求体上限、超时和 doctor 真实读取均属于访问边界。[axum 0.8.9](kimi-cite://web?url=https%3A%2F%2Fdocs.rs%2Faxum%2F0.8.9%2Faxum%2F "citation"), [RFC 6750](kimi-cite://web?url=https%3A%2F%2Fwww.rfc-editor.org%2Finfo%2Frfc6750 "citation")
+
+**原因**：未来 App 需要稳定、可分页的节点接口，但直接暴露 Unix Socket、SQLite 或模型历史会破坏权限与隐私边界。由 HTTP 适配器调用既有 daemon 可以让本地和未来远程客户端复用同一状态与执行核心；成熟 HTTP 组件也避免自行解析协议。默认关闭和独立凭据保证现有安装不增加监听面。
+
+**边界**：当前只有 GET 读取，不提供 Prompt、审批、远程裁决、产物下载或任意文件读取；没有命令幂等实现，不能用 GET 冒充写入幂等。Bearer token 只证明持有凭据，不等于设备身份、签名或端到端加密。Session 摘要和 Evidence 描述仍可能敏感，必须认证并保护传输。日志正文、完整工具参数和 Evidence payload 不直接外发。手机、frpc、frps、跨机 DAG 和远程写入仍是后续阶段。
+
+**否决**：手写 HTTP 解析；绑定 `0.0.0.0` 或局域网地址；默认开启 TCP；与模型密钥或 frp `secretKey` 共用凭据；由网关直接写 WorkStore；为追求方便返回完整 Session、日志或任意文件；把 loopback 可用宣称为手机或集群可用。

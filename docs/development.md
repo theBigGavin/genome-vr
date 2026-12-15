@@ -271,3 +271,13 @@ python3 scripts/run_evaluation.py --suite all --release v0.4.9
 ```
 
 采集器输出 `results.json`、原始 `summary.md`、逐场景日志和数据库。它不会生成统计优效或非劣效结论；跨版本比较必须保持任务、模型、验证器和运行轮次一致。
+
+## 16. loopback 只读网关测试
+
+实现位于 `src/lifecycle/access.rs` 和 `src/lifecycle/daemon/read_api.rs`；前者只做 HTTP 安全与协议适配，后者只从 genomed 事实生成有界摘要。WorkStore 的 keyset 查询位于 `work/lanes.rs` 与 `work/evidence.rs`，Session 事件续拉位于 `session.rs`。
+
+```bash
+cargo test --locked --test lifecycle_e2e loopback_ -- --test-threads=1 --nocapture
+```
+
+真实集成测试使用临时 genomed、独立 loopback 端口和本地 WorkStore，不访问真实模型。覆盖未认证拒绝、协议协商、Session 多页与事件续拉、Lane／工作单／Evidence 游标、非法参数、日志元数据、POST 405、doctor 网关检查，以及独立低额度实例的 429。配置测试还覆盖缺失／短 token、非 loopback 绑定、配置编辑保留和 token 不进入摘要。不要把只读接口测试写成远程执行或手机验收。
