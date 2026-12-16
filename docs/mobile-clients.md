@@ -49,7 +49,9 @@ Genome iOS 与 Android 都是原生多节点客户端：iOS 使用 SwiftUI，And
 
 ## 凭据边界
 
-两端都区分网关 Bearer token、STCP secretKey 和可选 frps 认证 token。iOS 分别存入 Keychain；Android 使用 Android Keystore 管理的 AES-GCM 密钥加密后存入应用私有 SharedPreferences。非秘密节点配置才进入普通偏好存储。日志和预览数据不包含真实凭据。
+两端都区分设备 Bearer token、STCP secretKey 和可选 frps 认证 token。设备 token 由节点本机通过 `genome gateway issue <设备 ID>` 签发，不使用 owner 管理 token；iOS 分别存入 Keychain，Android 使用 Android Keystore 管理的 AES-GCM 密钥加密后存入应用私有 SharedPreferences。非秘密节点配置才进入普通偏好存储。日志和预览数据不包含真实凭据。
+
+服务端执行 `genome gateway revoke <设备 ID>` 后，该设备的读取、提交、审批和下载全部返回 401；双端显示“设备凭据已失效或被吊销，请重新配置该设备的独立 token”。删除 App 或本地配置不是撤销，其他设备和 owner 不受影响。设备重新接入需要显式重新签发并配置新 token，不自动恢复旧凭据。
 
 ## 验收边界
 

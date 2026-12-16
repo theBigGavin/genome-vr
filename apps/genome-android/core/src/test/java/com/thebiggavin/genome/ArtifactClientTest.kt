@@ -65,6 +65,24 @@ class ArtifactClientTest {
         }
     }
 
+    @Test
+    fun revokedCredentialHasActionableMessage() = runBlocking {
+        val server = MockWebServer()
+        server.enqueue(
+            json("""{"error":{"code":"unauthorized","message":"缺少有效的 Bearer 凭据"}}""")
+                .setResponseCode(401)
+        )
+        server.start()
+        try {
+            val error = runCatching {
+                HttpNodeClient(server.url("/").toString(), "revoked-token", OkHttpClient()).status()
+            }.exceptionOrNull()
+            assertTrue(error?.message?.contains("失效或被吊销") == true)
+        } finally {
+            server.shutdown()
+        }
+    }
+
     private fun json(body: String) = MockResponse()
         .setHeader("Content-Type", "application/json")
         .setBody(body)

@@ -90,7 +90,7 @@ fun NodeSettingsDialog(model: AppViewModel) {
                     Field(visitorPort, { visitorPort = it }, "手机本机 visitor 端口", "visitor-port-field", KeyboardType.Number)
                     Text("visitor 只绑定 127.0.0.1，不开放局域网端口。", style = MaterialTheme.typography.bodySmall, color = DesignTokens.textSecondary())
                     Text("独立凭据", style = MaterialTheme.typography.titleMedium, color = DesignTokens.accent())
-                    Field(gatewayToken, { gatewayToken = it }, "网关 token（留空则保留已有）", "gateway-token-field", secret = true)
+                    Field(gatewayToken, { gatewayToken = it }, "设备 token（由节点签发，留空保留）", "gateway-token-field", secret = true)
                     Field(frpSecret, { frpSecret = it }, "frp secretKey（留空则保留已有）", "frp-secret-field", secret = true)
                     Field(frpsToken, { frpsToken = it }, "frps 认证 token（可选，留空则保留已有）", "frps-token-field", secret = true)
                     Text(

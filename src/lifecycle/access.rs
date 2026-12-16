@@ -444,6 +444,26 @@ async fn request(
     Ok(response)
 }
 
+fn token_authenticated(config: &GatewayConfig, provided: &str) -> bool {
+    let constant_time_eq = |left: &str, right: &str| {
+        bool::from(
+            Sha256::digest(left.as_bytes()).ct_eq(Sha256::digest(right.as_bytes()).as_slice()),
+        )
+    };
+    if config
+        .auth_token
+        .as_deref()
+        .is_some_and(|owner| constant_time_eq(owner, provided))
+    {
+        return true;
+    }
+    let provided = crate::lifecycle::gateway_access::token_hash(provided);
+    config
+        .clients
+        .values()
+        .any(|client| !client.revoked && constant_time_eq(&client.token_hash, &provided))
+}
+
 async fn authorize(State(state): State<AccessState>, request: Request, next: Next) -> Response {
     if !state
         .limiter
@@ -477,17 +497,12 @@ async fn authorize(State(state): State<AccessState>, request: Request, next: Nex
             .into_response();
         }
     }
-    let expected = state.config.auth_token.as_deref().unwrap_or_default();
     let authenticated = request
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
-        .is_some_and(|provided| {
-            let expected = Sha256::digest(expected.as_bytes());
-            let provided = Sha256::digest(provided.as_bytes());
-            bool::from(expected.ct_eq(&provided))
-        });
+        .is_some_and(|provided| token_authenticated(&state.config, provided));
     if !authenticated {
         let mut response = AccessError::new(
             StatusCode::UNAUTHORIZED,
@@ -604,5 +619,32 @@ mod tests {
         let wrong = Sha256::digest(b"wrong-token");
         assert!(!bool::from(expected.ct_eq(&wrong)));
         assert!(bool::from(expected.ct_eq(&expected)));
+    }
+
+    #[test]
+    fn revoked_device_fails_without_affecting_owner_or_other_devices() {
+        let mut config = GatewayConfig {
+            auth_token: Some("owner-token".to_owned()),
+            ..GatewayConfig::default()
+        };
+        for (id, token, revoked) in [
+            ("zte", "zte-token", true),
+            ("office", "office-token", false),
+        ] {
+            config.clients.insert(
+                id.to_owned(),
+                crate::config::GatewayClientConfig {
+                    token_hash: crate::lifecycle::gateway_access::token_hash(token),
+                    issued_at: "now".to_owned(),
+                    revoked,
+                    revoked_at: revoked.then(|| "now".to_owned()),
+                },
+            );
+        }
+        assert!(token_authenticated(&config, "owner-token"));
+        assert!(token_authenticated(&config, "office-token"));
+        assert!(!token_authenticated(&config, "zte-token"));
+        assert!(!token_authenticated(&config, "wrong-token"));
+        assert!(!token_authenticated(&GatewayConfig::default(), ""));
     }
 }

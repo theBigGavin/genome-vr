@@ -50,7 +50,7 @@ struct NodeSettingsView: View {
                         .foregroundStyle(.secondary)
                 }
                 Section("独立凭据") {
-                    SecureField("网关 token（留空则保留已有）", text: $gatewayToken)
+                    SecureField("设备 token（由节点签发，留空则保留已有）", text: $gatewayToken)
                         .textContentType(.password)
                         .accessibilityIdentifier("gateway-token-field")
                     SecureField("frp secretKey（留空则保留已有）", text: $frpSecret)

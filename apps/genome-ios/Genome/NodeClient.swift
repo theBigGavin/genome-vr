@@ -204,6 +204,8 @@ enum NodeClientError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
+        case .http(401, _):
+            return "设备凭据已失效或被吊销，请重新配置该设备的独立 token"
         case .http(_, let message):
             return message
         }

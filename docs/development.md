@@ -324,6 +324,8 @@ xcodebuild -project apps/genome-ios/Genome.xcodeproj \
 
 远程审批核心测试为 `lifecycle::tests::remote_approval_binds_content_and_never_repeats_a_decision`，HTTP 默认拒绝为 `remote_approval_is_disabled_by_default`。真实双节点用例沿用 `testSecondRealNodeAndSwitchBack`／`registersSecondRealNodeAndSwitchesBothWays`：测试编排只确认原提案，受控模型随后请求真实 `write_file`，双端先验证错误哈希被拒绝，再批准并验证重复裁决失败。任务规划包含 `outputs = ["remote-approval.txt"]` 和结构化 `artifact` 验收，宿主根据实际文件生成 `acceptance_success` 后，双端从 Lane 展开产物页、下载并复核内容；Android 另外读取应用私有文件确认字节，iOS 模拟器以界面保存回执配合核心保存测试验收。测试不手工插入成功 Evidence，也不证明外部模型质量。
 
+设备凭据测试为 `cargo test --locked gateway_access:: --lib` 和 `lifecycle::access::tests::`：覆盖签发、哈希落盘、列表不泄露、单设备吊销、重新签发、owner 轮换、非法 ID，以及“目标设备失效而 owner 和其他设备不受影响”。双端核心测试覆盖 401 的吊销提示。mini1 实机验收应使用独立探测设备完成“签发成功 → 吊销后 401”，同时确认 owner 与正式设备仍可用；不得为了测试吊销用户正在使用的正式设备。
+
 ## 18. Android 与双端设计验证
 
 Android 工程位于 `apps/genome-android/`，使用 Kotlin、Compose、OkHttp 和 GoMobile AAR。`:core` 是不依赖 Android 设备或 AAR 的 JVM 模块，运行 `./gradlew :core:test --no-daemon` 即可验证真实 HTTP、模型、分页、游标和配置校验。完整 APK 通过共享 `native-build.sh` 构建，使用 JDK 21、SDK 35 和 Build Tools 35.0.1。

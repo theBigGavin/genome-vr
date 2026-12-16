@@ -147,6 +147,8 @@ struct CoreTests {
         try expect(!FileManager.default.fileExists(atPath: directory.appending(path: "Genome/node-2").path), "拒绝前不得创建产物目录")
         let legacy = try JSONDecoder().decode(NodeCapabilities.self, from: Data("{}".utf8))
         try expect(!legacy.artifactDownload, "旧节点产物能力必须默认关闭")
+        let revoked = NodeClientError.http(401, "缺少有效的 Bearer 凭据")
+        try expect(revoked.localizedDescription.contains("失效或被吊销"), "双端应明确提示设备凭据失效")
     }
 
     private static func testStoreRefresh() async throws {

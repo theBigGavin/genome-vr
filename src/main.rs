@@ -651,6 +651,7 @@ async fn handle_lifecycle_command() -> anyhow::Result<bool> {
                  genome-vr config init       非交互初始化模型配置\n\
                  genome-vr doctor [--fix]    检查安装、配置、数据与服务\n\
                  genome-vr service <install|start|stop|restart|status|logs|uninstall>\n\
+                 genome-vr gateway <issue|list|revoke|rotate-owner> [设备 ID]\n\
                  genome-vr approvals         列出服务待审批请求\n\
                  genome-vr approve <id> <yes|no>\n\
                  genome-vr resolve-intervention <lane_id> <处理说明>\n\
@@ -731,6 +732,41 @@ async fn handle_lifecycle_command() -> anyhow::Result<bool> {
                 ),
             };
             genome_vr::lifecycle::service::run(&paths, action).await?;
+        }
+        "gateway" => {
+            let action = arguments.get(1).map(String::as_str);
+            match action {
+                Some("list") => {
+                    println!("{}", genome_vr::lifecycle::gateway_access::list(&paths)?);
+                }
+                Some("issue" | "revoke" | "rotate-owner") => {
+                    let id = arguments.get(2).map(String::as_str);
+                    match action {
+                        Some("issue") => {
+                            let id = id.context("用法：genome-vr gateway issue <设备 ID>")?;
+                            let token =
+                                genome_vr::lifecycle::gateway_access::issue(&paths, id).await?;
+                            println!(
+                                "设备 ID：{id}\n设备 token：{token}\n仅显示一次；请只配置到该设备。"
+                            );
+                        }
+                        Some("revoke") => {
+                            let id = id.context("用法：genome-vr gateway revoke <设备 ID>")?;
+                            genome_vr::lifecycle::gateway_access::revoke(&paths, id).await?;
+                            println!("设备 {id} 已吊销；服务已按新凭据运行");
+                        }
+                        Some("rotate-owner") => {
+                            let token =
+                                genome_vr::lifecycle::gateway_access::rotate_owner(&paths).await?;
+                            println!(
+                                "新 owner token：{token}\n仅显示一次；所有旧 owner token 已失效，设备凭据不受影响。"
+                            );
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                _ => bail!("用法：genome-vr gateway <issue|list|revoke|rotate-owner> [设备 ID]"),
+            }
         }
         "chat" => {
             let text = arguments[1..].join(" ");

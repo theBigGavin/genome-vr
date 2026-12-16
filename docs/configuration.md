@@ -245,6 +245,8 @@ default = "/path/to/your/project"
 
 `request_timeout_ms`、`requests_per_second`、`burst` 和 `command_timeout_ms` 必须大于零；`max_page_size` 必须在 1–500，默认 100。`command_submission` 默认 `false`，只有显式 `true` 才允许当前 Session 的定向任务提交与命令状态查询。`remote_approval` 也默认 `false`，独立控制审批详情和裁决，不继承提交开关。`artifact_download` 默认 `false`，独立控制真实验收产物下载；`artifact_max_bytes` 默认 16 MiB，允许 1 字节至 64 MiB，超限文件拒绝读取。`command_timeout_ms` 独立控制命令路由，默认 600,000 ms；普通读取仍使用 `request_timeout_ms`。HTTP 命令超时不等于节点取消，客户端用同一 ID 查询或重试。
 
-模型配置向导会保留该表，`config show` 显示生效值、提交／审批／产物开关、产物大小上限和两类超时，token 只显示“已配置（隐藏）”。修改后需要重启服务，doctor 会检查已启用网关的真实认证读取。
+`[gateway.clients.<设备 ID>]` 保存设备凭据的 SHA-256 哈希、`issued_at`、`revoked` 和可选 `revoked_at`。使用 `genome gateway issue <设备 ID>` 签发、`revoke` 吊销、`list` 查看状态；`rotate-owner` 只轮换本机管理 token，不影响设备。命令自动备份并校验配置，若服务正在运行会重启加载新凭据。不要把 owner token 配到手机上。
+
+模型配置向导会保留该表，`config show` 显示生效值、提交／审批／产物开关、产物大小上限、设备有效／吊销数量和两类超时，token 与哈希只显示“已配置（隐藏）”或不展示。手工修改后需要重启服务，doctor 会检查已启用网关的真实认证读取。
 
 完整端点、命令幂等、游标、错误、摘要裁剪和安全边界见[loopback 节点接口](access.md)。

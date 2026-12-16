@@ -75,13 +75,24 @@ pub struct Config {
     pub gateway: GatewayConfig,
 }
 
-/// loopback 只读网关；凭据只从本地扩展读取，不进入展示或日志。
+#[derive(Clone, Deserialize)]
+pub struct GatewayClientConfig {
+    pub token_hash: String,
+    pub issued_at: String,
+    #[serde(default)]
+    pub revoked: bool,
+    #[serde(default)]
+    pub revoked_at: Option<String>,
+}
+
+/// loopback 节点网关；owner 与设备凭据只从本地扩展读取，不进入展示或日志。
 #[derive(Clone, Deserialize)]
 #[serde(default)]
 pub struct GatewayConfig {
     pub enabled: bool,
     pub bind: String,
     pub auth_token: Option<String>,
+    pub clients: BTreeMap<String, GatewayClientConfig>,
     pub command_submission: bool,
     pub remote_approval: bool,
     pub artifact_download: bool,
@@ -99,6 +110,7 @@ impl Default for GatewayConfig {
             enabled: false,
             bind: "127.0.0.1:18080".to_owned(),
             auth_token: None,
+            clients: BTreeMap::new(),
             command_submission: false,
             remote_approval: false,
             artifact_download: false,
@@ -588,6 +600,28 @@ impl Config {
             || config.gateway.artifact_max_bytes > 64 * 1024 * 1024
         {
             bail!("gateway.artifact_max_bytes 必须在 1..=67108864");
+        }
+        for (id, client) in &config.gateway.clients {
+            if !(2..=64).contains(&id.len())
+                || !id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+            {
+                bail!("gateway 设备 ID 非法：{id}");
+            }
+            if client
+                .token_hash
+                .strip_prefix("sha256:")
+                .is_none_or(|hash| {
+                    hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+                })
+                || client.issued_at.trim().is_empty()
+            {
+                bail!("gateway 设备 {id} 的 token_hash 或 issued_at 无效");
+            }
+            if client.revoked == client.revoked_at.is_none() {
+                bail!("gateway 设备 {id} 的 revoked 与 revoked_at 必须一致");
+            }
         }
         if config.workspace.scan_timeout_ms == 0 {
             bail!("workspace.scan_timeout_ms 必须大于 0");

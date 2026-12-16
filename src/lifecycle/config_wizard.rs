@@ -368,6 +368,21 @@ pub fn config_summary(paths: &AppPaths) -> anyhow::Result<String> {
         config.gateway.request_timeout_ms,
         config.gateway.command_timeout_ms,
     ));
+    output.push_str(&format!(
+        "\n设备凭据：{} 有效 · {} 已吊销（仅显示状态，不显示哈希）",
+        config
+            .gateway
+            .clients
+            .values()
+            .filter(|client| !client.revoked)
+            .count(),
+        config
+            .gateway
+            .clients
+            .values()
+            .filter(|client| client.revoked)
+            .count(),
+    ));
     if !config.models.is_empty() {
         output.push_str(&format!(
             "\n模型 profiles：{:?}",

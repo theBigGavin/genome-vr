@@ -195,9 +195,13 @@ class HttpNodeClient(
                             val bytes = it.body.readBounded(responseLimit)
                             val text = bytes.toString(Charsets.UTF_8)
                             if (!it.isSuccessful) {
-                                val message = runCatching {
-                                    GenomeJson.decodeFromString(NodeErrorResponse.serializer(), text).error.message
-                                }.getOrDefault("HTTP ${it.code}")
+                                val message = if (it.code == 401) {
+                                    "设备凭据已失效或被吊销，请重新配置该设备的独立 token"
+                                } else {
+                                    runCatching {
+                                        GenomeJson.decodeFromString(NodeErrorResponse.serializer(), text).error.message
+                                    }.getOrDefault("HTTP ${it.code}")
+                                }
                                 continuation.resumeWith(Result.failure(IOException(message)))
                                 return
                             }
