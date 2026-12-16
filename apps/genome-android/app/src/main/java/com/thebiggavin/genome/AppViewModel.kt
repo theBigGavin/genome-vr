@@ -35,6 +35,13 @@ data class AppUiState(
     val approvals: List<NodeApproval> = emptyList(),
     val isLoadingApprovals: Boolean = false,
     val approvalMessage: String? = null,
+    val artifactDownload: Boolean = false,
+    val artifactLane: LaneSummary? = null,
+    val artifacts: List<EvidenceSummary> = emptyList(),
+    val isLoadingArtifacts: Boolean = false,
+    val artifactMessage: String? = null,
+    val artifactResults: Map<String, String> = emptyMap(),
+    val downloadingArtifacts: Set<String> = emptySet(),
 )
 
 class AppViewModel(
@@ -42,6 +49,7 @@ class AppViewModel(
     private val credentials: CredentialStore,
     private val visitor: FrpVisitor,
     private val commandDrafts: CommandDraftStore,
+    private val artifactDirectory: java.io.File,
 ) : ViewModel() {
     var state by mutableStateOf(AppUiState())
         private set
@@ -184,6 +192,78 @@ class AppViewModel(
         }
     }
 
+    fun showArtifacts(lane: LaneSummary) {
+        if (!state.artifactDownload) return
+        state = state.copy(
+            artifactLane = lane,
+            artifacts = emptyList(),
+            artifactResults = emptyMap(),
+            artifactMessage = null,
+        )
+        refreshArtifacts()
+    }
+
+    fun dismissArtifacts() {
+        state = state.copy(artifactLane = null, downloadingArtifacts = emptySet())
+    }
+
+    fun refreshArtifacts() {
+        val profile = state.profile ?: return
+        val lane = state.artifactLane ?: return
+        val currentClient = client ?: return
+        if (!state.artifactDownload) return
+        state = state.copy(isLoadingArtifacts = true)
+        viewModelScope.launch {
+            try {
+                val records = currentClient.artifacts(lane.id)
+                if (state.profile?.id == profile.id && state.artifactLane?.id == lane.id) {
+                    state = state.copy(
+                        artifacts = records,
+                        artifactMessage = if (records.isEmpty()) "这个 Lane 还没有可下载的验收产物" else null,
+                    )
+                }
+            } catch (error: Throwable) {
+                if (state.profile?.id == profile.id && state.artifactLane?.id == lane.id) {
+                    state = state.copy(artifactMessage = error.message)
+                }
+            } finally {
+                if (state.profile?.id == profile.id && state.artifactLane?.id == lane.id) {
+                    state = state.copy(isLoadingArtifacts = false)
+                }
+            }
+        }
+    }
+
+    fun downloadArtifact(record: EvidenceSummary) {
+        val profile = state.profile ?: return
+        val currentClient = client ?: return
+        if (!state.artifactDownload || state.artifactLane == null || state.downloadingArtifacts.contains(record.id)) return
+        state = state.copy(downloadingArtifacts = state.downloadingArtifacts + record.id)
+        viewModelScope.launch {
+            try {
+                val artifact = currentClient.artifact(record.id)
+                val saved = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    ArtifactSaver.save(artifact, profile.id, artifactDirectory)
+                }
+                if (state.profile?.id == profile.id && state.artifactLane != null) {
+                    state = state.copy(
+                        artifactResults = state.artifactResults + (record.id to "已保存：${saved.name}"),
+                    )
+                }
+            } catch (error: Throwable) {
+                if (state.profile?.id == profile.id && state.artifactLane != null) {
+                    state = state.copy(
+                        artifactResults = state.artifactResults + (record.id to (error.message ?: "下载失败")),
+                    )
+                }
+            } finally {
+                if (state.profile?.id == profile.id) {
+                    state = state.copy(downloadingArtifacts = state.downloadingArtifacts - record.id)
+                }
+            }
+        }
+    }
+
     fun selectNode(id: String) {
         if (id == state.profile?.id) return
         try {
@@ -201,6 +281,12 @@ class AppViewModel(
                 approvals = emptyList(),
                 approvalMessage = null,
                 isLoadingApprovals = false,
+                artifactLane = null,
+                artifacts = emptyList(),
+                artifactResults = emptyMap(),
+                artifactMessage = null,
+                downloadingArtifacts = emptySet(),
+                isLoadingArtifacts = false,
             )
             connect()
         } catch (error: Throwable) {
@@ -228,6 +314,7 @@ class AppViewModel(
                 lastUpdated = null,
                 commandSubmission = false,
                 remoteApproval = false,
+                artifactDownload = false,
                 isConnecting = true,
                 isLoading = false,
                 connectionError = null,
@@ -275,6 +362,7 @@ class AppViewModel(
                     lanes = result.second,
                     commandSubmission = result.third.commandSubmission,
                     remoteApproval = result.third.remoteApproval,
+                    artifactDownload = result.third.artifactDownload,
                     isConnecting = false,
                     isLoading = false,
                     connectionError = null,
@@ -330,6 +418,7 @@ class AppViewModel(
                     CredentialStore(appContext),
                     GoFrpVisitor(),
                     CommandDraftStore(appContext),
+                    appContext.filesDir,
                 ) as T
             }
         }

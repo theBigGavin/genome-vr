@@ -13,6 +13,31 @@ data class CommandDraft(val id: String, val nodeID: String, val objective: Strin
 data class NodeCapabilities(
     @SerialName("command_submission") val commandSubmission: Boolean = false,
     @SerialName("remote_approval") val remoteApproval: Boolean = false,
+    @SerialName("artifact_download") val artifactDownload: Boolean = false,
+)
+
+@Serializable
+data class NodeWorkItem(val id: String)
+
+@Serializable
+data class EvidenceSummary(
+    val id: String,
+    @SerialName("work_item_id") val workItemID: String,
+    val kind: String,
+    @SerialName("artifact_location") val artifactLocation: String,
+    @SerialName("content_hash") val contentHash: String,
+    val description: String,
+    @SerialName("created_at") val createdAt: String,
+)
+
+@Serializable
+data class NodeArtifact(
+    val id: String,
+    @SerialName("work_item_id") val workItemID: String,
+    @SerialName("file_name") val fileName: String,
+    val size: Long,
+    @SerialName("content_hash") val contentHash: String,
+    @SerialName("content_base64") val contentBase64: String,
 )
 
 @Serializable

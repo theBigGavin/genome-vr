@@ -309,6 +309,9 @@ pub enum DaemonRequest {
     CommandStatus {
         id: String,
     },
+    Artifact {
+        id: String,
+    },
     Approvals,
     Approve {
         id: String,

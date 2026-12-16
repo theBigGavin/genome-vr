@@ -9,6 +9,8 @@ protocol NodeClient: Sendable {
     func commandStatus(id: String) async throws -> NodeCommand
     func approvals() async throws -> [NodeApproval]
     func resolveApproval(id: String, approved: Bool, contentHash: String) async throws -> NodeApprovalDecision
+    func artifacts(laneID: String) async throws -> [EvidenceSummary]
+    func artifact(id: String) async throws -> NodeArtifact
 }
 
 struct HTTPNodeClient: NodeClient {
@@ -102,6 +104,52 @@ struct HTTPNodeClient: NodeClient {
             body: ["approved": approved, "content_hash": contentHash],
             timeout: 30
         )
+    }
+
+    func artifacts(laneID: String) async throws -> [EvidenceSummary] {
+        let items: [NodeWorkItem] = try await allItems("/v1/lanes/\(laneID)/work-items")
+        var records: [EvidenceSummary] = []
+        var identifiers = Set<String>()
+        for item in items {
+            let evidence: [EvidenceSummary] = try await allItems("/v1/work-items/\(item.id)/evidence")
+            for record in evidence where record.kind == "acceptance_success" && isRelativeArtifact(record.artifactLocation) {
+                guard identifiers.insert(record.id).inserted else { throw AppError.duplicateRecord }
+                records.append(record)
+            }
+        }
+        return records.sorted { ($0.createdAt, $0.id) > ($1.createdAt, $1.id) }
+    }
+
+    func artifact(id: String) async throws -> NodeArtifact {
+        try await send(
+            "/v1/artifacts/\(id)", method: "GET", query: [], body: nil, timeout: 120
+        )
+    }
+
+    private func allItems<Model: Decodable & Identifiable>(_ path: String) async throws -> [Model] where Model.ID == String {
+        var cursor: String?
+        var records: [Model] = []
+        var identifiers = Set<String>()
+        for _ in 0..<100 {
+            var query = [URLQueryItem(name: "limit", value: "100")]
+            if let cursor { query.append(URLQueryItem(name: "cursor", value: cursor)) }
+            let page: Page<Model> = try await get(path, query: query)
+            for record in page.items {
+                guard identifiers.insert(record.id).inserted else { throw AppError.duplicateRecord }
+                records.append(record)
+            }
+            guard page.hasMore else { return records }
+            guard let next = page.nextCursor, !next.isEmpty, next != cursor else {
+                throw AppError.invalidCursor
+            }
+            cursor = next
+        }
+        throw AppError.invalidCursor
+    }
+
+    private func isRelativeArtifact(_ location: String) -> Bool {
+        !location.isEmpty && !location.hasPrefix("/") && !location.contains("://") &&
+            !location.contains("\\") && !location.split(separator: "/").contains("..")
     }
 
     private func get<Model: Decodable>(_ path: String, query: [URLQueryItem]) async throws -> Model {

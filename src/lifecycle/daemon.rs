@@ -7,6 +7,7 @@ use std::{
 };
 
 use anyhow::{Context, bail};
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use chrono::Utc;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -241,6 +242,7 @@ struct DaemonState {
     orchestrator: Orchestrator<HttpProvider>,
     background_sender: tokio::sync::broadcast::Sender<BackgroundEvent>,
     background_stage: Option<String>,
+    gateway: GatewayConfig,
     workspace: WorkspaceConfig,
     workspace_fallback: PathBuf,
     model: String,
@@ -280,6 +282,7 @@ async fn run_inner(runtime: DaemonRuntime) -> anyhow::Result<()> {
         orchestrator: runtime.orchestrator,
         background_sender: background_sender.clone(),
         background_stage: None,
+        gateway: runtime.gateway.clone(),
         workspace: runtime.workspace,
         workspace_fallback: runtime.workspace_fallback,
         model: runtime.model,
@@ -590,6 +593,7 @@ async fn handle_connection(
                 submit_remote_command(&state, &id, &text).await?
             }
             DaemonRequest::CommandStatus { id } => remote_command_status(&state, &id).await?,
+            DaemonRequest::Artifact { id } => download_artifact(&state, &id).await?,
             DaemonRequest::Prompt { text } => prompt(&state, &text).await?,
             DaemonRequest::Stop => {
                 stop_after_response = true;
@@ -813,6 +817,65 @@ fn session_history(session: &Session) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n\n")
+}
+
+fn artifact_error(code: &str, message: impl Into<String>) -> DaemonResponse {
+    DaemonResponse {
+        ok: false,
+        message: message.into(),
+        data: serde_json::json!({"code": code}),
+    }
+}
+
+async fn download_artifact(
+    state: &Arc<AsyncMutex<DaemonState>>,
+    id: &str,
+) -> anyhow::Result<DaemonResponse> {
+    let state = state.lock().await;
+    let root = state
+        .workspace
+        .root_for_session(&session_id(&state.session), &state.workspace_fallback);
+    let artifact = match crate::artifact::load_evidence_artifact(
+        state.orchestrator.store(),
+        &root,
+        state.gateway.artifact_max_bytes,
+        id,
+    ) {
+        Ok(artifact) => artifact,
+        Err(error) => {
+            let (code, message) = match error.downcast_ref::<crate::artifact::ArtifactError>() {
+                Some(crate::artifact::ArtifactError::NotFound) => {
+                    ("artifact_not_found", error.to_string())
+                }
+                Some(crate::artifact::ArtifactError::Forbidden) => {
+                    ("artifact_forbidden", error.to_string())
+                }
+                Some(crate::artifact::ArtifactError::TooLarge) => {
+                    ("artifact_too_large", error.to_string())
+                }
+                Some(crate::artifact::ArtifactError::HashMismatch) => {
+                    ("artifact_hash_mismatch", error.to_string())
+                }
+                None if error.to_string().contains("不存在") => {
+                    ("artifact_not_found", format!("{error:#}"))
+                }
+                None => return Err(error),
+            };
+            return Ok(artifact_error(code, message));
+        }
+    };
+    Ok(DaemonResponse {
+        ok: true,
+        message: "验收产物已读取并核对哈希".to_owned(),
+        data: serde_json::json!({
+            "id": artifact.id,
+            "work_item_id": artifact.work_item_id,
+            "file_name": artifact.file_name,
+            "size": artifact.bytes.len(),
+            "content_hash": artifact.content_hash,
+            "content_base64": BASE64.encode(artifact.bytes),
+        }),
+    })
 }
 
 fn remote_command_error(code: &str, message: impl Into<String>) -> DaemonResponse {

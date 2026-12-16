@@ -19,6 +19,12 @@ final class AppModel {
     var approvals: [NodeApproval] = []
     var isLoadingApprovals = false
     var approvalMessage: String?
+    var artifactLane: LaneSummary?
+    var artifacts: [EvidenceSummary] = []
+    var isLoadingArtifacts = false
+    var artifactMessage: String?
+    var artifactResults: [String: String] = [:]
+    var downloadingArtifacts: Set<String> = []
 
     private let profileStore: ProfileStore
     private let keychain: KeychainStore
@@ -188,6 +194,12 @@ final class AppModel {
             approvals = []
             approvalMessage = nil
             isLoadingApprovals = false
+            artifactLane = nil
+            artifacts = []
+            artifactResults = [:]
+            artifactMessage = nil
+            downloadingArtifacts = []
+            isLoadingArtifacts = false
             Task { await connect() }
         } catch {
             connectionError = "无法保存节点选择：\(error.localizedDescription)"

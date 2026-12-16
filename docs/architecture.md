@@ -25,7 +25,7 @@ Genome 解决的是长期协作问题，而不只是单次提示词补全：
 
 本地 TUI 与附着 TUI 复用同一 Ratatui 呈现层，genomed 持有配置、工具、Skill、MCP、Session、Orchestrator 和恢复逻辑。流式协议发送模型文本、阶段、工具事件、后台事件和完成事件；客户端断开只停止写回，不取消主请求或后台 Lane。服务统一消费后台完成事件，先把成功或失败写入发起任务的 Session，再向附着的客户端广播，不依赖后续对话触发持久化。服务审批通过 broker 投递给客户端，超时或未知审批 ID 均拒绝。服务使用 `LocalSet` 在同一本地执行上下文持有非 `Sync` 的 SQLite / Orchestrator 状态，不把它强行跨线程共享。欢迎页使用内嵌的 Chafa 真彩色 ANSI 素材，`ansi-to-tui` 负责样式转换，并根据终端尺寸选择完整或紧凑图，不引入运行时图片或 Chafa 依赖。安装目录由 `AppPaths` 统一裁决；源码运行保留仓库配置，安装运行使用用户数据目录。
 
-可选的 loopback 网关由 genomed 同生命周期托管。HTTP 层处理认证、版本协商、限流、独立读取／命令超时和分页参数，再通过现有 Unix Socket 调用 genomed；它不直接打开数据库。默认只有只读命令，显式 `command_submission` 才把定向目标交给现有 Prompt 主干，并在 WorkStore 持久化幂等记录。独立 `remote_approval` 才开放审批详情和内容绑定裁决，批准只唤醒原工具等待者。`read_api` 负责有界摘要；产物下载和跨机执行仍未开放。
+可选的 loopback 网关由 genomed 同生命周期托管。HTTP 层处理认证、版本协商、限流、独立读取／命令超时和分页参数，再通过现有 Unix Socket 调用 genomed；它不直接打开数据库。默认只有只读命令，显式 `command_submission` 才把定向目标交给现有 Prompt 主干，并在 WorkStore 持久化幂等记录。独立 `remote_approval` 才开放审批详情和内容绑定裁决，批准只唤醒原工具等待者。`read_api` 负责有界摘要；独立 `artifact_download` 与 `artifact_max_bytes` 控制真实验收产物的授权读取，服务端与客户端分别复核哈希。跨机执行仍未开放。
 
 ```text
 用户 / TUI / 服务客户端

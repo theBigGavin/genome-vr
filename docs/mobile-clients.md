@@ -2,7 +2,7 @@
 
 ## 目标与边界
 
-Genome iOS 与 Android 都是原生多节点客户端：iOS 使用 SwiftUI，Android 使用 Kotlin／Jetpack Compose。两端均内嵌同一个 GoMobile frp visitor，经 frps STCP 连接节点 loopback 网关。它们不复制任务状态机，不直接访问 WorkStore。只读能力默认可用；定向任务提交仅在节点显式开启 `command_submission` 后显示，仍走原提案确认，不提供远程审批或跨机执行。
+Genome iOS 与 Android 都是原生多节点客户端：iOS 使用 SwiftUI，Android 使用 Kotlin／Jetpack Compose。两端均内嵌同一个 GoMobile frp visitor，经 frps STCP 连接节点 loopback 网关。它们不复制任务状态机，不直接访问 WorkStore。只读能力默认可用；定向任务提交、远程审批和验收产物下载分别受 `command_submission`、`remote_approval`、`artifact_download` 独立开关控制，不提供跨机执行。
 
 ## 统一设计来源
 
@@ -31,6 +31,12 @@ Genome iOS 与 Android 都是原生多节点客户端：iOS 使用 SwiftUI，And
 `remote_approval = true` 时启用审批入口。双端审批页展示请求 ID、类型、详情和完整内容哈希，并显式提供批准／拒绝。裁决使用原 ID 与哈希；错误内容、已处理请求和重复裁决保留错误，不从界面伪装成功。成功后只移除原请求并通知原工具等待者。审批列表只保存在内存，切换节点时清空，不能把旧节点请求带到另一节点。
 
 真实验收由受控模型发起 `write_file` 工具请求，先以错误哈希验证拒绝，再由手机批准，最后确认重复裁决失败且真实 `remote-approval.txt` 已写入。测试端只确认原任务提案，不代替手机批准工具。ZTE 证据为 `.agent/dual-node/run-ef8fc071/`，iOS 模拟器证据为 `.agent/dual-node/run-90688d31/`。
+
+## 验收产物下载
+
+`artifact_download = true` 时，展开的 Lane 显示“产物”入口。双端完整读取该 Lane 的工作单和 Evidence 分页，只列出 `acceptance_success` 且位置为工作区相对路径的普通文件；分页未读完时不得把当前页当成全部。列表展示位置、验收说明和内容哈希。点击“校验并下载”后，客户端解码有界 Base64 响应、核对字节数并重新计算 SHA-256，匹配后才以安全文件名写入应用私有的 `Genome/<节点 ID>/` 目录。文件名、大小或哈希不合法时不保存。切换节点会关闭旧产物页并清空列表、结果和下载状态。
+
+核心测试分别位于 iOS `Tests/CoreTests.swift` 与 Android `ArtifactClientTest.kt`，覆盖分页、下载模型、正常保存及 Base64、哈希、大小、路径名错误。真实双节点 UI 用例继续使用实际 `write_file` 审批，并启用结构化 `artifact` 验收；只有宿主根据真实文件生成 `acceptance_success` 后，手机才能列出、下载并复核 `approved by real tool flow\n`，不手工插入成功 Evidence。
 
 ## 共同页面与状态
 

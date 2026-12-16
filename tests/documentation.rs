@@ -63,7 +63,8 @@ fn overall_design_baseline_separates_current_target_and_deferred() {
 #[test]
 fn app_cluster_scenario_separates_readonly_from_remote_execution() {
     let scenario = fs::read_to_string("docs/scenarios/app-cluster.md").expect("缺少 App 集群场景");
-    assert!(scenario.contains("跨机执行、远程审批、产物下载和分布式调度尚未实现"));
+    assert!(scenario.contains("跨机执行和分布式调度尚未实现"));
+    assert!(scenario.contains("产物切片已实现"));
     assert!(scenario.contains("NodeRegistry"));
     assert!(scenario.contains("双节点长期修复任务"));
     assert!(scenario.contains("远程审批"));
@@ -559,4 +560,32 @@ fn remote_approval_is_separately_gated_and_content_bound() {
     .unwrap();
     assert!(android.contains("approval.contentHash"));
     assert!(android.contains("filterNot"));
+}
+
+#[test]
+fn artifact_download_is_bounded_evidence_bound_and_dual_platform() {
+    let artifact = fs::read_to_string("src/artifact.rs").unwrap();
+    assert!(artifact.contains("acceptance_success"));
+    assert!(artifact.contains("HashMismatch"));
+    assert!(artifact.contains("read_bounded"));
+    let access = fs::read_to_string("src/lifecycle/access.rs").unwrap();
+    assert!(access.contains("artifacts_disabled"));
+    assert!(access.contains("/v1/artifacts/{id}"));
+    for path in [
+        "apps/genome-ios/Genome/ArtifactsView.swift",
+        "apps/genome-ios/Genome/ArtifactSaver.swift",
+        "apps/genome-android/app/src/main/java/com/thebiggavin/genome/ArtifactsDialog.kt",
+        "apps/genome-android/core/src/main/java/com/thebiggavin/genome/ArtifactSaver.kt",
+    ] {
+        assert!(Path::new(path).is_file(), "缺少双端产物实现：{path}");
+    }
+    let ios = fs::read_to_string("apps/genome-ios/Genome/ArtifactSaver.swift").unwrap();
+    assert!(ios.contains("CryptoKit"));
+    assert!(ios.contains("hashMismatch"));
+    let android = fs::read_to_string(
+        "apps/genome-android/core/src/main/java/com/thebiggavin/genome/ArtifactSaver.kt",
+    )
+    .unwrap();
+    assert!(android.contains("SHA-256"));
+    assert!(android.contains("不一致，未保存"));
 }

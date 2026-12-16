@@ -1,7 +1,6 @@
 //! 结构化验收：只根据宿主文件、受控 ffprobe 和当前工作单证据裁决。
 
 use std::{
-    io::Read,
     path::{Path, PathBuf},
     process::Command,
     time::Duration,
@@ -171,26 +170,11 @@ fn criterion_hash(criterion: &AcceptanceCriterion) -> anyhow::Result<String> {
 
 fn resolve_artifact(project_root: Option<&Path>, path: &str) -> anyhow::Result<PathBuf> {
     let root = project_root.context("未配置项目工作区，无法核验产物")?;
-    let root = root.canonicalize().context("无法解析项目工作区")?;
-    let file = root.join(path).canonicalize().context("验收产物不存在")?;
-    if !file.starts_with(&root) {
-        bail!("验收产物逃逸项目工作区");
-    }
-    Ok(file)
+    crate::artifact::resolve_workspace_file(root, path)
 }
 
 fn hash_file(path: &Path) -> anyhow::Result<String> {
-    let mut file = std::fs::File::open(path)?;
-    let mut hasher = Sha256::new();
-    let mut buffer = [0_u8; 64 * 1024];
-    loop {
-        let read = file.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-    }
-    Ok(format!("sha256:{}", hex::encode(hasher.finalize())))
+    crate::artifact::hash_file(path)
 }
 
 struct MediaMeasurement {

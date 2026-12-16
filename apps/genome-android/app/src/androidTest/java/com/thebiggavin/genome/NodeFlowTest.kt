@@ -3,6 +3,8 @@ package com.thebiggavin.genome
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onRoot
+import androidx.compose.ui.test.printToLog
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
@@ -115,6 +117,40 @@ class NodeFlowTest {
         }
         assertNotNull(repeated)
         compose.onNodeWithTag("close-approvals").performClick()
+        val lane = kotlinx.coroutines.runBlocking { client.allLanes().single() }
+        val evidence = kotlinx.coroutines.runBlocking { client.artifacts(lane.id).single() }
+        org.junit.Assert.assertEquals("remote-approval.txt", evidence.artifactLocation)
+        var laneShown = false
+        for (attempt in 1..3) {
+            compose.onNodeWithTag("refresh-button").performClick()
+            try {
+                compose.waitUntil(15_000) {
+                    compose.onAllNodesWithTag("lane-${lane.id}").fetchSemanticsNodes().isNotEmpty()
+                }
+                laneShown = true
+            } catch (error: Throwable) {
+                compose.onRoot(useUnmergedTree = true).printToLog("GENOME_ARTIFACT_FAILURE_$attempt")
+            }
+            if (laneShown) break
+        }
+        assertTrue("Lane 未在限定刷新次数内显示", laneShown)
+        compose.onNodeWithTag("lane-${lane.id}").performClick()
+        compose.onNodeWithTag("show-artifacts-${lane.id}").performClick()
+        compose.waitUntil(30_000) {
+            compose.onAllNodesWithTag("artifact-name-${evidence.id}", useUnmergedTree = true)
+                .fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithTag("download-artifact-${evidence.id}").performClick()
+        compose.waitUntil(30_000) {
+            compose.onAllNodesWithTag("artifact-message-${evidence.id}").fetchSemanticsNodes().isNotEmpty()
+        }
+        val saved = java.io.File(
+            InstrumentationRegistry.getInstrumentation().targetContext.filesDir,
+            "Genome/local-test/remote-approval.txt",
+        )
+        assertTrue(saved.isFile)
+        org.junit.Assert.assertEquals("approved by real tool flow\n", saved.readText())
+        compose.onNodeWithTag("close-artifacts").performClick()
 
         compose.onNodeWithTag("node-switcher").performClick()
         compose.onNodeWithTag("select-node-mini1").performClick()

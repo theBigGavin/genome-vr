@@ -9,6 +9,7 @@ final class NodeStore {
     private(set) var lastUpdated: Date?
     private(set) var commandSubmission = false
     private(set) var remoteApproval = false
+    private(set) var artifactDownload = false
 
     private var client: any NodeClient
     private var generation = 0
@@ -31,6 +32,7 @@ final class NodeStore {
         lastUpdated = nil
         commandSubmission = false
         remoteApproval = false
+        artifactDownload = false
     }
 
     func useClient(_ client: any NodeClient) {
@@ -43,6 +45,7 @@ final class NodeStore {
         lastUpdated = nil
         commandSubmission = false
         remoteApproval = false
+        artifactDownload = false
         refresh()
     }
 
@@ -84,6 +87,20 @@ final class NodeStore {
         return try await client.resolveApproval(id: id, approved: approved, contentHash: contentHash)
     }
 
+    func artifacts(laneID: String) async throws -> [EvidenceSummary] {
+        guard artifactDownload else {
+            throw AppError.invalidProfile("节点未开启产物下载")
+        }
+        return try await client.artifacts(laneID: laneID)
+    }
+
+    func artifact(id: String) async throws -> NodeArtifact {
+        guard artifactDownload else {
+            throw AppError.invalidProfile("节点未开启产物下载")
+        }
+        return try await client.artifact(id: id)
+    }
+
     func fail(_ error: Error) {
         refreshTask?.cancel()
         generation += 1
@@ -101,6 +118,7 @@ final class NodeStore {
             self.lanes = result.1
             commandSubmission = result.2.commandSubmission
             remoteApproval = result.2.remoteApproval
+            artifactDownload = result.2.artifactDownload
             phase = .ready
             lastUpdated = Date()
         } catch is CancellationError {

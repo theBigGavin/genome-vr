@@ -106,9 +106,11 @@ jobs:
             -o .agent/ios-tests/core \
             apps/genome-ios/Genome/Models.swift \
             apps/genome-ios/Genome/NodeClient.swift \
+            apps/genome-ios/Genome/NodeClient+Artifacts.swift \
             apps/genome-ios/Genome/NodeStore.swift \
             apps/genome-ios/Genome/Persistence.swift \
             apps/genome-ios/Genome/LanePresentation.swift \
+            apps/genome-ios/Genome/ArtifactSaver.swift \
             apps/genome-ios/Tests/CoreTests.swift
           .agent/ios-tests/core
 

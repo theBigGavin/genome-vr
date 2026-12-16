@@ -9,22 +9,39 @@ struct CommandDraft: Codable, Equatable, Sendable {
 struct NodeCapabilities: Decodable, Equatable, Sendable {
     let commandSubmission: Bool
     let remoteApproval: Bool
+    let artifactDownload: Bool
 
-    init(commandSubmission: Bool, remoteApproval: Bool = false) {
+    init(commandSubmission: Bool, remoteApproval: Bool = false, artifactDownload: Bool = false) {
         self.commandSubmission = commandSubmission
         self.remoteApproval = remoteApproval
+        self.artifactDownload = artifactDownload
     }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         commandSubmission = try container.decodeIfPresent(Bool.self, forKey: .commandSubmission) ?? false
         remoteApproval = try container.decodeIfPresent(Bool.self, forKey: .remoteApproval) ?? false
+        artifactDownload = try container.decodeIfPresent(Bool.self, forKey: .artifactDownload) ?? false
     }
 
     private enum CodingKeys: String, CodingKey {
         case commandSubmission
         case remoteApproval
+        case artifactDownload
     }
+}
+
+struct NodeWorkItem: Decodable, Equatable, Identifiable, Sendable {
+    let id: String
+}
+
+struct NodeArtifact: Decodable, Equatable, Identifiable, Sendable {
+    let id: String
+    let workItemId: String
+    let fileName: String
+    let size: Int
+    let contentHash: String
+    let contentBase64: String
 }
 
 struct NodeApproval: Decodable, Equatable, Identifiable, Sendable {
@@ -83,7 +100,7 @@ struct SessionEventSummary: Decodable, Identifiable, Equatable, Sendable {
 
 struct EvidenceSummary: Decodable, Identifiable, Equatable, Sendable {
     let id: String
-    let workItemID: String
+    let workItemId: String
     let kind: String
     let artifactLocation: String
     let contentHash: String

@@ -290,9 +290,11 @@ cargo test --locked --test lifecycle_e2e loopback_ -- --test-threads=1 --nocaptu
 xcrun swiftc -swift-version 5 -o .agent/ios-tests/core \
   apps/genome-ios/Genome/Models.swift \
   apps/genome-ios/Genome/NodeClient.swift \
+  apps/genome-ios/Genome/NodeClient+Artifacts.swift \
   apps/genome-ios/Genome/NodeStore.swift \
   apps/genome-ios/Genome/Persistence.swift \
   apps/genome-ios/Genome/LanePresentation.swift \
+  apps/genome-ios/Genome/ArtifactSaver.swift \
   apps/genome-ios/Tests/CoreTests.swift
 .agent/ios-tests/core
 ```
@@ -320,7 +322,7 @@ xcodebuild -project apps/genome-ios/Genome.xcodeproj \
 
 节点命令测试包括 `work::commands::` 和 `cargo test --locked --test lifecycle_e2e command_submission_ -- --test-threads=1`。覆盖默认关闭、原子登记、相同 ID 不重复调用模型、目标冲突 409、状态查询、原提案返回、服务中断后失败且不重放。新增并发时序测试应使用 `tokio::sync::Barrier` 等确定性同步，不用短睡眠碰运气。
 
-远程审批核心测试为 `lifecycle::tests::remote_approval_binds_content_and_never_repeats_a_decision`，HTTP 默认拒绝为 `remote_approval_is_disabled_by_default`。真实双节点用例沿用 `testSecondRealNodeAndSwitchBack`／`registersSecondRealNodeAndSwitchesBothWays`：测试编排只确认原提案，受控模型随后请求真实 `write_file`，双端先验证错误哈希被拒绝，再批准并验证重复裁决失败，最后核对 `remote-approval.txt` 由原工具写入。审批测试结束先关闭审批页，再切回 mini1，避免把遮挡菜单误判为节点切换失败。
+远程审批核心测试为 `lifecycle::tests::remote_approval_binds_content_and_never_repeats_a_decision`，HTTP 默认拒绝为 `remote_approval_is_disabled_by_default`。真实双节点用例沿用 `testSecondRealNodeAndSwitchBack`／`registersSecondRealNodeAndSwitchesBothWays`：测试编排只确认原提案，受控模型随后请求真实 `write_file`，双端先验证错误哈希被拒绝，再批准并验证重复裁决失败。任务规划包含 `outputs = ["remote-approval.txt"]` 和结构化 `artifact` 验收，宿主根据实际文件生成 `acceptance_success` 后，双端从 Lane 展开产物页、下载并复核内容；Android 另外读取应用私有文件确认字节，iOS 模拟器以界面保存回执配合核心保存测试验收。测试不手工插入成功 Evidence，也不证明外部模型质量。
 
 ## 18. Android 与双端设计验证
 

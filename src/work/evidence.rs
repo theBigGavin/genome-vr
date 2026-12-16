@@ -164,6 +164,38 @@ impl WorkStore {
         Ok(records)
     }
 
+    pub fn evidence_by_id(&self, id: &str) -> anyhow::Result<Option<EvidenceRecord>> {
+        self
+            .connection
+            .query_row(
+                "SELECT id, work_item_id, kind, artifact_location, content_hash, description, payload_json, created_at
+                 FROM evidence WHERE id = ?1",
+                [id],
+                |row| {
+                    let created_at = row.get::<_, String>(7)?;
+                    let created_at = DateTime::parse_from_rfc3339(&created_at).map_err(|error| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            7,
+                            rusqlite::types::Type::Text,
+                            Box::new(error),
+                        )
+                    })?;
+                    Ok(EvidenceRecord {
+                        id: row.get(0)?,
+                        work_item_id: row.get(1)?,
+                        kind: row.get(2)?,
+                        artifact_location: row.get(3)?,
+                        content_hash: row.get(4)?,
+                        description: row.get(5)?,
+                        payload_json: row.get(6)?,
+                        created_at: created_at.with_timezone(&Utc),
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
     pub fn delete_evidence_for_work_item(&self, work_item_id: &str) -> anyhow::Result<()> {
         self.connection.execute(
             "DELETE FROM evidence WHERE work_item_id = ?1",

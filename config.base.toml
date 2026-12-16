@@ -24,6 +24,9 @@ bind = "127.0.0.1:18080"
 command_submission = false
 # 远程审批独立关闭；提交能力不隐含审批能力。
 remote_approval = false
+# 验收产物下载独立关闭，默认 16 MiB，硬上限 64 MiB。
+artifact_download = false
+artifact_max_bytes = 16777216
 command_timeout_ms = 600000
 request_timeout_ms = 5000
 requests_per_second = 20

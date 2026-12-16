@@ -4,7 +4,7 @@
 
 Genome 提供版本化 HTTP/1.1 接口，供本机工具和手机 App 使用。接口由 genomed 同生命周期托管，只把 HTTP 请求翻译为现有 Unix Socket 命令；不直接打开 WorkStore，不复制执行逻辑。
 
-默认能力仍是只读。定向任务提交必须单独设置 `gateway.command_submission = true`，不会因为网关已开启或升级版本而自动开放。提交进入当前 Session 的原有路由、规划、提案与确认主干，不是绕过审批的执行接口。远程审批、产物下载、任意文件读取、WebSocket 和跨机 DAG 仍未提供。
+默认能力仍是只读。定向任务提交必须单独设置 `gateway.command_submission = true`，不会因为网关已开启或升级版本而自动开放。提交进入当前 Session 的原有路由、规划、提案与确认主干，不是绕过审批的执行接口。远程审批与验收产物下载各有独立开关；任意文件读取、WebSocket 和跨机 DAG 仍未提供。
 
 ## 2. 启用与配置
 
@@ -21,6 +21,8 @@ burst = 40
 max_page_size = 100
 command_submission = false
 remote_approval = false
+artifact_download = false
+artifact_max_bytes = 16777216
 command_timeout_ms = 600000
 ```
 
@@ -32,6 +34,8 @@ command_timeout_ms = 600000
 - `max_page_size`：每页上限，允许范围为 1–500，默认 100；
 - `command_submission`：默认 `false`，只有显式 `true` 才允许提交和查询远程命令；
 - `remote_approval`：默认 `false`，只有显式 `true` 才允许读取审批详情和批准／拒绝；不继承提交开关；
+- `artifact_download`：默认 `false`，只有显式 `true` 才允许下载真实验收 Evidence 绑定的产物；不继承提交或审批开关；
+- `artifact_max_bytes`：单产物下载上限，默认 16 MiB，允许 1 字节至 64 MiB；
 - `command_timeout_ms`：命令路由的独立超时，默认 600,000 ms。HTTP 超时不等于节点取消；客户端可使用相同 ID 查询或重试。
 
 修改后执行 `genome service restart`，再运行 `genome doctor --require-service`。启用状态下 doctor 会直连 `/v1/status`，校验 Bearer 凭据和节点版本，不经过系统代理。`config show` 显示提交开关和超时，但隐藏 token。
@@ -45,7 +49,7 @@ Authorization: Bearer <gateway.auth_token>
 X-Genome-Protocol: 1
 ```
 
-缺少或错误凭据返回 401。省略版本头暂时按 1 处理；显式传入不支持的版本返回 400。`/v1/version` 无需凭据，返回节点版本、协议、能力清单以及 `command_submission`、`remote_approval` 布尔值。旧节点缺少任一字段时，客户端必须按 `false` 处理对应能力，保持只读。
+缺少或错误凭据返回 401。省略版本头暂时按 1 处理；显式传入不支持的版本返回 400。`/v1/version` 无需凭据，返回节点版本、协议、能力清单以及 `command_submission`、`remote_approval`、`artifact_download` 布尔值。旧节点缺少任一字段时，客户端必须按 `false` 处理对应能力，保持只读。
 
 ```bash
 curl -s http://127.0.0.1:18080/v1/version
@@ -120,7 +124,23 @@ Session 不返回完整消息或工具参数；工作单不返回完整输入；
 
 审批内容可能是敏感差异或命令，未开启时不提供详情数组。远程审批不修改提案确认语义，也不提供任意命令执行。
 
-## 7. 分页与事件游标
+## 7. 验收产物下载
+
+只有显式设置 `artifact_download = true` 才开放 `GET /v1/artifacts/{id}`；未开启时返回 403 `artifacts_disabled`。`id` 必须是当前 WorkStore 中真实的 `acceptance_success` Evidence ID，不能传文件路径代替。
+
+| 结果 | 语义 |
+|---|---|
+| 200 | 返回 `id`、`work_item_id`、`file_name`、`size`、`content_hash`、`content_base64` |
+| 403 `artifact_forbidden` | Evidence 类型或文件路径不属于可下载边界 |
+| 404 `artifact_not_found` | Evidence 或文件不存在 |
+| 409 `artifact_hash_mismatch` | 当前文件与验收哈希不一致，不返回内容 |
+| 413 `artifact_too_large` | 文件超过 `artifact_max_bytes` |
+
+服务端只读取当前 Session 工作区内的相对普通文件，canonicalize 后检查边界，拒绝绝对路径、协议位置、目录和 symlink 逃逸。读取前有大小上限，传输前重新计算文件 SHA-256。Base64 仅用于 JSON 编码，不提供加密或授权。
+
+双端先完整分页读取 Lane 的工作单及 Evidence，再按 ID 下载；`has_more = true` 时必须续拉。手机重新计算 SHA-256，匹配后才写入应用私有目录。该接口不是任意文件读取，不支持跨 Session、撤销或跨机 DAG。
+
+## 8. 分页与事件游标
 
 分页响应统一包含 `items`、`next_cursor` 和 `has_more`：
 
@@ -133,12 +153,12 @@ Session 不返回完整消息或工具参数；工作单不返回完整输入；
 
 `has_more = true` 时使用返回的游标继续；不要假设时间戳唯一。游标分页减少插入时重复／遗漏，但这不是跨资源快照或分布式事务。
 
-## 8. 错误与资源边界
+## 9. 错误与资源边界
 
-错误正文统一为 `{"error":{"code":"...","message":"..."}}`。常见状态为：400 参数／游标／版本错误，401 未认证，403 命令或审批能力未开启，404 命令／审批不存在，405 方法不允许，409 命令或审批内容冲突，429 限流，502 本机 daemon 不可达，504 请求超时。429 带 `Retry-After: 1`。
+错误正文统一为 `{"error":{"code":"...","message":"..."}}`。常见状态为：400 参数／游标／版本错误，401 未认证，403 命令、审批或产物能力未开启，404 命令／审批／产物不存在，405 方法不允许，409 命令、审批或产物哈希冲突，413 产物超限，429 限流，502 本机 daemon 不可达，504 请求超时。429 带 `Retry-After: 1`。
 
-普通读取请求体上限为 1 KiB，命令提交与审批裁决为 16 KiB。读取与命令使用各自配置的超时。读取结果有页大小、摘要长度、日志文件数和 Session 单行上限。它们控制访问层资源，不是全局 Token、磁盘或长期队列预算。
+普通读取请求体上限为 1 KiB，命令提交、审批裁决和产物下载为 16 KiB。读取与命令使用各自配置的超时。读取结果有页大小、摘要长度、日志文件数和 Session 单行上限；产物响应受 `artifact_max_bytes` 和客户端响应上限共同约束。它们控制访问层资源，不是全局 Token、磁盘或长期队列预算。
 
-## 9. 与手机场景的关系
+## 10. 与手机场景的关系
 
-本接口是 STCP visitor 的节点端目标，不包含 frpc。iOS 与 Android 支持多节点、定向提交及显式开启的远程审批；ZTE 与 iOS 模拟器均有真实双节点、命令幂等和原工具审批证据。iPhone 真机、长期后台和功耗仍未完成，跨机执行仍是后续阶段。完整边界见[手机 App 内嵌 frpc 管理设备集群](scenarios/app-cluster.md)。
+本接口是 STCP visitor 的节点端目标，不包含 frpc。iOS 与 Android 支持多节点、定向提交及显式开启的远程审批与产物下载。iPhone 真机、长期后台和功耗仍未完成，跨机执行仍是后续阶段。完整边界见[手机 App 内嵌 frpc 管理设备集群](scenarios/app-cluster.md)。

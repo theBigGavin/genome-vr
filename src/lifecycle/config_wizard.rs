@@ -350,7 +350,7 @@ pub fn config_summary(paths: &AppPaths) -> anyhow::Result<String> {
         config.workspace.scan_timeout_ms,
     ));
     output.push_str(&format!(
-        "\n只读网关：{}\n网关绑定：{}\n网关认证：{}\n远程任务提交：{}\n远程审批：{}\n网关速率：{}/s · burst {}\n网关分页上限：{}\n网关超时(ms)：{}\n命令超时(ms)：{}",
+        "\n只读网关：{}\n网关绑定：{}\n网关认证：{}\n远程任务提交：{}\n远程审批：{}\n产物下载：{} · 上限 {} 字节\n网关速率：{}/s · burst {}\n网关分页上限：{}\n网关超时(ms)：{}\n命令超时(ms)：{}",
         config.gateway.enabled,
         config.gateway.bind,
         if config.gateway.auth_token.is_some() {
@@ -360,6 +360,8 @@ pub fn config_summary(paths: &AppPaths) -> anyhow::Result<String> {
         },
         config.gateway.command_submission,
         config.gateway.remote_approval,
+        config.gateway.artifact_download,
+        config.gateway.artifact_max_bytes,
         config.gateway.requests_per_second,
         config.gateway.burst,
         config.gateway.max_page_size,

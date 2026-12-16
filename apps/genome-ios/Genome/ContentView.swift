@@ -14,13 +14,16 @@ struct ContentView: View {
                         }
                     }
                     if let commandMessage = model.commandMessage {
-                        Text(commandMessage)
-                            .font(.callout)
-                            .foregroundStyle(DesignTokens.text)
-                            .padding(DesignTokens.rowSpacing)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(DesignTokens.surface, in: RoundedRectangle(cornerRadius: DesignTokens.rowRadius))
-                            .accessibilityIdentifier("command-result")
+                        ScrollView {
+                            Text(commandMessage)
+                                .font(.callout)
+                                .foregroundStyle(DesignTokens.text)
+                                .padding(DesignTokens.rowSpacing)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .accessibilityIdentifier("command-result")
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: 180)
+                        .background(DesignTokens.surface, in: RoundedRectangle(cornerRadius: DesignTokens.rowRadius))
                     }
                     if model.profile == nil {
                         ContentUnavailableView(
@@ -118,6 +121,12 @@ struct ContentView: View {
                 set: { model.showingApprovals = $0 }
             )) {
                 ApprovalsView(model: model)
+            }
+            .sheet(item: Binding(
+                get: { model.artifactLane },
+                set: { if $0 == nil { model.dismissArtifacts() } }
+            )) { _ in
+                ArtifactsView(model: model)
             }
         }
         .tint(DesignTokens.accent)
@@ -219,7 +228,9 @@ struct ContentView: View {
                     LaneRow(
                         lane: lane,
                         expanded: model.expandedLanes.contains(lane.id),
-                        onToggle: { model.toggleLane(lane.id) }
+                        artifactDownload: model.nodes.artifactDownload,
+                        onToggle: { model.toggleLane(lane.id) },
+                        onShowArtifacts: { model.showArtifacts(lane) }
                     )
                     .background(DesignTokens.surface, in: RoundedRectangle(cornerRadius: DesignTokens.rowRadius))
                 }
@@ -258,7 +269,9 @@ private struct MetricView: View {
 private struct LaneRow: View {
     let lane: LaneSummary
     let expanded: Bool
+    let artifactDownload: Bool
     let onToggle: () -> Void
+    let onShowArtifacts: () -> Void
 
     private var statusColor: Color {
         switch LanePresentation.statusKind(lane.latestWorkStatus) {
@@ -295,12 +308,17 @@ private struct LaneRow: View {
                     .foregroundStyle(DesignTokens.textSecondary)
                     .lineLimit(expanded ? nil : 2)
             }
+            if expanded && artifactDownload {
+                Button("产物", action: onShowArtifacts)
+                    .buttonStyle(.bordered)
+                    .accessibilityIdentifier("show-artifacts-\(lane.id)")
+            }
         }
         .padding(DesignTokens.rowSpacing)
         .contentShape(Rectangle())
         .onTapGesture(perform: onToggle)
-        .accessibilityElement(children: .combine)
-        .accessibilityAddTraits(.isButton)
+        .accessibilityElement(children: expanded && artifactDownload ? .contain : .combine)
+        .accessibilityAddTraits(expanded && artifactDownload ? [] : .isButton)
         .accessibilityHint(expanded ? "收起任务详情" : "展开任务详情")
         .accessibilityIdentifier("lane-\(lane.id)")
     }

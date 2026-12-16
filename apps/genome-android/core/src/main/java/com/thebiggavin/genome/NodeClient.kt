@@ -28,6 +28,8 @@ interface NodeClient {
     suspend fun commandStatus(id: String): NodeCommand
     suspend fun approvals(): List<NodeApproval>
     suspend fun resolveApproval(id: String, approved: Boolean, contentHash: String): NodeApprovalDecision
+    suspend fun artifacts(laneID: String): List<EvidenceSummary>
+    suspend fun artifact(id: String): NodeArtifact
 }
 
 class HttpNodeClient(
@@ -111,10 +113,57 @@ class HttpNodeClient(
         return GenomeJson.decodeFromString(NodeApprovalDecision.serializer(), response)
     }
 
-    private suspend inline fun <reified T> get(path: String, query: Map<String, String>): T =
-        get(path, query, serializer())
+    override suspend fun artifacts(laneID: String): List<EvidenceSummary> {
+        val items = allItems<NodeWorkItem>("/v1/lanes/$laneID/work-items")
+        val records = mutableListOf<EvidenceSummary>()
+        val identifiers = mutableSetOf<String>()
+        for (item in items) {
+            val evidence = allItems<EvidenceSummary>("/v1/work-items/${item.id}/evidence")
+            for (record in evidence) {
+                if (record.kind == "acceptance_success" && isRelativeArtifact(record.artifactLocation)) {
+                    require(identifiers.add(record.id)) { "节点返回了重复记录，已停止分页" }
+                    records += record
+                }
+            }
+        }
+        return records.sortedWith(compareByDescending<EvidenceSummary> { it.createdAt }.thenByDescending { it.id })
+    }
 
-    private suspend fun <T> get(path: String, query: Map<String, String>, serializer: KSerializer<T>): T {
+    override suspend fun artifact(id: String): NodeArtifact =
+        get("/v1/artifacts/$id", emptyMap(), serializer(), 96 * 1024 * 1024)
+
+    private suspend inline fun <reified T> allItems(path: String): List<T> {
+        var cursor: String? = null
+        val records = mutableListOf<T>()
+        repeat(100) {
+            val query = mutableMapOf("limit" to "100")
+            cursor?.let { query["cursor"] = it }
+            val page: Page<T> = get(path, query)
+            records += page.items
+            if (!page.hasMore) return records
+            val next = page.nextCursor
+            require(!next.isNullOrEmpty() && next != cursor) { "节点分页游标无效" }
+            cursor = next
+        }
+        throw IOException("节点分页超过 100 页上限")
+    }
+
+    private fun isRelativeArtifact(location: String): Boolean =
+        location.isNotEmpty() && !location.startsWith('/') && !location.contains("://") &&
+            !location.contains('\\') && !location.split('/').contains("..")
+
+    private suspend inline fun <reified T> get(
+        path: String,
+        query: Map<String, String>,
+        responseLimit: Int = 1_048_576,
+    ): T = get(path, query, serializer(), responseLimit)
+
+    private suspend fun <T> get(
+        path: String,
+        query: Map<String, String>,
+        serializer: KSerializer<T>,
+        responseLimit: Int = 1_048_576,
+    ): T {
         val builder = baseUrl.toHttpUrl().newBuilder().encodedPath(path)
         query.forEach { (name, value) -> builder.addQueryParameter(name, value) }
         val request = Request.Builder()
@@ -124,12 +173,15 @@ class HttpNodeClient(
             .header("X-Genome-Protocol", "1")
             .header("Accept", "application/json")
             .build()
-        val body = execute(request)
+        val body = execute(request, responseLimit = responseLimit)
         return GenomeJson.decodeFromString(serializer, body)
     }
 
-    private suspend fun execute(request: Request, command: Boolean = false): String =
-        suspendCancellableCoroutine { continuation ->
+    private suspend fun execute(
+        request: Request,
+        command: Boolean = false,
+        responseLimit: Int = 1_048_576,
+    ): String = suspendCancellableCoroutine { continuation ->
             val call = (if (command) commandClient else client).newCall(request)
             continuation.invokeOnCancellation { call.cancel() }
             call.enqueue(object : Callback {
@@ -140,7 +192,7 @@ class HttpNodeClient(
                 override fun onResponse(call: Call, response: Response) {
                     try {
                         response.use {
-                            val bytes = it.body.readBounded()
+                            val bytes = it.body.readBounded(responseLimit)
                             val text = bytes.toString(Charsets.UTF_8)
                             if (!it.isSuccessful) {
                                 val message = runCatching {
@@ -175,18 +227,20 @@ class HttpNodeClient(
     }
 }
 
-private fun ResponseBody?.readBounded(): ByteArray {
+private fun ResponseBody?.readBounded(limit: Int): ByteArray {
     requireNotNull(this) { "节点返回了空响应" }
     val output = java.io.ByteArrayOutputStream()
     val buffer = ByteArray(8192)
     byteStream().use { input ->
-        while (output.size() <= 1_048_576) {
-            val count = input.read(buffer, 0, minOf(buffer.size, 1_048_577 - output.size()))
+        while (output.size() <= limit) {
+            val count = input.read(buffer, 0, minOf(buffer.size, limit + 1 - output.size()))
             if (count < 0) break
             output.write(buffer, 0, count)
         }
     }
     val bytes = output.toByteArray()
-    require(bytes.size <= 1_048_576) { "节点响应超过 1 MiB 上限" }
+    require(bytes.size <= limit) {
+        if (limit == 1_048_576) "节点响应超过 1 MiB 上限" else "节点响应超过 $limit 字节上限"
+    }
     return bytes
 }

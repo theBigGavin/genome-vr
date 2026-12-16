@@ -1094,6 +1094,46 @@ async fn remote_approval_is_disabled_by_default() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn artifact_download_is_disabled_by_default() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let mut config = fixture.paths.load_config()?.gateway;
+    config.enabled = true;
+    config.bind = "127.0.0.1:0".to_owned();
+    config.auth_token = Some("disabled-artifact-token".to_owned());
+    let (address, server) =
+        genome_vr::lifecycle::access::listen(fixture.paths.clone(), config).await?;
+    let task = tokio::spawn(server);
+    let client = reqwest::Client::builder().no_proxy().build()?;
+    let version: serde_json::Value = client
+        .get(format!("http://{address}/v1/version"))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(version["artifact_download"], false);
+    assert!(
+        !version["capabilities"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|item| item == "artifact_download")
+    );
+    let response = client
+        .get(format!("http://{address}/v1/artifacts/unknown"))
+        .header("authorization", "Bearer disabled-artifact-token")
+        .header("x-genome-protocol", "1")
+        .send()
+        .await?;
+    assert_eq!(response.status(), reqwest::StatusCode::FORBIDDEN);
+    assert_eq!(
+        response.json::<serde_json::Value>().await?["error"]["code"],
+        "artifacts_disabled"
+    );
+    task.abort();
+    Ok(())
+}
+
+#[tokio::test]
 async fn command_submission_is_idempotent_and_returns_the_original_proposal() -> anyhow::Result<()>
 {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};

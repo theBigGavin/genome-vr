@@ -621,11 +621,12 @@ dependencies = [
 
 [[package]]
 name = "genome-vr"
-version = "0.12.3"
+version = "0.12.4"
 dependencies = [
  "ansi-to-tui",
  "anyhow",
  "axum",
+ "base64 0.22.1",
  "chrono",
  "crossterm",
  "futures-util",

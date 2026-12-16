@@ -84,6 +84,8 @@ pub struct GatewayConfig {
     pub auth_token: Option<String>,
     pub command_submission: bool,
     pub remote_approval: bool,
+    pub artifact_download: bool,
+    pub artifact_max_bytes: usize,
     pub command_timeout_ms: u64,
     pub request_timeout_ms: u64,
     pub requests_per_second: u32,
@@ -99,6 +101,8 @@ impl Default for GatewayConfig {
             auth_token: None,
             command_submission: false,
             remote_approval: false,
+            artifact_download: false,
+            artifact_max_bytes: 16 * 1024 * 1024,
             command_timeout_ms: 600_000,
             request_timeout_ms: 5_000,
             requests_per_second: 20,
@@ -580,6 +584,11 @@ impl Config {
         {
             bail!("gateway 的超时、速率和 burst 必须大于 0，max_page_size 必须在 1..=500");
         }
+        if config.gateway.artifact_max_bytes == 0
+            || config.gateway.artifact_max_bytes > 64 * 1024 * 1024
+        {
+            bail!("gateway.artifact_max_bytes 必须在 1..=67108864");
+        }
         if config.workspace.scan_timeout_ms == 0 {
             bail!("workspace.scan_timeout_ms 必须大于 0");
         }
@@ -691,6 +700,8 @@ model = "test"
         assert!(!defaults.gateway.enabled);
         assert!(!defaults.gateway.command_submission);
         assert!(!defaults.gateway.remote_approval);
+        assert!(!defaults.gateway.artifact_download);
+        assert_eq!(defaults.gateway.artifact_max_bytes, 16 * 1024 * 1024);
         assert_eq!(defaults.gateway.command_timeout_ms, 600_000);
         assert_eq!(defaults.gateway.bind, "127.0.0.1:18080");
         assert_eq!(defaults.gateway.max_page_size, 100);

@@ -38,6 +38,7 @@ struct CoreTests {
         try await testStoreRefresh()
         try testProfilePersistence()
         try testLanePresentation()
+        try await testArtifacts()
         print("Genome iOS core tests passed")
     }
 
@@ -99,6 +100,53 @@ struct CoreTests {
         try expect(requests.contains { $0.httpMethod == "POST" && $0.url?.path == "/v1/commands" }, "提交未使用 POST")
         try expect(requests.allSatisfy { $0.value(forHTTPHeaderField: "Authorization") == "Bearer synthetic-token" }, "认证头缺失")
         try expect(requests.allSatisfy { $0.value(forHTTPHeaderField: "X-Genome-Protocol") == "1" }, "协议头缺失")
+    }
+
+    private static func testArtifacts() async throws {
+        URLProtocolStub.handler = { request in
+            switch request.url!.path {
+            case "/v1/lanes/lane-1/work-items":
+                if request.url?.query?.contains("cursor=next") == true {
+                    return Data(#"{"items":[{"id":"item-2"}],"next_cursor":null,"has_more":false}"#.utf8)
+                }
+                return Data(#"{"items":[{"id":"item-1"}],"next_cursor":"next","has_more":true}"#.utf8)
+            case "/v1/work-items/item-1/evidence":
+                return Data(#"{"items":[{"id":"evidence-1","work_item_id":"item-1","kind":"acceptance_success","artifact_location":"remote-approval.txt","content_hash":"sha256:7af227b174cc44f1c369b575e2b77cac4744611cd2e2bf123ce63643fee0741b","description":"真实文件","has_structured_payload":false,"created_at":"now"}],"has_more":false}"#.utf8)
+            case "/v1/work-items/item-2/evidence":
+                return Data(#"{"items":[],"next_cursor":null,"has_more":false}"#.utf8)
+            case "/v1/artifacts/evidence-1":
+                return Data(#"{"id":"evidence-1","work_item_id":"item-1","file_name":"remote-approval.txt","size":12,"content_hash":"sha256:7af227b174cc44f1c369b575e2b77cac4744611cd2e2bf123ce63643fee0741b","content_base64":"cmVhbC1jb250ZW50"}"#.utf8)
+            default:
+                throw URLError(.badURL)
+            }
+        }
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [URLProtocolStub.self]
+        let client = HTTPNodeClient(
+            baseURL: URL(string: "http://127.0.0.1:18080")!, token: "token",
+            session: URLSession(configuration: configuration)
+        )
+        let records = try await client.artifacts(laneID: "lane-1")
+        try expect(records.map(\.id) == ["evidence-1"], "产物分页或过滤错误")
+        let artifact = try await client.artifact(id: "evidence-1")
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let saved = try ArtifactSaver.save(artifact, nodeID: "node-1", directory: directory)
+        let savedData = try Data(contentsOf: saved)
+        try expect(savedData == Data("real-content".utf8), "保存后内容不一致")
+        let invalid = [
+            NodeArtifact(id: artifact.id, workItemId: artifact.workItemId, fileName: "../escape", size: artifact.size, contentHash: artifact.contentHash, contentBase64: artifact.contentBase64),
+            NodeArtifact(id: artifact.id, workItemId: artifact.workItemId, fileName: "bad.txt", size: artifact.size, contentHash: artifact.contentHash, contentBase64: "!!!"),
+            NodeArtifact(id: artifact.id, workItemId: artifact.workItemId, fileName: "bad.txt", size: artifact.size, contentHash: "sha256:wrong", contentBase64: artifact.contentBase64),
+        ]
+        for record in invalid {
+            var rejected = false
+            do { _ = try ArtifactSaver.save(record, nodeID: "node-2", directory: directory) } catch { rejected = true }
+            try expect(rejected, "非法产物未被拒绝")
+        }
+        try expect(!FileManager.default.fileExists(atPath: directory.appending(path: "Genome/node-2").path), "拒绝前不得创建产物目录")
+        let legacy = try JSONDecoder().decode(NodeCapabilities.self, from: Data("{}".utf8))
+        try expect(!legacy.artifactDownload, "旧节点产物能力必须默认关闭")
     }
 
     private static func testStoreRefresh() async throws {

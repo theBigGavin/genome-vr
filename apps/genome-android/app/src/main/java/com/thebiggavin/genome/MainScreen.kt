@@ -9,8 +9,11 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
@@ -135,7 +138,12 @@ fun MainScreen(model: AppViewModel) {
                     ) {
                         Text(
                             message,
-                            modifier = Modifier.fillMaxWidth().padding(DesignTokens.rowSpacing).testTag("command-result"),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 180.dp)
+                                .verticalScroll(rememberScrollState())
+                                .padding(DesignTokens.rowSpacing)
+                                .testTag("command-result"),
                             color = DesignTokens.text(),
                         )
                     }
@@ -164,6 +172,7 @@ fun MainScreen(model: AppViewModel) {
     if (state.showingSettings) NodeSettingsDialog(model)
     if (state.showingCommand) CommandDialog(model)
     if (state.showingApprovals) ApprovalsDialog(model)
+    if (state.artifactLane != null) ArtifactsDialog(model)
 }
 
 @Composable
@@ -294,14 +303,26 @@ private fun LanesSection(state: AppUiState, model: AppViewModel) {
             }
         }
         state.lanes.forEach { lane ->
-            LaneRow(lane, state.expandedLanes.contains(lane.id)) { model.toggleLane(lane.id) }
+            LaneRow(
+                lane = lane,
+                expanded = state.expandedLanes.contains(lane.id),
+                artifactDownload = state.artifactDownload,
+                onToggle = { model.toggleLane(lane.id) },
+                onShowArtifacts = { model.showArtifacts(lane) },
+            )
         }
         Text("只读摘要 · 不保存节点完整历史", style = MaterialTheme.typography.labelSmall, color = DesignTokens.textSecondary())
     }
 }
 
 @Composable
-private fun LaneRow(lane: LaneSummary, expanded: Boolean, onToggle: () -> Unit) {
+private fun LaneRow(
+    lane: LaneSummary,
+    expanded: Boolean,
+    artifactDownload: Boolean,
+    onToggle: () -> Unit,
+    onShowArtifacts: () -> Unit,
+) {
     val statusColor = when (LanePresentation.statusKind(lane.latestWorkStatus)) {
         LaneStatusKind.SUCCESS -> DesignTokens.success()
         LaneStatusKind.FAILURE -> DesignTokens.error()
@@ -347,6 +368,11 @@ private fun LaneRow(lane: LaneSummary, expanded: Boolean, onToggle: () -> Unit) 
                     maxLines = if (expanded) Int.MAX_VALUE else 2,
                     overflow = TextOverflow.Ellipsis,
                 )
+            }
+            if (expanded && artifactDownload) {
+                TextButton(onClick = onShowArtifacts, modifier = Modifier.testTag("show-artifacts-${lane.id}")) {
+                    Text("产物")
+                }
             }
         }
     }

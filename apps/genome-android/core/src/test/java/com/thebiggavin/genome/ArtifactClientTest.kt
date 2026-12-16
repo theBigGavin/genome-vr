@@ -1,0 +1,71 @@
+package com.thebiggavin.genome
+
+import java.nio.file.Files
+import kotlinx.coroutines.runBlocking
+import okhttp3.OkHttpClient
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Test
+
+class ArtifactClientTest {
+    @Test
+    fun artifactPagesAreCompleteAndDownloadIsDecoded() = runBlocking {
+        val server = MockWebServer()
+        server.enqueue(json("""{"items":[{"id":"item-1"}],"next_cursor":"next","has_more":true}"""))
+        server.enqueue(json("""{"items":[{"id":"item-2"}],"next_cursor":null,"has_more":false}"""))
+        server.enqueue(json("""{"items":[{"id":"evidence-1","work_item_id":"item-1","kind":"acceptance_success","artifact_location":"remote-approval.txt","content_hash":"sha256:7af227b174cc44f1c369b575e2b77cac4744611cd2e2bf123ce63643fee0741b","description":"真实文件","created_at":"now"}],"has_more":false}"""))
+        server.enqueue(json("""{"items":[],"next_cursor":null,"has_more":false}"""))
+        server.enqueue(json("""{"id":"evidence-1","work_item_id":"item-1","file_name":"remote-approval.txt","size":12,"content_hash":"sha256:7af227b174cc44f1c369b575e2b77cac4744611cd2e2bf123ce63643fee0741b","content_base64":"cmVhbC1jb250ZW50"}"""))
+        server.start()
+        try {
+            val client = HttpNodeClient(server.url("/").toString(), "token", OkHttpClient())
+            val artifacts = client.artifacts("lane-1")
+            assertEquals(listOf("evidence-1"), artifacts.map { it.id })
+            assertEquals("remote-approval.txt", client.artifact("evidence-1").fileName)
+            server.takeRequest()
+            assertEquals("next", server.takeRequest().requestUrl?.queryParameter("cursor"))
+            server.takeRequest()
+            server.takeRequest()
+            assertEquals("/v1/artifacts/evidence-1", server.takeRequest().path)
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun saverRejectsBadBase64HashAndPathBeforeWriting() {
+        val directory = Files.createTempDirectory("genome-artifact-test").toFile()
+        val artifact = NodeArtifact(
+            "evidence-1", "item-1", "artifact.txt", 12,
+            "sha256:7af227b174cc44f1c369b575e2b77cac4744611cd2e2bf123ce63643fee0741b",
+            "cmVhbC1jb250ZW50",
+        )
+        try {
+            val saved = ArtifactSaver.save(artifact, "node-1", directory)
+            assertEquals("real-content", saved.readText())
+            for (invalid in listOf(
+                artifact.copy(fileName = "../escape"),
+                artifact.copy(contentBase64 = "!!!"),
+                artifact.copy(contentHash = "sha256:wrong"),
+                artifact.copy(size = 1),
+            )) {
+                try {
+                    ArtifactSaver.save(invalid, "node-2", directory)
+                    fail("非法产物不应保存：$invalid")
+                } catch (_: IllegalArgumentException) {
+                    // 预期在写入前拒绝。
+                }
+            }
+            assertTrue(!java.io.File(directory, "Genome/node-2").exists())
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    private fun json(body: String) = MockResponse()
+        .setHeader("Content-Type", "application/json")
+        .setBody(body)
+}

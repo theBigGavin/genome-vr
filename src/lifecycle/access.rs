@@ -77,6 +77,7 @@ pub async fn listen(
         .route("/v1/commands/{id}", get(command_status))
         .route("/v1/approvals", get(pending_approvals))
         .route("/v1/approvals/{id}", post(resolve_approval))
+        .route("/v1/artifacts/{id}", get(download_artifact))
         .route_layer(from_fn_with_state(state.clone(), authorize))
         .layer(DefaultBodyLimit::max(16 * 1024))
         .layer(
@@ -115,6 +116,9 @@ async fn version(State(state): State<AccessState>) -> Json<serde_json::Value> {
     if state.config.remote_approval {
         capabilities.extend(["approval_list", "approval_decision"]);
     }
+    if state.config.artifact_download {
+        capabilities.push("artifact_download");
+    }
     Json(serde_json::json!({
         "protocol": PROTOCOL_VERSION,
         "supported_protocols": [PROTOCOL_VERSION],
@@ -122,6 +126,7 @@ async fn version(State(state): State<AccessState>) -> Json<serde_json::Value> {
         "read_only": !(state.config.command_submission || state.config.remote_approval),
         "command_submission": state.config.command_submission,
         "remote_approval": state.config.remote_approval,
+        "artifact_download": state.config.artifact_download,
         "capabilities": capabilities,
     }))
 }
@@ -328,6 +333,10 @@ async fn command_request(
             (StatusCode::CONFLICT, "approval_conflict")
         }
         "approval_unavailable" => (StatusCode::SERVICE_UNAVAILABLE, "approval_unavailable"),
+        "artifact_not_found" => (StatusCode::NOT_FOUND, "artifact_not_found"),
+        "artifact_forbidden" => (StatusCode::FORBIDDEN, "artifact_forbidden"),
+        "artifact_too_large" => (StatusCode::PAYLOAD_TOO_LARGE, "artifact_too_large"),
+        "artifact_hash_mismatch" => (StatusCode::CONFLICT, "artifact_hash_mismatch"),
         _ => (StatusCode::BAD_REQUEST, "command_rejected"),
     };
     Err(AccessError::new(status, error_code, response.message))
@@ -362,6 +371,21 @@ async fn resolve_approval(
         },
     )
     .await?;
+    Ok(Json(response.data))
+}
+
+async fn download_artifact(
+    State(state): State<AccessState>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, AccessError> {
+    if !state.config.artifact_download {
+        return Err(AccessError::new(
+            StatusCode::FORBIDDEN,
+            "artifacts_disabled",
+            "节点未开启产物下载；请显式设置 gateway.artifact_download = true",
+        ));
+    }
+    let response = command_request(&state, DaemonRequest::Artifact { id }).await?;
     Ok(Json(response.data))
 }
 

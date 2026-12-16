@@ -120,6 +120,23 @@ final class NodeFlowUITests: XCTestCase {
         )
         XCTAssertTrue(repeated == 404 || repeated == 409)
         app.buttons["close-approvals"].tap()
+        let laneID = try await firstLaneID(token: token)
+        let evidenceID = try await firstArtifactID(token: token, laneID: laneID)
+        app.buttons["refresh-button"].tap()
+        let lane = app.descendants(matching: .any)["lane-\(laneID)"]
+        XCTAssertTrue(lane.waitForExistence(timeout: 30))
+        lane.tap()
+        let showArtifacts = app.buttons["show-artifacts-\(laneID)"]
+        XCTAssertTrue(showArtifacts.waitForExistence(timeout: 10))
+        showArtifacts.tap()
+        let artifactName = app.staticTexts["artifact-name-\(evidenceID)"]
+        XCTAssertTrue(artifactName.waitForExistence(timeout: 30))
+        app.buttons["download-artifact-\(evidenceID)"].tap()
+        let downloaded = app.staticTexts
+            .matching(NSPredicate(format: "label BEGINSWITH %@", "已保存：remote-approval.txt"))
+            .firstMatch
+        XCTAssertTrue(downloaded.waitForExistence(timeout: 30), "真实产物未通过下载和本地哈希复核")
+        app.buttons["close-artifacts"].tap()
 
         app.buttons["node-switcher"].tap()
         app.buttons["select-node-mini1"].tap()
@@ -280,6 +297,42 @@ final class NodeFlowUITests: XCTestCase {
         let actual = field.value as? String ?? ""
         let normalized = actual.replacingOccurrences(of: ",", with: "")
         XCTAssertEqual(normalized, text, "输入框 \(field.identifier) 的内容未正确提交")
+    }
+
+    private func firstLaneID(token: String) async throws -> String {
+        let body = try await getJSON(path: "/v1/lanes?limit=100", token: token)
+        XCTAssertEqual(body["has_more"] as? Bool, false)
+        guard let lane = (body["items"] as? [[String: Any]])?.first,
+              let id = lane["id"] as? String else {
+            throw UnexpectedUIState(message: "真实执行没有产生 Lane")
+        }
+        return id
+    }
+
+    private func firstArtifactID(token: String, laneID: String) async throws -> String {
+        let work = try await getJSON(path: "/v1/lanes/\(laneID)/work-items?limit=100", token: token)
+        XCTAssertEqual(work["has_more"] as? Bool, false)
+        for item in work["items"] as? [[String: Any]] ?? [] {
+            guard let workID = item["id"] as? String else { continue }
+            let evidence = try await getJSON(path: "/v1/work-items/\(workID)/evidence?limit=100", token: token)
+            XCTAssertEqual(evidence["has_more"] as? Bool, false)
+            if let record = (evidence["items"] as? [[String: Any]])?.first(where: {
+                $0["kind"] as? String == "acceptance_success" &&
+                    $0["artifact_location"] as? String == "remote-approval.txt"
+            }), let id = record["id"] as? String {
+                return id
+            }
+        }
+        throw UnexpectedUIState(message: "真实验收没有产生 remote-approval.txt 的 acceptance_success Evidence")
+    }
+
+    private func getJSON(path: String, token: String) async throws -> [String: Any] {
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:28081\(path)")!)
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue("1", forHTTPHeaderField: "X-Genome-Protocol")
+        let (data, response) = try await URLSession(configuration: .ephemeral).data(for: request)
+        XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
+        return try JSONSerialization.jsonObject(with: data) as? [String: Any] ?? [:]
     }
 
     private func waitForApproval(token: String) async throws -> (id: String, contentHash: String) {
