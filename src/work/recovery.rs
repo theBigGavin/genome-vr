@@ -8,6 +8,7 @@ pub struct RecoveryReport {
     pub cancelled_work_items: usize,
     pub reopened_proposals: usize,
     pub expired_proposals: usize,
+    pub interrupted_commands: usize,
 }
 
 impl WorkStore {
@@ -58,6 +59,12 @@ impl WorkStore {
                 serde_json::json!({"error": "进程在工作单就绪前中断"}).to_string(),
                 timestamp
             ],
+        )?;
+        report.interrupted_commands = transaction.execute(
+            "UPDATE remote_commands
+             SET status = 'failed', message = ?1, updated_at = ?2
+             WHERE status = 'running'",
+            params!["进程在远程命令完成前中断；保留记录但不自动重放", timestamp],
         )?;
 
         let accepted = {

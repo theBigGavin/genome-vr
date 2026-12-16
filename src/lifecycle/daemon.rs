@@ -516,6 +516,10 @@ async fn handle_connection(
                     data: serde_json::Value::Null,
                 }
             }
+            DaemonRequest::SubmitCommand { id, text } => {
+                submit_remote_command(&state, &id, &text).await?
+            }
+            DaemonRequest::CommandStatus { id } => remote_command_status(&state, &id).await?,
             DaemonRequest::Prompt { text } => prompt(&state, &text).await?,
             DaemonRequest::Stop => {
                 stop_after_response = true;
@@ -741,6 +745,118 @@ fn session_history(session: &Session) -> String {
         .join("\n\n")
 }
 
+fn remote_command_error(code: &str, message: impl Into<String>) -> DaemonResponse {
+    DaemonResponse {
+        ok: false,
+        message: message.into(),
+        data: serde_json::json!({"code": code}),
+    }
+}
+
+fn remote_command_response(command: crate::work::RemoteCommand) -> anyhow::Result<DaemonResponse> {
+    Ok(DaemonResponse {
+        ok: true,
+        message: command.message.clone(),
+        data: serde_json::to_value(command)?,
+    })
+}
+
+fn validate_remote_command(id: &str, text: &str) -> Option<DaemonResponse> {
+    let valid_id = (8..=128).contains(&id.len())
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'));
+    if !valid_id {
+        return Some(remote_command_error(
+            "invalid_command_id",
+            "命令 ID 须为 8–128 位字母、数字、短横线或下划线",
+        ));
+    }
+    if text.trim().is_empty() || text.chars().count() > 8_000 {
+        return Some(remote_command_error(
+            "invalid_objective",
+            "任务目标不能为空且不能超过 8,000 字符",
+        ));
+    }
+    None
+}
+
+async fn remote_command_status(
+    state: &Arc<AsyncMutex<DaemonState>>,
+    id: &str,
+) -> anyhow::Result<DaemonResponse> {
+    if let Some(error) = validate_remote_command(id, "状态查询") {
+        return Ok(error);
+    }
+    let state = state.lock().await;
+    match state.orchestrator.store().remote_command(id)? {
+        Some(command) => remote_command_response(command),
+        None => Ok(remote_command_error("command_not_found", "远程命令不存在")),
+    }
+}
+
+async fn submit_remote_command(
+    state: &Arc<AsyncMutex<DaemonState>>,
+    id: &str,
+    text: &str,
+) -> anyhow::Result<DaemonResponse> {
+    if let Some(error) = validate_remote_command(id, text) {
+        return Ok(error);
+    }
+    let objective = text.trim();
+    let begin = {
+        let mut state = state.lock().await;
+        let session = session_id(&state.session);
+        state
+            .orchestrator
+            .store_mut()
+            .begin_remote_command(id, &session, objective)
+    };
+    let (existing, is_new) = match begin {
+        Ok(result) => result,
+        Err(error) => {
+            return Ok(remote_command_error(
+                "command_conflict",
+                format!("{error:#}"),
+            ));
+        }
+    };
+    if !is_new {
+        return remote_command_response(existing);
+    }
+
+    let response = run_prompt(state, objective, &mut |_| {}).await;
+    let mut state = state.lock().await;
+    let finished = match response {
+        Ok(response) => {
+            let proposal_id = response.data["proposal_id"].as_str();
+            let lane_id = response.data["lane_id"].as_str();
+            let status = if !response.ok {
+                "failed"
+            } else if proposal_id.is_some() {
+                "waiting_confirmation"
+            } else {
+                "succeeded"
+            };
+            state.orchestrator.store_mut().finish_remote_command(
+                id,
+                status,
+                &response.message,
+                lane_id,
+                proposal_id,
+            )?
+        }
+        Err(error) => {
+            let message = format!("远程命令处理失败：{error:#}");
+            state
+                .orchestrator
+                .store_mut()
+                .finish_remote_command(id, "failed", &message, None, None)?
+        }
+    };
+    remote_command_response(finished)
+}
+
 async fn prompt(
     state: &Arc<AsyncMutex<DaemonState>>,
     text: &str,
@@ -802,10 +918,14 @@ async fn run_prompt(
                 .messages_mut()
                 .push(Message::text("assistant", result.answer.clone()));
             state.session.commit_or_rollback(checkpoint)?;
+            let proposal_id = state
+                .orchestrator
+                .pending_proposal()?
+                .map(|proposal| proposal.id);
             DaemonResponse {
                 ok: true,
                 message: result.answer,
-                data: serde_json::json!({ "lane_id": result.lane_id }),
+                data: serde_json::json!({ "lane_id": result.lane_id, "proposal_id": proposal_id }),
             }
         }
         Err(error) => {

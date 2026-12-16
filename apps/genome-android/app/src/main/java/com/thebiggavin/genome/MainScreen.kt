@@ -16,6 +16,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.List
@@ -66,6 +67,11 @@ fun MainScreen(model: AppViewModel) {
                 title = { Text("Genome", fontWeight = FontWeight.Bold) },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = DesignTokens.background()),
                 actions = {
+                    IconButton(
+                        onClick = model::showCommand,
+                        enabled = state.commandSubmission && !state.isConnecting,
+                        modifier = Modifier.testTag("show-command-button"),
+                    ) { Icon(Icons.Default.Add, contentDescription = "提交任务") }
                     Box {
                         IconButton(
                             onClick = { nodeMenuExpanded = true },
@@ -116,6 +122,20 @@ fun MainScreen(model: AppViewModel) {
         ) {
             item { ConnectionHeader(state) }
             state.connectionError?.let { error -> item { ErrorCard(error, model::connect) } }
+            state.commandMessage?.let { message ->
+                item {
+                    Card(
+                        shape = RoundedCornerShape(DesignTokens.rowRadius),
+                        colors = CardDefaults.cardColors(containerColor = DesignTokens.surface()),
+                    ) {
+                        Text(
+                            message,
+                            modifier = Modifier.fillMaxWidth().padding(DesignTokens.rowSpacing).testTag("command-result"),
+                            color = DesignTokens.text(),
+                        )
+                    }
+                }
+            }
             if (state.profile == null) {
                 item {
                     Column(
@@ -137,6 +157,7 @@ fun MainScreen(model: AppViewModel) {
         }
     }
     if (state.showingSettings) NodeSettingsDialog(model)
+    if (state.showingCommand) CommandDialog(model)
 }
 
 @Composable
@@ -155,7 +176,7 @@ private fun ConnectionHeader(state: AppUiState) {
                 when {
                     state.isConnecting || state.isLoading -> "正在通过 STCP 读取节点"
                     state.connectionError != null -> "连接需要处理"
-                    state.status != null -> "STCP · 只读 · 已同步"
+                    state.status != null -> if (state.commandSubmission) "STCP · 已同步" else "STCP · 只读 · 已同步"
                     else -> "仅读取，不提交任务"
                 },
                 style = MaterialTheme.typography.bodyMedium,

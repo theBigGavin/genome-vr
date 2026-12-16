@@ -11,9 +11,14 @@ final class AppModel {
     var isConnecting = false
     var connectionError: String?
     var expandedLanes: Set<String> = []
+    var showingCommand = false
+    var commandDraft: CommandDraft?
+    var isSubmitting = false
+    var commandMessage: String?
 
     private let profileStore: ProfileStore
     private let keychain: KeychainStore
+    private let commandDrafts: CommandDraftStore
     private let visitor: any FrpVisitor
     private var didLoad = false
     private var connectionGeneration = 0
@@ -21,11 +26,13 @@ final class AppModel {
     init(
         profileStore: ProfileStore = ProfileStore(),
         keychain: KeychainStore = KeychainStore(),
-        visitor: any FrpVisitor = UnavailableFrpVisitor()
+        visitor: any FrpVisitor = UnavailableFrpVisitor(),
+        commandDrafts: CommandDraftStore = CommandDraftStore()
     ) {
         self.profileStore = profileStore
         self.keychain = keychain
         self.visitor = visitor
+        self.commandDrafts = commandDrafts
         self.nodes = NodeStore(client: UnavailableNodeClient())
     }
 
@@ -61,6 +68,62 @@ final class AppModel {
         showingSettings = false
     }
 
+    func showCommand() {
+        guard let profile, nodes.commandSubmission else { return }
+        commandDraft = commandDrafts.load(nodeID: profile.id) ?? CommandDraft(
+            id: UUID().uuidString.lowercased(),
+            nodeID: profile.id,
+            objective: ""
+        )
+        commandMessage = nil
+        showingCommand = true
+    }
+
+    func updateCommandObjective(_ objective: String) {
+        commandDraft?.objective = objective
+    }
+
+    func dismissCommand() {
+        showingCommand = false
+    }
+
+    func clearCommandDraft() {
+        if let draft = commandDraft { commandDrafts.clear(nodeID: draft.nodeID) }
+        commandDraft = nil
+        commandMessage = nil
+        showingCommand = false
+    }
+
+    func submitCommand() async {
+        guard let profile, let draft = commandDraft, nodes.commandSubmission else { return }
+        guard !draft.objective.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            commandMessage = "请输入任务目标"
+            return
+        }
+        do {
+            try commandDrafts.save(draft)
+        } catch {
+            commandMessage = "无法保存命令草稿：\(error.localizedDescription)"
+            return
+        }
+        isSubmitting = true
+        commandMessage = nil
+        do {
+            let command = try await nodes.submitCommand(id: draft.id, objective: draft.objective)
+            guard profile.id == self.profile?.id else { return }
+            commandMessage = "\(command.status) · \(command.message)"
+            showingCommand = false
+            if command.status != "running" {
+                commandDrafts.clear(nodeID: draft.nodeID)
+                commandDraft = nil
+            }
+        } catch {
+            guard profile.id == self.profile?.id else { return }
+            commandMessage = error.localizedDescription
+        }
+        isSubmitting = false
+    }
+
     func selectNode(_ id: String) {
         guard let selected = profiles.first(where: { $0.id == id }), selected.id != profile?.id else { return }
         do {
@@ -69,6 +132,10 @@ final class AppModel {
             try profileStore.save(registry)
             profile = selected
             expandedLanes = []
+            showingCommand = false
+            commandDraft = nil
+            commandMessage = nil
+            isSubmitting = false
             Task { await connect() }
         } catch {
             connectionError = "无法保存节点选择：\(error.localizedDescription)"
@@ -160,6 +227,18 @@ final class AppModel {
 }
 
 private struct UnavailableNodeClient: NodeClient {
+    func capabilities() async throws -> NodeCapabilities {
+        NodeCapabilities(commandSubmission: false)
+    }
+
+    func submitCommand(id: String, objective: String) async throws -> NodeCommand {
+        throw AppError.visitorUnavailable
+    }
+
+    func commandStatus(id: String) async throws -> NodeCommand {
+        throw AppError.visitorUnavailable
+    }
+
     func status() async throws -> NodeStatus {
         throw AppError.visitorUnavailable
     }

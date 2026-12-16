@@ -82,6 +82,8 @@ pub struct GatewayConfig {
     pub enabled: bool,
     pub bind: String,
     pub auth_token: Option<String>,
+    pub command_submission: bool,
+    pub command_timeout_ms: u64,
     pub request_timeout_ms: u64,
     pub requests_per_second: u32,
     pub burst: u32,
@@ -94,6 +96,8 @@ impl Default for GatewayConfig {
             enabled: false,
             bind: "127.0.0.1:18080".to_owned(),
             auth_token: None,
+            command_submission: false,
+            command_timeout_ms: 600_000,
             request_timeout_ms: 5_000,
             requests_per_second: 20,
             burst: 40,
@@ -566,6 +570,7 @@ impl Config {
             }
         }
         if config.gateway.request_timeout_ms == 0
+            || config.gateway.command_timeout_ms == 0
             || config.gateway.requests_per_second == 0
             || config.gateway.burst == 0
             || config.gateway.max_page_size == 0
@@ -682,8 +687,23 @@ model = "test"
         )?;
         let defaults = Config::load_layers(std::slice::from_ref(&path))?;
         assert!(!defaults.gateway.enabled);
+        assert!(!defaults.gateway.command_submission);
+        assert_eq!(defaults.gateway.command_timeout_ms, 600_000);
         assert_eq!(defaults.gateway.bind, "127.0.0.1:18080");
         assert_eq!(defaults.gateway.max_page_size, 100);
+
+        fs::write(
+            &path,
+            r#"base_url = "http://localhost:1234"
+api_key = "secret"
+model = "test"
+[gateway]
+enabled = true
+auth_token = "0123456789abcdef"
+command_timeout_ms = 0
+"#,
+        )?;
+        assert!(Config::load_layers(std::slice::from_ref(&path)).is_err());
 
         fs::write(
             &path,

@@ -350,7 +350,7 @@ pub fn config_summary(paths: &AppPaths) -> anyhow::Result<String> {
         config.workspace.scan_timeout_ms,
     ));
     output.push_str(&format!(
-        "\n只读网关：{}\n网关绑定：{}\n网关认证：{}\n网关速率：{}/s · burst {}\n网关分页上限：{}\n网关超时(ms)：{}",
+        "\n只读网关：{}\n网关绑定：{}\n网关认证：{}\n远程任务提交：{}\n网关速率：{}/s · burst {}\n网关分页上限：{}\n网关超时(ms)：{}\n命令超时(ms)：{}",
         config.gateway.enabled,
         config.gateway.bind,
         if config.gateway.auth_token.is_some() {
@@ -358,10 +358,12 @@ pub fn config_summary(paths: &AppPaths) -> anyhow::Result<String> {
         } else {
             "未配置"
         },
+        config.gateway.command_submission,
         config.gateway.requests_per_second,
         config.gateway.burst,
         config.gateway.max_page_size,
         config.gateway.request_timeout_ms,
+        config.gateway.command_timeout_ms,
     ));
     if !config.models.is_empty() {
         output.push_str(&format!(

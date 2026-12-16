@@ -26,6 +26,28 @@ struct ProfileStore: @unchecked Sendable {
     }
 }
 
+struct CommandDraftStore: @unchecked Sendable {
+    private let defaults: UserDefaults
+    private let prefix = "genome.command.draft.v1."
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+    }
+
+    func load(nodeID: String) -> CommandDraft? {
+        guard let data = defaults.data(forKey: prefix + nodeID) else { return nil }
+        return try? JSONDecoder().decode(CommandDraft.self, from: data)
+    }
+
+    func save(_ draft: CommandDraft) throws {
+        defaults.set(try JSONEncoder().encode(draft), forKey: prefix + draft.nodeID)
+    }
+
+    func clear(nodeID: String) {
+        defaults.removeObject(forKey: prefix + nodeID)
+    }
+}
+
 struct KeychainStore: Sendable {
     private let service = "com.thebiggavin.genome.credentials"
 

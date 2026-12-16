@@ -16,6 +16,7 @@ use sha2::{Digest, Sha256};
 use tracing::debug;
 use uuid::Uuid;
 
+mod commands;
 mod dag;
 mod efficiency;
 mod evidence;
@@ -24,6 +25,7 @@ mod recovery;
 mod runbook;
 mod telemetry;
 
+pub use commands::RemoteCommand;
 pub use dag::PlanRuntime;
 pub use evidence::{EvidenceRecord, NewEvidence};
 pub use lanes::{DerivedSummaryStatus, LaneInfo, LaneLease, LaneRecord, LaneStatus};
@@ -255,6 +257,20 @@ impl WorkStore {
                 repeated_error_count INTEGER NOT NULL,
                 updated_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS remote_commands (
+                id TEXT PRIMARY KEY,
+                session TEXT NOT NULL,
+                objective TEXT NOT NULL,
+                objective_hash TEXT NOT NULL,
+                status TEXT NOT NULL,
+                message TEXT NOT NULL,
+                lane_id TEXT,
+                proposal_id TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS remote_commands_session
+                ON remote_commands(session, created_at);
             CREATE TABLE IF NOT EXISTS runbook_runs (
                 run_id TEXT PRIMARY KEY,
                 manifest_hash TEXT NOT NULL,

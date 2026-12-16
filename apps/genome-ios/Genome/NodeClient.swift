@@ -1,9 +1,12 @@
 import Foundation
 
 protocol NodeClient: Sendable {
+    func capabilities() async throws -> NodeCapabilities
     func status() async throws -> NodeStatus
     func allLanes() async throws -> [LaneSummary]
     func sessionEvents(id: String, after: UInt64?, limit: Int) async throws -> EventPage<SessionEventSummary>
+    func submitCommand(id: String, objective: String) async throws -> NodeCommand
+    func commandStatus(id: String) async throws -> NodeCommand
 }
 
 struct HTTPNodeClient: NodeClient {
@@ -21,12 +24,16 @@ struct HTTPNodeClient: NodeClient {
             let configuration = URLSessionConfiguration.ephemeral
             configuration.connectionProxyDictionary = [:]
             configuration.timeoutIntervalForRequest = 10
-            configuration.timeoutIntervalForResource = 30
+            configuration.timeoutIntervalForResource = 600
             self.session = URLSession(configuration: configuration)
         }
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
         self.decoder = decoder
+    }
+
+    func capabilities() async throws -> NodeCapabilities {
+        try await get("/v1/version", query: [])
     }
 
     func status() async throws -> NodeStatus {
@@ -66,18 +73,47 @@ struct HTTPNodeClient: NodeClient {
         return try await get("/v1/sessions/\(id)/events", query: query)
     }
 
+    func submitCommand(id: String, objective: String) async throws -> NodeCommand {
+        try await send(
+            "/v1/commands",
+            method: "POST",
+            query: [],
+            body: ["command_id": id, "objective": objective],
+            timeout: 600
+        )
+    }
+
+    func commandStatus(id: String) async throws -> NodeCommand {
+        try await get("/v1/commands/\(id)", query: [])
+    }
+
     private func get<Model: Decodable>(_ path: String, query: [URLQueryItem]) async throws -> Model {
+        try await send(path, method: "GET", query: query, body: nil, timeout: 10)
+    }
+
+    private func send<Model: Decodable>(
+        _ path: String,
+        method: String,
+        query: [URLQueryItem],
+        body: [String: String]?,
+        timeout: TimeInterval
+    ) async throws -> Model {
         var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false)
         components?.path = path
-        components?.queryItems = query
+        components?.queryItems = query.isEmpty ? nil : query
         guard let url = components?.url else {
             throw URLError(.badURL)
         }
         var request = URLRequest(url: url)
-        request.httpMethod = "GET"
+        request.httpMethod = method
+        request.timeoutInterval = timeout
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         request.setValue("1", forHTTPHeaderField: "X-Genome-Protocol")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let body {
+            request.httpBody = try JSONEncoder().encode(body)
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
         let (data, response) = try await session.data(for: request)
         guard let response = response as? HTTPURLResponse else {
             throw URLError(.badServerResponse)

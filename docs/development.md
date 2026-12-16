@@ -316,7 +316,9 @@ xcodebuild -project apps/genome-ios/Genome.xcodeproj \
 
 生命周期验收可用 `-only-testing:GenomeUITests/NodeFlowUITests/testForegroundBackgroundRefresh` 单独运行；它通过 `XCUIDevice.home` 实际进入后台，再激活并比较刷新前后的更新时间。frpc 重启验收先重启 mini1 的 `ai.genome.frpc` 用户服务，再单独运行 `testRefreshSavedRealNode`；它验证重新启动 App 后的连接和刷新，不应写成 App 驻留期间的无缝恢复。没有真实 iPhone 时，不得把这两个模拟器结果扩展成真机、锁屏或功耗结论。
 
-多节点核心测试分别位于 iOS `Tests/CoreTests.swift` 与 Android `:core` 的 `NodeRegistryTest.kt`，覆盖迁移、多节点持久化、显式选择及 `serverName`／visitor 端口冲突。真实双节点 UI 验收分别为 iOS `testSecondRealNodeAndSwitchBack` 和 Android `registersSecondRealNodeAndSwitchesBothWays`：第二节点必须是独立隔离的真实 genomed 与 frpc 代理，核对其 `local-test-model` 后切回 mini1。第二节点秘密使用独立测试参数或 `GENOME_TEST_LOCAL_*` 注入，不写入源码。该验收证明多节点只读，不提供远程执行证据。
+多节点核心测试分别位于 iOS `Tests/CoreTests.swift` 与 Android `:core` 的 `NodeRegistryTest.kt`，覆盖迁移、多节点持久化、显式选择及 `serverName`／visitor 端口冲突。真实双节点 UI 验收分别为 iOS `testSecondRealNodeAndSwitchBack` 和 Android `registersSecondRealNodeAndSwitchesBothWays`：第二节点必须是独立隔离的真实 genomed 与 frpc 代理，核对其 `local-test-model`，提交后等待真实待确认提案，再用同一 ID 重复调用并比较原提案，最后切回 mini1。第二节点秘密使用独立测试参数或 `GENOME_TEST_LOCAL_*` 注入，不写入源码。受控 SSE 只负责确定性地生成提案，不代替真实节点或证明模型质量。
+
+节点命令测试包括 `work::commands::` 和 `cargo test --locked --test lifecycle_e2e command_submission_ -- --test-threads=1`。覆盖默认关闭、原子登记、相同 ID 不重复调用模型、目标冲突 409、状态查询、原提案返回、服务中断后失败且不重放。新增并发时序测试应使用 `tokio::sync::Barrier` 等确定性同步，不用短睡眠碰运气。
 
 ## 18. Android 与双端设计验证
 

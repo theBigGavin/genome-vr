@@ -25,12 +25,18 @@ data class AppUiState(
     val editingProfile: NodeProfile? = null,
     val lastUpdated: Long? = null,
     val expandedLanes: Set<String> = emptySet(),
+    val commandSubmission: Boolean = false,
+    val showingCommand: Boolean = false,
+    val commandDraft: CommandDraft? = null,
+    val isSubmitting: Boolean = false,
+    val commandMessage: String? = null,
 )
 
 class AppViewModel(
     private val profileStore: ProfileStore,
     private val credentials: CredentialStore,
     private val visitor: FrpVisitor,
+    private val commandDrafts: CommandDraftStore,
 ) : ViewModel() {
     var state by mutableStateOf(AppUiState())
         private set
@@ -65,13 +71,79 @@ class AppViewModel(
 
     fun dismissSettings() { state = state.copy(showingSettings = false) }
 
+    fun showCommand() {
+        val profile = state.profile ?: return
+        if (!state.commandSubmission) return
+        val draft = commandDrafts.load(profile.id) ?: CommandDraft(
+            id = java.util.UUID.randomUUID().toString(),
+            nodeID = profile.id,
+            objective = "",
+        )
+        state = state.copy(showingCommand = true, commandDraft = draft, commandMessage = null)
+    }
+
+    fun updateCommandObjective(objective: String) {
+        state.commandDraft?.let { state = state.copy(commandDraft = it.copy(objective = objective)) }
+    }
+
+    fun dismissCommand() { state = state.copy(showingCommand = false) }
+
+    fun clearCommandDraft() {
+        state.commandDraft?.let { commandDrafts.clear(it.nodeID) }
+        state = state.copy(showingCommand = false, commandDraft = null, commandMessage = null)
+    }
+
+    fun submitCommand() {
+        val profile = state.profile ?: return
+        val draft = state.commandDraft ?: return
+        val currentClient = client ?: return
+        if (!state.commandSubmission || state.isSubmitting) return
+        if (draft.objective.isBlank()) {
+            state = state.copy(commandMessage = "请输入任务目标")
+            return
+        }
+        try {
+            commandDrafts.save(draft)
+        } catch (error: Throwable) {
+            state = state.copy(commandMessage = error.message)
+            return
+        }
+        state = state.copy(isSubmitting = true, commandMessage = null)
+        viewModelScope.launch {
+            try {
+                val command = currentClient.submitCommand(draft.id, draft.objective)
+                if (state.profile?.id != draft.nodeID) return@launch
+                state = state.copy(showingCommand = false, commandMessage = "${command.status} · ${command.message}")
+                if (command.status != "running") {
+                    commandDrafts.clear(draft.nodeID)
+                    state = state.copy(commandDraft = null)
+                }
+            } catch (error: Throwable) {
+                if (state.profile?.id == draft.nodeID) {
+                    state = state.copy(commandMessage = error.message)
+                }
+            } finally {
+                if (state.profile?.id == profile.id) {
+                    state = state.copy(isSubmitting = false)
+                }
+            }
+        }
+    }
+
     fun selectNode(id: String) {
         if (id == state.profile?.id) return
         try {
             val registry = NodeRegistry(state.profiles, state.profile?.id).select(id)
             val selected = registry.selectedProfile ?: return
             profileStore.save(registry)
-            state = state.copy(profile = selected, expandedLanes = emptySet())
+            state = state.copy(
+                profile = selected,
+                expandedLanes = emptySet(),
+                showingCommand = false,
+                commandDraft = null,
+                commandMessage = null,
+                isSubmitting = false,
+            )
             connect()
         } catch (error: Throwable) {
             state = state.copy(connectionError = "无法保存节点选择：${error.message}")
@@ -96,6 +168,7 @@ class AppViewModel(
                 status = null,
                 lanes = emptyList(),
                 lastUpdated = null,
+                commandSubmission = false,
                 isConnecting = true,
                 isLoading = false,
                 connectionError = null,
@@ -135,11 +208,13 @@ class AppViewModel(
             coroutineScope {
                 val status = async { currentClient.status() }
                 val lanes = async { currentClient.allLanes() }
-                val result = status.await() to lanes.await()
+                val capabilities = async { currentClient.capabilities() }
+                val result = Triple(status.await(), lanes.await(), capabilities.await())
                 if (current != generation) return@coroutineScope
                 state = state.copy(
                     status = result.first,
                     lanes = result.second,
+                    commandSubmission = result.third.commandSubmission,
                     isConnecting = false,
                     isLoading = false,
                     connectionError = null,
@@ -194,6 +269,7 @@ class AppViewModel(
                     ProfileStore(appContext),
                     CredentialStore(appContext),
                     GoFrpVisitor(),
+                    CommandDraftStore(appContext),
                 ) as T
             }
         }

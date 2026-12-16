@@ -13,6 +13,15 @@ struct ContentView: View {
                             Task { await model.connect() }
                         }
                     }
+                    if let commandMessage = model.commandMessage {
+                        Text(commandMessage)
+                            .font(.callout)
+                            .foregroundStyle(DesignTokens.text)
+                            .padding(DesignTokens.rowSpacing)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(DesignTokens.surface, in: RoundedRectangle(cornerRadius: DesignTokens.rowRadius))
+                            .accessibilityIdentifier("command-result")
+                    }
                     if model.profile == nil {
                         ContentUnavailableView(
                             "还没有节点",
@@ -36,6 +45,14 @@ struct ContentView: View {
             .navigationTitle("Genome")
             .toolbar {
                 ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button {
+                        model.showCommand()
+                    } label: {
+                        Image(systemName: "plus")
+                    }
+                    .accessibilityLabel("提交任务")
+                    .accessibilityIdentifier("show-command-button")
+                    .disabled(!model.nodes.commandSubmission || model.isConnecting)
                     Menu {
                         ForEach(model.profiles, id: \.id) { profile in
                             Button {
@@ -82,6 +99,12 @@ struct ContentView: View {
             )) {
                 NodeSettingsView(model: model)
             }
+            .sheet(isPresented: Binding(
+                get: { model.showingCommand },
+                set: { model.showingCommand = $0 }
+            )) {
+                CommandView(model: model)
+            }
         }
         .tint(DesignTokens.accent)
     }
@@ -119,7 +142,9 @@ struct ContentView: View {
     private var connectionSubtitle: String {
         if model.isConnecting || model.nodes.isLoading { return "正在通过 STCP 读取节点" }
         if displayedConnectionError != nil { return "连接需要处理" }
-        if model.nodes.status != nil { return "STCP · 只读 · 已同步" }
+        if model.nodes.status != nil {
+            return model.nodes.commandSubmission ? "STCP · 已同步" : "STCP · 只读 · 已同步"
+        }
         return "仅读取，不提交任务"
     }
 

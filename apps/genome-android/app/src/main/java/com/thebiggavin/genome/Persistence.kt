@@ -32,6 +32,26 @@ class ProfileStore(context: Context) {
     }
 }
 
+class CommandDraftStore(context: Context) {
+    private val preferences = context.getSharedPreferences("genome.command.drafts", Context.MODE_PRIVATE)
+
+    fun load(nodeID: String): CommandDraft? = preferences.getString(nodeID, null)?.let {
+        runCatching { GenomeJson.decodeFromString(CommandDraft.serializer(), it) }.getOrNull()
+    }
+
+    fun save(draft: CommandDraft) {
+        val stored = preferences.edit().putString(
+            draft.nodeID,
+            GenomeJson.encodeToString(CommandDraft.serializer(), draft),
+        ).commit()
+        check(stored) { "无法持久化命令草稿" }
+    }
+
+    fun clear(nodeID: String) {
+        preferences.edit().remove(nodeID).apply()
+    }
+}
+
 class CredentialStore(context: Context) {
     private val preferences: SharedPreferences =
         context.getSharedPreferences("genome.credentials", Context.MODE_PRIVATE)

@@ -5,26 +5,37 @@ import java.net.Proxy
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.serialization.KSerializer
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import kotlinx.serialization.serializer
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.ResponseBody
 
 interface NodeClient {
+    suspend fun capabilities(): NodeCapabilities
     suspend fun status(): NodeStatus
     suspend fun allLanes(): List<LaneSummary>
     suspend fun sessionEvents(id: String, after: ULong?, limit: Int): EventPage<SessionEventSummary>
+    suspend fun submitCommand(id: String, objective: String): NodeCommand
+    suspend fun commandStatus(id: String): NodeCommand
 }
 
 class HttpNodeClient(
     private val baseUrl: String,
     private val token: String,
     private val client: OkHttpClient = defaultHttpClient(),
+    private val commandClient: OkHttpClient = defaultCommandHttpClient(),
 ) : NodeClient {
+    override suspend fun capabilities(): NodeCapabilities = get("/v1/version", emptyMap())
+
     override suspend fun status(): NodeStatus = get("/v1/status", emptyMap())
 
     override suspend fun allLanes(): List<LaneSummary> {
@@ -53,6 +64,27 @@ class HttpNodeClient(
         return get("/v1/sessions/$id/events", query)
     }
 
+    override suspend fun submitCommand(id: String, objective: String): NodeCommand {
+        val payload = buildJsonObject {
+            put("command_id", id)
+            put("objective", objective)
+        }
+        val request = Request.Builder()
+            .url(baseUrl.toHttpUrl().newBuilder().encodedPath("/v1/commands").build())
+            .post(
+                GenomeJson.encodeToString(JsonObject.serializer(), payload)
+                    .toRequestBody("application/json".toMediaType())
+            )
+            .header("Authorization", "Bearer $token")
+            .header("X-Genome-Protocol", "1")
+            .header("Accept", "application/json")
+            .build()
+        val response = execute(request, command = true)
+        return GenomeJson.decodeFromString(NodeCommand.serializer(), response)
+    }
+
+    override suspend fun commandStatus(id: String): NodeCommand = get("/v1/commands/$id", emptyMap())
+
     private suspend inline fun <reified T> get(path: String, query: Map<String, String>): T =
         get(path, query, serializer())
 
@@ -70,34 +102,35 @@ class HttpNodeClient(
         return GenomeJson.decodeFromString(serializer, body)
     }
 
-    private suspend fun execute(request: Request): String = suspendCancellableCoroutine { continuation ->
-        val call = client.newCall(request)
-        continuation.invokeOnCancellation { call.cancel() }
-        call.enqueue(object : Callback {
-            override fun onFailure(call: Call, error: IOException) {
-                if (continuation.isActive) continuation.resumeWith(Result.failure(error))
-            }
-
-            override fun onResponse(call: Call, response: Response) {
-                try {
-                    response.use {
-                        val bytes = it.body.readBounded()
-                        val text = bytes.toString(Charsets.UTF_8)
-                        if (!it.isSuccessful) {
-                            val message = runCatching {
-                                GenomeJson.decodeFromString(NodeErrorResponse.serializer(), text).error.message
-                            }.getOrDefault("HTTP ${it.code}")
-                            continuation.resumeWith(Result.failure(IOException(message)))
-                            return
-                        }
-                        continuation.resumeWith(Result.success(text))
-                    }
-                } catch (error: Throwable) {
+    private suspend fun execute(request: Request, command: Boolean = false): String =
+        suspendCancellableCoroutine { continuation ->
+            val call = (if (command) commandClient else client).newCall(request)
+            continuation.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, error: IOException) {
                     if (continuation.isActive) continuation.resumeWith(Result.failure(error))
                 }
-            }
-        })
-    }
+
+                override fun onResponse(call: Call, response: Response) {
+                    try {
+                        response.use {
+                            val bytes = it.body.readBounded()
+                            val text = bytes.toString(Charsets.UTF_8)
+                            if (!it.isSuccessful) {
+                                val message = runCatching {
+                                    GenomeJson.decodeFromString(NodeErrorResponse.serializer(), text).error.message
+                                }.getOrDefault("HTTP ${it.code}")
+                                continuation.resumeWith(Result.failure(IOException(message)))
+                                return
+                            }
+                            continuation.resumeWith(Result.success(text))
+                        }
+                    } catch (error: Throwable) {
+                        if (continuation.isActive) continuation.resumeWith(Result.failure(error))
+                    }
+                }
+            })
+        }
 
     companion object {
         fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
@@ -105,6 +138,13 @@ class HttpNodeClient(
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(10, TimeUnit.SECONDS)
             .callTimeout(30, TimeUnit.SECONDS)
+            .build()
+
+        fun defaultCommandHttpClient(): OkHttpClient = OkHttpClient.Builder()
+            .proxy(Proxy.NO_PROXY)
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(600, TimeUnit.SECONDS)
+            .callTimeout(600, TimeUnit.SECONDS)
             .build()
     }
 }

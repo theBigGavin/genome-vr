@@ -160,6 +160,10 @@ impl<P: ModelProvider> Orchestrator<P> {
         &self.store
     }
 
+    pub fn store_mut(&mut self) -> &mut WorkStore {
+        &mut self.store
+    }
+
     pub fn resolve_intervention(
         &mut self,
         lane_id: &str,

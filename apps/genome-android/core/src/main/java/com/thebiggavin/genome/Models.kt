@@ -7,6 +7,21 @@ import kotlinx.serialization.json.Json
 val GenomeJson: Json = Json { ignoreUnknownKeys = true }
 
 @Serializable
+data class CommandDraft(val id: String, val nodeID: String, val objective: String)
+
+@Serializable
+data class NodeCapabilities(@SerialName("command_submission") val commandSubmission: Boolean = false)
+
+@Serializable
+data class NodeCommand(
+    val id: String,
+    val status: String,
+    val message: String,
+    @SerialName("lane_id") val laneID: String? = null,
+    @SerialName("proposal_id") val proposalID: String? = null,
+)
+
+@Serializable
 data class NodeStatus(
     val version: String,
     val model: String,

@@ -13,7 +13,7 @@ use axum::{
     http::{HeaderValue, StatusCode, header},
     middleware::{Next, from_fn_with_state},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -63,10 +63,7 @@ pub async fn listen(
         .route("/v1/lanes/{id}/work-items", get(work_items))
         .route("/v1/work-items/{id}/evidence", get(evidence))
         .route("/v1/logs/summary", get(log_summary))
-        .route_layer(from_fn_with_state(state.clone(), authorize));
-    let app = Router::new()
-        .route("/v1/version", get(version))
-        .merge(protected)
+        .route_layer(from_fn_with_state(state.clone(), authorize))
         .layer(DefaultBodyLimit::max(1024))
         .layer(
             ServiceBuilder::new()
@@ -74,25 +71,52 @@ pub async fn listen(
                 .layer(tower::timeout::TimeoutLayer::new(Duration::from_millis(
                     config.request_timeout_ms,
                 ))),
-        )
+        );
+    let commands = Router::new()
+        .route("/v1/commands", post(submit_command))
+        .route("/v1/commands/{id}", get(command_status))
+        .route_layer(from_fn_with_state(state.clone(), authorize))
+        .layer(DefaultBodyLimit::max(16 * 1024))
+        .layer(
+            ServiceBuilder::new()
+                .layer(HandleErrorLayer::new(timeout_error))
+                .layer(tower::timeout::TimeoutLayer::new(Duration::from_millis(
+                    config.command_timeout_ms,
+                ))),
+        );
+    let app = Router::new()
+        .route("/v1/version", get(version))
+        .merge(protected)
+        .merge(commands)
         .with_state(state);
     let server = async move {
         axum::serve(listener, app)
             .await
-            .map_err(|error| anyhow::anyhow!("loopback 只读网关失败：{error}"))
+            .map_err(|error| anyhow::anyhow!("loopback 网关失败：{error}"))
     };
     Ok((address, server))
 }
 
-async fn version() -> Json<serde_json::Value> {
+async fn version(State(state): State<AccessState>) -> Json<serde_json::Value> {
+    let mut capabilities = vec![
+        "status",
+        "sessions",
+        "session_events",
+        "lanes",
+        "work_items",
+        "evidence",
+        "log_metadata",
+    ];
+    if state.config.command_submission {
+        capabilities.extend(["command_submit", "command_status"]);
+    }
     Json(serde_json::json!({
         "protocol": PROTOCOL_VERSION,
         "supported_protocols": [PROTOCOL_VERSION],
         "version": env!("CARGO_PKG_VERSION"),
-        "read_only": true,
-        "capabilities": [
-            "status", "sessions", "session_events", "lanes", "work_items", "evidence", "log_metadata"
-        ],
+        "read_only": !state.config.command_submission,
+        "command_submission": state.config.command_submission,
+        "capabilities": capabilities,
     }))
 }
 
@@ -229,6 +253,75 @@ async fn log_summary(
     read(state, DaemonRequest::LogSummary).await
 }
 
+#[derive(Deserialize)]
+struct SubmitCommandBody {
+    command_id: String,
+    objective: String,
+}
+
+async fn submit_command(
+    State(state): State<AccessState>,
+    Json(body): Json<SubmitCommandBody>,
+) -> Result<Json<serde_json::Value>, AccessError> {
+    ensure_command_submission(&state)?;
+    let response = command_request(
+        &state,
+        DaemonRequest::SubmitCommand {
+            id: body.command_id,
+            text: body.objective,
+        },
+    )
+    .await?;
+    Ok(Json(response.data))
+}
+
+async fn command_status(
+    State(state): State<AccessState>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, AccessError> {
+    ensure_command_submission(&state)?;
+    let response = command_request(&state, DaemonRequest::CommandStatus { id }).await?;
+    Ok(Json(response.data))
+}
+
+fn ensure_command_submission(state: &AccessState) -> Result<(), AccessError> {
+    if state.config.command_submission {
+        return Ok(());
+    }
+    Err(AccessError::new(
+        StatusCode::FORBIDDEN,
+        "commands_disabled",
+        "节点未开启远程任务提交；请在 config.extends.toml 显式设置 gateway.command_submission = true",
+    ))
+}
+
+async fn command_request(
+    state: &AccessState,
+    command: DaemonRequest,
+) -> Result<crate::lifecycle::DaemonResponse, AccessError> {
+    let response = daemon_request(&state.paths, command)
+        .await
+        .map_err(|error| {
+            AccessError::new(
+                StatusCode::BAD_GATEWAY,
+                "daemon_unavailable",
+                format!("无法请求本机 Genome 服务：{error:#}"),
+            )
+        })?;
+    if response.ok {
+        return Ok(response);
+    }
+    let code = response.data["code"].as_str().unwrap_or("command_rejected");
+    let (status, error_code) = match code {
+        "command_not_found" => (StatusCode::NOT_FOUND, "command_not_found"),
+        "command_conflict" => (StatusCode::CONFLICT, "command_conflict"),
+        "invalid_command_id" => (StatusCode::BAD_REQUEST, "invalid_command_id"),
+        "invalid_objective" => (StatusCode::BAD_REQUEST, "invalid_objective"),
+        _ => (StatusCode::BAD_REQUEST, "command_rejected"),
+    };
+    Err(AccessError::new(status, error_code, response.message))
+}
+
 fn page_limit(state: &AccessState, requested: Option<usize>) -> Result<usize, AccessError> {
     let maximum = state.config.max_page_size;
     let limit = requested.unwrap_or(DEFAULT_PAGE_SIZE.min(maximum));
@@ -337,7 +430,7 @@ async fn timeout_error(error: BoxError) -> Response {
         return AccessError::new(
             StatusCode::GATEWAY_TIMEOUT,
             "request_timeout",
-            "节点读取超时，请缩小分页或稍后重试",
+            "节点请求超时；命令可使用相同 ID 查询或重试，读取可缩小分页",
         )
         .into_response();
     }

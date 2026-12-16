@@ -1,4 +1,5 @@
 import XCTest
+import UIKit
 
 private struct MissingEnvironmentVariable: Error, CustomStringConvertible {
     let name: String
@@ -50,7 +51,7 @@ final class NodeFlowUITests: XCTestCase {
     }
 
     @MainActor
-    func testSecondRealNodeAndSwitchBack() throws {
+    func testSecondRealNodeAndSwitchBack() async throws {
         let app = try launchAndSyncSavedNode()
         app.terminate()
         app.launchEnvironment["GENOME_TEST_GATEWAY"] = try required("GENOME_TEST_LOCAL_GATEWAY")
@@ -70,6 +71,33 @@ final class NodeFlowUITests: XCTestCase {
         replace(app.textFields["visitor-port-field"], with: "28081")
         app.buttons["save-node-button"].tap()
         try waitForNode(app, name: "local-test", model: "local-test-model")
+
+        app.buttons["show-command-button"].tap()
+        let commandText = app.staticTexts["command-id"]
+        XCTAssertTrue(commandText.waitForExistence(timeout: 10))
+        let commandID = commandText.label.replacingOccurrences(of: "命令 ID：", with: "")
+        XCTAssertFalse(commandID.isEmpty)
+        let objective = "iOS directional command acceptance"
+        let field = app.textViews["command-objective"]
+        XCTAssertTrue(field.waitForExistence(timeout: 10))
+        field.tap()
+        field.typeText(objective)
+        app.buttons["submit-command-button"].tap()
+        let result = app.staticTexts["command-result"]
+        for _ in 0..<90 {
+            if result.exists && result.label.contains("waiting_confirmation") { break }
+            if app.staticTexts["command-message"].exists {
+                throw UnexpectedUIState(message: app.staticTexts["command-message"].label)
+            }
+            Thread.sleep(forTimeInterval: 1)
+        }
+        XCTAssertTrue(result.exists && result.label.contains("waiting_confirmation"), "命令未进入待确认")
+
+        let token = try required("GENOME_TEST_LOCAL_GATEWAY")
+        let firstDuplicate = try await submitDirect(id: commandID, objective: objective, token: token)
+        let secondDuplicate = try await submitDirect(id: commandID, objective: objective, token: token)
+        XCTAssertNotNil(firstDuplicate)
+        XCTAssertEqual(firstDuplicate, secondDuplicate)
 
         app.buttons["node-switcher"].tap()
         app.buttons["select-node-mini1"].tap()
@@ -193,7 +221,10 @@ final class NodeFlowUITests: XCTestCase {
     @MainActor
     private func syncedElement(_ app: XCUIApplication) -> XCUIElement {
         app.descendants(matching: .any)
-            .matching(NSPredicate(format: "label CONTAINS %@", "STCP · 只读 · 已同步"))
+            .matching(NSPredicate(
+                format: "label CONTAINS %@ AND label CONTAINS %@",
+                "STCP ·", "已同步"
+            ))
             .firstMatch
     }
 
@@ -207,10 +238,27 @@ final class NodeFlowUITests: XCTestCase {
             let deletes = String(repeating: XCUIKeyboardKey.delete.rawValue, count: existing.count + 1)
             field.typeText(deletes)
         }
-        field.typeText(text)
+        UIPasteboard.general.string = text
+        field.typeKey("v", modifierFlags: .command)
+        Thread.sleep(forTimeInterval: 0.2)
+        UIPasteboard.general.string = ""
         let actual = field.value as? String ?? ""
         let normalized = actual.replacingOccurrences(of: ",", with: "")
         XCTAssertEqual(normalized, text, "输入框 \(field.identifier) 的内容未正确提交")
+    }
+
+    private func submitDirect(id: String, objective: String, token: String) async throws -> String? {
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:28081/v1/commands")!)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 60
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue("1", forHTTPHeaderField: "X-Genome-Protocol")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: ["command_id": id, "objective": objective])
+        let (data, response) = try await URLSession(configuration: .ephemeral).data(for: request)
+        XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
+        let body = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        return body?["proposal_id"] as? String
     }
 
     private func required(_ name: String) throws -> String {

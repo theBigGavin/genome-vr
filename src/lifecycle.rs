@@ -302,6 +302,13 @@ pub enum DaemonRequest {
     Prompt {
         text: String,
     },
+    SubmitCommand {
+        id: String,
+        text: String,
+    },
+    CommandStatus {
+        id: String,
+    },
     Approvals,
     Approve {
         id: String,
@@ -378,7 +385,9 @@ pub async fn daemon_request(
         .await
         .with_context(|| format!("无法连接 Genome 服务：{}", paths.socket_path().display()))?;
     let response_timeout = match &request {
-        DaemonRequest::Prompt { .. } => Duration::from_secs(3600),
+        DaemonRequest::Prompt { .. } | DaemonRequest::SubmitCommand { .. } => {
+            Duration::from_secs(3600)
+        }
         DaemonRequest::Runbook { .. } => Duration::from_secs(600),
         _ => Duration::from_secs(10),
     };

@@ -76,3 +76,4 @@ python3 scripts/run_evaluation.py \
 - [v0.11.5 Android 真机验收与启动图标](evaluations/v0.11.5.md)：launcher 图标、Android 时间解析、真实配置、Keystore、交互、锁屏、frpc 恢复和稳定 Release 运行器。
 - [v0.12.0 多节点只读管理验收](evaluations/v0.12.0.md)：双端注册表、旧配置迁移、冲突防护、真实双节点往返切换及首次 Release 失败。
 - [v0.12.1 发布修复与多节点只读管理](evaluations/v0.12.1.md)：并行窗口 Barrier 同步、重复与全量门禁、最终 Release 和 mini1 验收。
+- [v0.12.2 定向提交与幂等验收](evaluations/v0.12.2.md)：显式命令开关、WorkStore 幂等、双端草稿和真实双节点原提案复用。

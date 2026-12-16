@@ -8,9 +8,11 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextClearance
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -64,6 +66,28 @@ class NodeFlowTest {
         compose.onNodeWithTag("save-node-button").performClick()
         waitForNode("local-test", "local-test-model")
 
+        compose.onNodeWithTag("show-command-button").performClick()
+        compose.waitUntil(10_000) {
+            compose.onAllNodesWithTag("command-id").fetchSemanticsNodes().isNotEmpty()
+        }
+        val commandText = compose.onNodeWithTag("command-id").fetchSemanticsNode().config
+            .get(SemanticsProperties.Text).joinToString("") { it.text }
+        val commandID = commandText.substringAfter("命令 ID：")
+        assertTrue(commandID.isNotBlank())
+        val objective = "Android directional command acceptance"
+        fill("command-objective", objective)
+        compose.onNodeWithTag("submit-command-button").performClick()
+        compose.waitUntil(90_000) {
+            compose.onAllNodesWithTag("command-result").fetchSemanticsNodes().isNotEmpty() &&
+                compose.onAllNodesWithText("waiting_confirmation", substring = true)
+                    .fetchSemanticsNodes().isNotEmpty()
+        }
+        val client = HttpNodeClient("http://127.0.0.1:28081", localGateway)
+        val firstDuplicate = kotlinx.coroutines.runBlocking { client.submitCommand(commandID, objective) }
+        val secondDuplicate = kotlinx.coroutines.runBlocking { client.submitCommand(commandID, objective) }
+        assertTrue(firstDuplicate.proposalID != null)
+        org.junit.Assert.assertEquals(firstDuplicate.proposalID, secondDuplicate.proposalID)
+
         compose.onNodeWithTag("node-switcher").performClick()
         compose.onNodeWithTag("select-node-mini1").performClick()
         waitForNode("mini1", "qwen3.8-flash-next-iq3_s")
@@ -99,7 +123,7 @@ class NodeFlowTest {
     private fun waitForNode(name: String, model: String?) {
         compose.waitUntil(90_000) {
             compose.onAllNodesWithText(name, substring = false).fetchSemanticsNodes().isNotEmpty() &&
-                compose.onAllNodesWithText("STCP · 只读 · 已同步", substring = true)
+                compose.onAllNodesWithText("已同步", substring = true)
                     .fetchSemanticsNodes().isNotEmpty() &&
                 (model == null || compose.onAllNodesWithText(model, substring = true)
                     .fetchSemanticsNodes().isNotEmpty())

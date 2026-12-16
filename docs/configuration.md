@@ -239,10 +239,12 @@ default = "/path/to/your/project"
 
 能力过滤不是操作系统沙箱。文件路径 canonicalize 检查、命令白名单和 TUI 审批共同构成应用层边界；执行不受信任项目时仍应使用操作系统级隔离。
 
-## 12. loopback 只读网关
+## 12. loopback 节点网关
 
-`[gateway]` 控制可选的节点 HTTP 只读接口，默认 `enabled = false`，不监听 TCP。`bind` 只接受数字 loopback `IP:端口`，默认 `127.0.0.1:18080`；启用时必须在本地扩展中设置至少 16 字符的独立 `auth_token`，不得写入入库配置。
+`[gateway]` 控制可选的节点 HTTP 接口，默认 `enabled = false`，不监听 TCP。`bind` 只接受数字 loopback `IP:端口`，默认 `127.0.0.1:18080`；启用时必须在本地扩展中设置至少 16 字符的独立 `auth_token`，不得写入入库配置。
 
-`request_timeout_ms`、`requests_per_second` 和 `burst` 必须大于零；`max_page_size` 必须在 1–500，默认 100。模型配置向导会保留该表，`config show` 显示生效值与“已配置（隐藏）”，不显示 token。修改后需要重启服务，doctor 会检查已启用网关的真实认证读取。
+`request_timeout_ms`、`requests_per_second` 和 `burst` 必须大于零；`max_page_size` 必须在 1–500，默认 100。`command_submission` 默认 `false`，只有显式 `true` 才允许当前 Session 的定向任务提交与命令状态查询。`command_timeout_ms` 独立控制命令路由，默认 600,000 ms；普通读取仍使用 `request_timeout_ms`。HTTP 命令超时不等于节点取消，客户端用同一 ID 查询或重试。
 
-完整端点、游标、错误、摘要裁剪和安全边界见[loopback 只读节点接口](access.md)。
+模型配置向导会保留该表，`config show` 显示生效值、提交开关和两类超时，token 只显示“已配置（隐藏）”。修改后需要重启服务，doctor 会检查已启用网关的真实认证读取。
+
+完整端点、命令幂等、游标、错误、摘要裁剪和安全边界见[loopback 节点接口](access.md)。

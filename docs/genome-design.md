@@ -320,7 +320,8 @@ config.base.toml → config.advance.toml → config.extends.toml
 
 ### M4：双节点远程执行闭环
 
-- 定向任务、远程审批、产物授权下载、撤销和审计；
+- **当前**：双端多节点定向提交与 WorkStore 幂等已验收；命令默认关闭、进入当前 Session 原提案确认、重启不重放；
+- **目标**：远程审批、产物授权下载、撤销、跨 Session 隔离和审计；
 - App 断开不取消执行，节点重启恢复原 DAG；
 - 重复提交、审批竞争和旧请求不得重复执行；
 - 成本按节点、目标和 profile 归属。

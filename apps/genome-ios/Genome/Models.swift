@@ -1,5 +1,36 @@
 import Foundation
 
+struct CommandDraft: Codable, Equatable, Sendable {
+    var id: String
+    var nodeID: String
+    var objective: String
+}
+
+struct NodeCapabilities: Decodable, Equatable, Sendable {
+    let commandSubmission: Bool
+
+    init(commandSubmission: Bool) {
+        self.commandSubmission = commandSubmission
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        commandSubmission = try container.decodeIfPresent(Bool.self, forKey: .commandSubmission) ?? false
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case commandSubmission
+    }
+}
+
+struct NodeCommand: Decodable, Equatable, Identifiable, Sendable {
+    let id: String
+    let status: String
+    let message: String
+    let laneId: String?
+    let proposalId: String?
+}
+
 struct NodeStatus: Decodable, Equatable, Sendable {
     let version: String
     let model: String

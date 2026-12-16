@@ -2,7 +2,7 @@
 
 ## 目标与边界
 
-Genome iOS 与 Android 都是原生只读客户端：iOS 使用 SwiftUI，Android 使用 Kotlin／Jetpack Compose。两端均内嵌同一个 GoMobile frp visitor，经 frps STCP 连接节点 loopback 网关。它们不复制任务状态机，不直接访问 WorkStore，不提供派单、审批或远程写入。
+Genome iOS 与 Android 都是原生多节点客户端：iOS 使用 SwiftUI，Android 使用 Kotlin／Jetpack Compose。两端均内嵌同一个 GoMobile frp visitor，经 frps STCP 连接节点 loopback 网关。它们不复制任务状态机，不直接访问 WorkStore。只读能力默认可用；定向任务提交仅在节点显式开启 `command_submission` 后显示，仍走原提案确认，不提供远程审批或跨机执行。
 
 ## 统一设计来源
 
@@ -18,11 +18,17 @@ Genome iOS 与 Android 都是原生只读客户端：iOS 使用 SwiftUI，Androi
 
 ## 多节点注册与切换
 
-双端使用语义一致的 `NodeRegistry` 保存节点列表和明确的 `selectedNodeID`。节点 ID 是更新键，不同节点不得共用 `serverName` 或 visitor 端口；未知节点 ID 不改变当前选择。旧单节点配置读取时迁移，凭据继续按节点 ID 隔离保存。节点菜单支持添加、选择和编辑；同一时间只激活选中节点的 visitor。切换会取消旧请求并清空旧状态、Lane 与更新时间，连接成功后只能显示当前节点的新响应。该能力不提供远程写入或跨机调度。
+双端使用语义一致的 `NodeRegistry` 保存节点列表和明确的 `selectedNodeID`。节点 ID 是更新键，不同节点不得共用 `serverName` 或 visitor 端口；未知节点 ID 不改变当前选择。旧单节点配置读取时迁移，凭据继续按节点 ID 隔离保存。节点菜单支持添加、选择和编辑；同一时间只激活选中节点的 visitor。切换会取消旧请求并清空旧状态、Lane 与更新时间，连接成功后只能显示当前节点的新响应。该能力不提供跨机调度。
+
+## 定向任务提交
+
+节点返回 `command_submission = true` 后，顶部才启用提交入口。提交页显示当前节点、完整命令 ID、多行目标、结果和草稿清除。双端都先在本地持久化 `CommandDraft`，再调用 `POST /v1/commands`；网络错误保留原 ID 和目标，明确受理后清除草稿。`running` 状态保留草稿以便查询，其他终态不自动重试。切换节点会关闭旧提交页并清除旧结果，迟到的响应不得写入另一节点。
+
+节点支持 `GET /v1/commands/{id}` 查询同一记录。重复提交返回原提案；客户端不能为了“重试”生成新 ID。当前命令使用节点当前 Session，不实现跨 Session 隔离、远程审批或自动执行已等待确认的提案。
 
 ## 共同页面与状态
 
-1. 顶部为 Genome、节点列表、刷新和当前节点设置；
+1. 顶部为 Genome、定向提交（仅能力开启时可用）、节点列表、刷新和当前节点设置；
 2. 连接头部显示节点名称、STCP 状态及成功／警告状态点；
 3. 节点概览包含 Lane、后台执行、待确认和待审批四个指标；
 4. Lane 卡片显示语义化状态、精简本地时间、目标和摘要；目标默认最多 3 行、摘要最多 2 行，点击卡片展开／收起；
@@ -40,3 +46,5 @@ Genome iOS 与 Android 都是原生只读客户端：iOS 使用 SwiftUI，Androi
 iOS 已在任务自有的 iPhone 18 Pro 模拟器上完成安装、真实表单填写、Keychain 凭据写入、内嵌 frpc、正式 frps STCP、网关认证、状态与 Lane 读取；`GenomeUITests` 连续两次完成干净安装回归。另已验证后台停留后恢复前台并刷新，以及 mini1 用户级 frpc 重启后重新启动 App 并刷新，两次都实际比较了更新时间。可重复回归中的独立凭据由 DEBUG 环境预填，安全字段键盘输入只有过一次完整成功、后续并不稳定，因此不列为稳定证据。验收同时修复了节点请求失败只写入 `NodeStore.phase`、主界面却不显示错误的问题。模拟器结果不是 iPhone 真机证据，也未覆盖切网、锁屏、长期后台或功耗；frpc 结果不表示 App 驻留期间的隧道无缝恢复。
 
 长期后台、功耗和图标视觉仍待验收。任何一端缺少证据时，都不能把另一端的结果移植过来。
+
+定向提交验收使用真实 genomed、frpc 和手机 visitor，模型端以受控 SSE 响应固定生成待确认提案。ZTE 在 `.agent/dual-node/run-08e4458b/`、iOS 模拟器在 `.agent/dual-node/run-343b6779/` 完成提交和同一 ID 的两次重复调用，均返回同一非空提案 ID。该证据不表示外部模型质量、远程审批或长期执行已验收。

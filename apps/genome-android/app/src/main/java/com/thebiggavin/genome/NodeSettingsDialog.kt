@@ -60,7 +60,7 @@ fun NodeSettingsDialog(model: AppViewModel) {
                         },
                         actions = {
                             TextButton(
-                                enabled = valid && !model.state.isConnecting,
+                                enabled = valid,
                                 onClick = {
                                     model.saveProfile(
                                         NodeProfile(

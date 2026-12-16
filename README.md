@@ -91,7 +91,7 @@ cargo test --test real_model_routing -- --ignored --nocapture --test-threads=1
 
 # Python 留出场景还需要 PATH 中可用的 pytest。
 # 全量时间序列按场景独立归档每轮 WorkStore 与日志：
-python3 scripts/run_evaluation.py --suite real --release v0.12.1 --repeat 2
+python3 scripts/run_evaluation.py --suite real --release v0.12.2 --repeat 2
 ```
 
 测试约定与新增能力的方法见[开发指南](docs/development.md)。GitHub Actions 会在 push 和 pull request 时自动执行同一套默认质量门禁，真实模型测试不在 CI 中运行。
@@ -102,7 +102,7 @@ python3 scripts/run_evaluation.py --suite real --release v0.12.1 --repeat 2
 - [Genome 工程守则](AGENTS.md)：修改本项目的智能体必须遵守的一页式工程约束。
 - [架构总览](docs/architecture.md)：控制面、执行面、数据权属、模块边界和并发模型。
 - [loopback 只读节点接口](docs/access.md)：默认关闭的认证只读 API、版本协商、游标、限流、资源和隐私边界。
-- [双端移动客户端设计](docs/mobile-clients.md)：iOS／Android 多节点只读注册与切换、共享 token、凭据边界和独立验收要求。
+- [双端移动客户端设计](docs/mobile-clients.md)：iOS／Android 多节点选择、显式开关下的定向提交、命令幂等、凭据边界和独立验收要求。
 - [Genome iOS 客户端](apps/genome-ios/README.md)：SwiftUI、Keychain、GoMobile visitor 和 iOS 构建说明。
 - [Genome Android 客户端](apps/genome-android/README.md)：Compose、Android Keystore、GoMobile AAR、JVM 核心测试和 APK 构建说明。
 - [应用场景：手机 App 内嵌 frpc 管理设备集群](docs/scenarios/app-cluster.md)：frps／STCP 组网、定向派单、远程审批和分阶段落地；已有双端源码与宿主 STCP 证据，设备 UI 和跨机能力分别验收。

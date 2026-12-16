@@ -1038,6 +1038,164 @@ async fn loopback_gateway_rate_limits_authenticated_requests() -> anyhow::Result
     Ok(())
 }
 
+#[tokio::test]
+async fn command_submission_is_disabled_by_default() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let mut config = fixture.paths.load_config()?.gateway;
+    config.enabled = true;
+    config.bind = "127.0.0.1:0".to_owned();
+    config.auth_token = Some("disabled-command-token".to_owned());
+    let (address, server) =
+        genome_vr::lifecycle::access::listen(fixture.paths.clone(), config).await?;
+    let task = tokio::spawn(server);
+    let response = reqwest::Client::builder()
+        .no_proxy()
+        .build()?
+        .post(format!("http://{address}/v1/commands"))
+        .header("authorization", "Bearer disabled-command-token")
+        .header("x-genome-protocol", "1")
+        .json(&serde_json::json!({"command_id": "disabled-command", "objective": "不应提交"}))
+        .send()
+        .await?;
+    assert_eq!(response.status(), reqwest::StatusCode::FORBIDDEN);
+    assert_eq!(
+        response.json::<serde_json::Value>().await?["error"]["code"],
+        "commands_disabled"
+    );
+    task.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn command_submission_is_idempotent_and_returns_the_original_proposal() -> anyhow::Result<()>
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let model_address = listener.local_addr()?;
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = [0_u8; 4096];
+        let _ = socket.read(&mut request).await.unwrap();
+        let body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"action\\\":\\\"new\\\",\\\"objective\\\":\\\"远程幂等验收\\\"}\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        socket.write_all(response.as_bytes()).await.unwrap();
+    });
+
+    let fixture = Fixture::new()?;
+    let advance = fs::read_to_string(fixture.paths.advance_config())?
+        .replace("vertical_slicing = true", "vertical_slicing = false");
+    fs::write(fixture.paths.advance_config(), advance)?;
+    let gateway_address = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+    let mut local = fs::read_to_string(fixture.paths.local_config())?;
+    local.push_str(&format!(
+        "\n[gateway]\nenabled = true\nbind = \"{gateway_address}\"\nauth_token = \"command-integration-token\"\ncommand_submission = true\ncommand_timeout_ms = 10000\n"
+    ));
+    fs::write(fixture.paths.local_config(), local)?;
+    let mut settings = genome_vr::lifecycle::config_wizard::ModelSettings::current(&fixture.paths);
+    settings.base_url = format!("http://{model_address}/v1");
+    genome_vr::lifecycle::config_wizard::write_model_settings(&fixture.paths, &settings)?;
+    let child = Command::new(fixture.prefix.join("bin/genomed"))
+        .env("GENOME_HOME", fixture.paths.root())
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let _child = ChildGuard(Some(child));
+    let client = reqwest::Client::builder().no_proxy().build()?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(response) = client
+            .get(format!("http://{gateway_address}/v1/version"))
+            .send()
+            .await
+            && response.status() == reqwest::StatusCode::OK
+        {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "网关启动超时");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let payload = serde_json::json!({
+        "command_id": "remote-command-idempotent-1",
+        "objective": "创建远程幂等验收任务"
+    });
+    let first = gateway_post(&client, gateway_address, &payload).await?;
+    assert_eq!(first.0, reqwest::StatusCode::OK, "{}", first.1);
+    assert_eq!(
+        first.1["status"], "waiting_confirmation",
+        "{}",
+        first.1["message"]
+    );
+    assert!(first.1["proposal_id"].as_str().is_some());
+
+    let duplicate = gateway_post(&client, gateway_address, &payload).await?;
+    assert_eq!(duplicate.0, reqwest::StatusCode::OK, "{}", duplicate.1);
+    assert_eq!(duplicate.1["proposal_id"], first.1["proposal_id"]);
+    assert_eq!(duplicate.1["status"], "waiting_confirmation");
+
+    let conflict = gateway_post(
+        &client,
+        gateway_address,
+        &serde_json::json!({
+            "command_id": "remote-command-idempotent-1",
+            "objective": "不能复用 ID 的其他目标"
+        }),
+    )
+    .await?;
+    assert_eq!(conflict.0, reqwest::StatusCode::CONFLICT);
+    assert_eq!(conflict.1["error"]["code"], "command_conflict");
+
+    let (_, stored) = gateway_get(
+        &client,
+        gateway_address,
+        "/v1/commands/remote-command-idempotent-1",
+        Some("command-integration-token"),
+        Some("1"),
+    )
+    .await?;
+    assert_eq!(stored["proposal_id"], first.1["proposal_id"]);
+    let (_, missing) = gateway_get(
+        &client,
+        gateway_address,
+        "/v1/commands/missing-command",
+        Some("command-integration-token"),
+        Some("1"),
+    )
+    .await?;
+    assert_eq!(missing["error"]["code"], "command_not_found");
+
+    let stop = daemon_request(&fixture.paths, DaemonRequest::Stop).await?;
+    assert!(stop.ok);
+    Ok(())
+}
+
+async fn gateway_post(
+    client: &reqwest::Client,
+    address: std::net::SocketAddr,
+    payload: &serde_json::Value,
+) -> anyhow::Result<(reqwest::StatusCode, serde_json::Value)> {
+    let response = client
+        .post(format!("http://{address}/v1/commands"))
+        .header("authorization", "Bearer command-integration-token")
+        .header("x-genome-protocol", "1")
+        .json(payload)
+        .send()
+        .await?;
+    let status = response.status();
+    let body = response.json().await?;
+    Ok((status, body))
+}
+
 async fn gateway_get(
     client: &reqwest::Client,
     address: std::net::SocketAddr,

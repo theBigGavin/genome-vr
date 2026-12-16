@@ -47,6 +47,12 @@ struct CoreTests {
             requests.append(request)
             let url = request.url!
             switch url.path {
+            case "/v1/version":
+                return Data(#"{"command_submission":true}"#.utf8)
+            case "/v1/commands":
+                return Data(#"{"id":"command-1","status":"waiting_confirmation","message":"提案等待确认","lane_id":null,"proposal_id":"proposal-1"}"#.utf8)
+            case "/v1/commands/command-1":
+                return Data(#"{"id":"command-1","status":"waiting_confirmation","message":"提案等待确认","lane_id":null,"proposal_id":"proposal-1"}"#.utf8)
             case "/v1/status":
                 return Data(#"{"version":"0.9.0","model":"test","session":"default","lanes":3,"background_active":1,"pending_proposals":0,"pending_approval_count":0,"tool_count":8}"#.utf8)
             case "/v1/lanes":
@@ -73,6 +79,15 @@ struct CoreTests {
         try expect(lanes.map(\.id) == ["lane-1", "lane-2", "lane-3"], "分页结果不完整")
         let events = try await client.sessionEvents(id: "default", after: 1, limit: 50)
         try expect(events.items.first?.seq == 2, "事件游标解码失败")
+        let capabilities = try await client.capabilities()
+        try expect(capabilities.commandSubmission, "命令能力解码失败")
+        let legacyCapabilities = try JSONDecoder().decode(NodeCapabilities.self, from: Data("{}".utf8))
+        try expect(!legacyCapabilities.commandSubmission, "旧节点缺少能力字段时必须保持只读")
+        let command = try await client.submitCommand(id: "command-1", objective: "测试任务")
+        try expect(command.proposalId == "proposal-1", "提交命令未返回原提案")
+        let stored = try await client.commandStatus(id: "command-1")
+        try expect(stored == command, "命令状态查询不一致")
+        try expect(requests.contains { $0.httpMethod == "POST" && $0.url?.path == "/v1/commands" }, "提交未使用 POST")
         try expect(requests.allSatisfy { $0.value(forHTTPHeaderField: "Authorization") == "Bearer synthetic-token" }, "认证头缺失")
         try expect(requests.allSatisfy { $0.value(forHTTPHeaderField: "X-Genome-Protocol") == "1" }, "协议头缺失")
     }
@@ -87,9 +102,11 @@ struct CoreTests {
         try expect(store.phase == .ready, "NodeStore 没有进入 ready")
         try expect(store.lanes.count == 2, "NodeStore Lane 数量错误")
         try expect(store.status?.version == "0.9.0", "NodeStore 状态错误")
+        try expect(store.commandSubmission, "NodeStore 未读取命令能力")
         store.clear()
         try expect(store.status == nil && store.lanes.isEmpty, "切换节点前必须清除旧节点数据")
         try expect(store.phase == .idle && store.lastUpdated == nil, "清除后不得保留旧节点更新状态")
+        try expect(!store.commandSubmission, "切换节点前必须清除旧节点命令能力")
     }
 
     private static func testProfilePersistence() throws {
@@ -141,6 +158,14 @@ struct CoreTests {
         let migrated = try ProfileStore(defaults: legacyDefaults).load()
         try expect(migrated.profiles == [first], "旧单节点配置迁移失败")
         try expect(migrated.selectedProfile == first, "旧配置迁移后未选中原节点")
+
+        let drafts = CommandDraftStore(defaults: defaults)
+        let draft = CommandDraft(id: "command-draft-1", nodeID: first.id, objective: "保留目标")
+        try expect(drafts.load(nodeID: first.id) == nil, "初始命令草稿应为空")
+        try drafts.save(draft)
+        try expect(drafts.load(nodeID: first.id) == draft, "命令 ID 与目标未持久化")
+        drafts.clear(nodeID: first.id)
+        try expect(drafts.load(nodeID: first.id) == nil, "节点受理后草稿未清除")
     }
 
     private static func testLanePresentation() throws {
@@ -158,6 +183,18 @@ struct CoreTests {
 }
 
 private struct PreviewNodeClient: NodeClient {
+    func capabilities() async throws -> NodeCapabilities {
+        NodeCapabilities(commandSubmission: true)
+    }
+
+    func submitCommand(id: String, objective: String) async throws -> NodeCommand {
+        NodeCommand(id: id, status: "waiting_confirmation", message: "等待确认", laneId: nil, proposalId: "proposal-1")
+    }
+
+    func commandStatus(id: String) async throws -> NodeCommand {
+        NodeCommand(id: id, status: "waiting_confirmation", message: "等待确认", laneId: nil, proposalId: "proposal-1")
+    }
+
     func status() async throws -> NodeStatus {
         NodeStatus(version: "0.9.0", model: "test", session: "default", lanes: 2, backgroundActive: 0, pendingProposals: 0, pendingApprovalCount: 0, toolCount: 8)
     }

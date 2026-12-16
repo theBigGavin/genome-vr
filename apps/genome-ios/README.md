@@ -1,6 +1,6 @@
 # Genome iOS
 
-这是 Genome 的原生 SwiftUI 只读客户端。可注册多个 Genome 节点并显式选择当前节点，通过 App 内嵌 frpc STCP visitor 连接其 loopback 网关，展示真实节点状态和 Lane 摘要。同一时间只激活一个 visitor，切换节点会清除旧状态并取消过期请求。
+这是 Genome 的原生 SwiftUI 多节点客户端。可注册多个 Genome 节点并显式选择当前节点，通过 App 内嵌 frpc STCP visitor 连接其 loopback 网关，展示真实状态和 Lane 摘要。同一时间只激活一个 visitor，切换节点会清除旧状态并取消过期请求。节点显式开启 `command_submission` 后，还可定向提交任务并查询命令；草稿在请求前持久化，重试沿用原命令 ID，提案仍需确认。
 
 ## 源码结构
 
@@ -33,4 +33,4 @@ App 使用三种独立凭据：网关 Bearer token 用于访问 Genome `/v1`，S
 
 ## 当前边界
 
-App 不提供派单、审批或文件写入。预览数据只在 DEBUG 使用合成内容，不访问真实节点。真实手机上的后台行为、锁屏、切网、功耗和 frp 嵌入必须单独验收，不能由桌面编译或模拟器推断。
+App 不提供远程审批、文件写入或跨机 DAG。预览数据只在 DEBUG 使用合成内容，不访问真实节点。真实手机上的后台行为、锁屏、切网、功耗和 frp 嵌入必须单独验收，不能由桌面编译或模拟器推断。

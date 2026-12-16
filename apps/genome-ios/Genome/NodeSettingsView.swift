@@ -89,7 +89,7 @@ struct NodeSettingsView: View {
                         }
                     }
                     .accessibilityIdentifier("save-node-button")
-                    .disabled(model.isConnecting || !isValid)
+                    .disabled(!isValid)
                 }
             }
         }

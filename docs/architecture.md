@@ -25,7 +25,7 @@ Genome 解决的是长期协作问题，而不只是单次提示词补全：
 
 本地 TUI 与附着 TUI 复用同一 Ratatui 呈现层，genomed 持有配置、工具、Skill、MCP、Session、Orchestrator 和恢复逻辑。流式协议发送模型文本、阶段、工具事件、后台事件和完成事件；客户端断开只停止写回，不取消主请求或后台 Lane。服务统一消费后台完成事件，先把成功或失败写入发起任务的 Session，再向附着的客户端广播，不依赖后续对话触发持久化。服务审批通过 broker 投递给客户端，超时或未知审批 ID 均拒绝。服务使用 `LocalSet` 在同一本地执行上下文持有非 `Sync` 的 SQLite / Orchestrator 状态，不把它强行跨线程共享。欢迎页使用内嵌的 Chafa 真彩色 ANSI 素材，`ansi-to-tui` 负责样式转换，并根据终端尺寸选择完整或紧凑图，不引入运行时图片或 Chafa 依赖。安装目录由 `AppPaths` 统一裁决；源码运行保留仓库配置，安装运行使用用户数据目录。
 
-可选的 loopback 只读网关由 genomed 同生命周期托管。HTTP 层只处理认证、版本协商、限流、超时和分页参数，再通过现有 Unix Socket 调用 genomed 的只读命令；它不直接打开数据库，不提供 Prompt、审批或文件写入入口。daemon 的 `read_api` 子模块负责从 WorkStore 和 Session 生成有界摘要。
+可选的 loopback 网关由 genomed 同生命周期托管。HTTP 层处理认证、版本协商、限流、独立读取／命令超时和分页参数，再通过现有 Unix Socket 调用 genomed；它不直接打开数据库。默认只有只读命令，显式 `command_submission` 才把定向目标交给现有 Prompt 主干，并在 WorkStore 持久化幂等记录。`read_api` 子模块负责从 WorkStore 和 Session 生成有界摘要；远程审批和产物写入仍未开放。
 
 ```text
 用户 / TUI / 服务客户端
@@ -62,14 +62,15 @@ Genome 解决的是长期协作问题，而不只是单次提示词补全：
 |---|---|---|
 | `src/main.rs` | 进程入口、TUI／附着客户端流程和生命周期命令分发 | 配置装配、具体审批实现、任务路由和验收判断 |
 | `src/host.rs`（二进制模块） | 前台与 daemon 共用的配置、Session、工具、Skill、MCP、Orchestrator 装配 | 用户交互、任务状态机 |
-| `apps/genome-ios/` | 原生 SwiftUI 只读客户端、Keychain 凭据和 GoMobile STCP visitor | 在 App 内复制任务状态机、执行工具或绕过节点 API |
-| `apps/genome-android/` | 原生 Compose 只读客户端、Android Keystore、独立 JVM 协议核心和 GoMobile AAR | 把宿主测试当作设备验收，或另写不兼容的节点协议 |
+| `apps/genome-ios/` | 原生 SwiftUI 多节点与定向提交客户端、Keychain 凭据、草稿和 GoMobile STCP visitor | 在 App 内复制任务状态机、执行工具或绕过节点 API |
+| `apps/genome-android/` | 原生 Compose 多节点与定向提交客户端、Android Keystore、独立 JVM 协议核心和 GoMobile AAR | 把宿主测试当作设备验收，或另写不兼容的节点协议 |
 | `src/approvals.rs`（二进制模块） | CLI／TUI 的文件、命令和 MCP 人工审批 | 服务审批 broker、权限绕过 |
 | `src/bin/genomed.rs` | 后台服务入口，复用主程序的完整宿主装配 | 独立实现另一套执行逻辑 |
 | `src/lifecycle.rs` | 安装／开发目录、配置初始化、本地服务协议 | 任务路由、模型验收 |
 | `src/lifecycle/config_wizard.rs` | 交互配置向导、脱敏摘要、原子编辑和密钥无回显读取 | 新增第四层配置或明文展示密钥 |
-| `src/lifecycle/daemon.rs` | Unix Socket、服务对话、后台结果写回和审批 broker | 默认批准、跨线程强行共享 SQLite |
-| `src/lifecycle/access.rs` | loopback HTTP 只读适配、认证、版本、限流、超时和分页参数 | 直接读写 WorkStore、远程执行、审批或暴露 Unix Socket |
+| `src/lifecycle/daemon.rs` | Unix Socket、服务对话、远程命令主干、后台结果写回和审批 broker | 默认批准、跨线程强行共享 SQLite |
+| `src/lifecycle/access.rs` | loopback HTTP 适配、认证、版本、限流、独立超时、命令提交与分页参数 | 直接读写 WorkStore、绕过确认或暴露 Unix Socket |
+| `src/work/commands.rs` | 远程命令的原子登记、目标绑定、状态持久化和幂等查询 | 自动重放中断命令、绕过 daemon 或复制任务状态机 |
 | `src/lifecycle/daemon/read_api.rs` | Session／Lane／工作单／Evidence 的有界摘要和游标读取 | 任务状态修改、完整日志或工具参数外发 |
 | `src/lifecycle/doctor.rs` | 目录、配置、权限、WorkStore 和服务健康检查 | 自动删除或改写用户数据 |
 | `src/lifecycle/service.rs` | launchd 注册、启停、状态、日志与卸载 | 任务调度与执行 |
@@ -158,7 +159,7 @@ Genome 解决的是长期协作问题，而不只是单次提示词补全：
 
 ## 9. 当前架构限制
 
-- 各 Genome 节点仍是独立宿主，尚不具备分布式调度和多机租约；[手机 App + frps 组网](scenarios/app-cluster.md) 已实现多节点只读注册、选择与状态／Lane 查看，但不提供远程写入、跨机 DAG 或共享工作区；
+- 各 Genome 节点仍是独立宿主，尚不具备分布式调度和多机租约；[手机 App + frps 组网](scenarios/app-cluster.md) 支持多节点查看及显式开启的当前 Session 定向提交，但不提供远程审批、跨机 DAG、共享工作区或跨 Session 隔离队列；
 - 测试证据分类支持 `cargo test`、`go test ./...`、npm 测试脚本和 pytest，其他语言或自定义测试接缝需要扩展同样的结构化证据规则；
 - 全局预算覆盖切片领取、恢复、累计耗时、并行和重复错误，不是全局 Token 预算；进程异常退出前的本轮耗时只能在下一次记录时结算；
 - 媒体结构化验收依赖系统 `ffprobe`，视觉语义、字幕内容和美观度仍需要额外媒体或人工复核；

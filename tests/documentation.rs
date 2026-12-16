@@ -283,8 +283,8 @@ fn ci_workflow_quotes_yaml_mapping_colons_in_run_commands() {
 }
 
 #[test]
-fn loopback_access_is_documented_as_authenticated_and_read_only() {
-    let document = fs::read_to_string("docs/access.md").expect("缺少只读访问文档");
+fn loopback_access_documents_authentication_and_opt_in_commands() {
+    let document = fs::read_to_string("docs/access.md").expect("缺少节点访问文档");
     for expected in [
         "enabled = true",
         "auth_token",
@@ -292,15 +292,26 @@ fn loopback_access_is_documented_as_authenticated_and_read_only() {
         "next_cursor",
         "has_more",
         "不包含日志正文",
-        "仍是后续阶段",
+        "command_submission = false",
+        "command_timeout_ms",
+        "command_conflict",
+        "不自动重放",
     ] {
-        assert!(document.contains(expected), "只读访问文档缺少：{expected}");
+        assert!(document.contains(expected), "节点访问文档缺少：{expected}");
     }
     let implementation = fs::read_to_string("src/lifecycle/access.rs").expect("缺少访问层实现");
     assert!(implementation.contains("DaemonRequest::Status"));
     assert!(implementation.contains("DaemonRequest::SessionEvents"));
-    assert!(!implementation.contains("DaemonRequest::Prompt"));
+    assert!(implementation.contains("DaemonRequest::SubmitCommand"));
+    assert!(implementation.contains("DaemonRequest::CommandStatus"));
     assert!(!implementation.contains("DaemonRequest::Approve"));
+
+    let work = fs::read_to_string("src/work/commands.rs").expect("缺少远程命令存储");
+    assert!(work.contains("ON CONFLICT(id) DO NOTHING"));
+    assert!(work.contains("objective_hash"));
+    let config = fs::read_to_string("config.base.toml").unwrap();
+    assert!(config.contains("command_submission = false"));
+    assert!(config.contains("command_timeout_ms = 600000"));
 }
 
 #[test]
@@ -401,7 +412,7 @@ fn ios_real_node_ui_acceptance_is_wired_and_fails_loudly() {
         "GENOME_TEST_FRPC_SECRET",
         "GENOME_TEST_FRPS_TOKEN",
         "save-node-button",
-        "STCP · 只读 · 已同步",
+        "已同步",
         "app.launchEnvironment[name]",
         "testForegroundBackgroundRefresh",
         "testRefreshSavedRealNode",
@@ -488,4 +499,32 @@ fn multi_node_registry_is_consistent_and_prevents_cross_node_stale_state() {
     .unwrap();
     assert!(android_test.contains("registersSecondRealNodeAndSwitchesBothWays"));
     assert!(android_test.contains("select-node-mini1"));
+}
+
+#[test]
+fn mobile_command_submission_is_capability_gated_and_persistent() {
+    for path in [
+        "apps/genome-ios/Genome/CommandView.swift",
+        "apps/genome-android/app/src/main/java/com/thebiggavin/genome/CommandDialog.kt",
+    ] {
+        assert!(Path::new(path).is_file(), "缺少双端命令界面：{path}");
+    }
+    for path in [
+        "apps/genome-ios/Genome/NodeClient.swift",
+        "apps/genome-android/core/src/main/java/com/thebiggavin/genome/NodeClient.kt",
+    ] {
+        let source = fs::read_to_string(path).unwrap();
+        assert!(source.contains("/v1/commands"));
+        assert!(source.contains("submitCommand"));
+        assert!(source.contains("commandStatus"));
+    }
+    let ios = fs::read_to_string("apps/genome-ios/Genome/AppModel.swift").unwrap();
+    assert!(ios.contains("commandDrafts.save(draft)"));
+    assert!(ios.contains("nodes.commandSubmission"));
+    let android = fs::read_to_string(
+        "apps/genome-android/app/src/main/java/com/thebiggavin/genome/AppViewModel.kt",
+    )
+    .unwrap();
+    assert!(android.contains("commandDrafts.save(draft)"));
+    assert!(android.contains("state.commandSubmission"));
 }

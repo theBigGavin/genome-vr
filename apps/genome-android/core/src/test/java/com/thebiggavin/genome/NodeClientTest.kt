@@ -102,6 +102,43 @@ class NodeClientTest {
         }
     }
 
+    @Test
+    fun missingCommandCapabilityRemainsReadOnly() {
+        val capabilities = GenomeJson.decodeFromString(NodeCapabilities.serializer(), "{}")
+        assertTrue(!capabilities.commandSubmission)
+    }
+
+    @Test
+    fun commandSubmissionUsesStableIdAndReturnsOriginalProposal() = runBlocking {
+        val server = MockWebServer()
+        server.enqueue(json("""{"command_submission":true}"""))
+        val command = """{"id":"command-1","status":"waiting_confirmation","message":"提案等待确认","proposal_id":"proposal-1"}"""
+        server.enqueue(json(command))
+        server.enqueue(json(command))
+        server.enqueue(json(command))
+        server.start()
+        try {
+            val client = HttpNodeClient(
+                server.url("/").toString(), "synthetic-token", OkHttpClient(), OkHttpClient(),
+            )
+            assertTrue(client.capabilities().commandSubmission)
+            val first = client.submitCommand("command-1", "测试任务")
+            val duplicate = client.submitCommand("command-1", "测试任务")
+            assertEquals("proposal-1", first.proposalID)
+            assertEquals(first, duplicate)
+            assertEquals(first, client.commandStatus("command-1"))
+            assertEquals("GET", server.takeRequest().method)
+            repeat(2) {
+                val request = server.takeRequest()
+                assertEquals("POST", request.method)
+                assertTrue(request.body.readUtf8().contains("command-1"))
+            }
+            assertEquals("GET", server.takeRequest().method)
+        } finally {
+            server.shutdown()
+        }
+    }
+
     private fun json(body: String) = MockResponse()
         .setHeader("Content-Type", "application/json")
         .setBody(body)

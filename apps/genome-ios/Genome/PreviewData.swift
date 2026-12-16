@@ -2,6 +2,18 @@
 import Foundation
 
 struct PreviewNodeClient: NodeClient {
+    func capabilities() async throws -> NodeCapabilities {
+        NodeCapabilities(commandSubmission: true)
+    }
+
+    func submitCommand(id: String, objective: String) async throws -> NodeCommand {
+        NodeCommand(id: id, status: "waiting_confirmation", message: "预览提案等待确认", laneId: nil, proposalId: "preview-proposal")
+    }
+
+    func commandStatus(id: String) async throws -> NodeCommand {
+        NodeCommand(id: id, status: "waiting_confirmation", message: "预览提案等待确认", laneId: nil, proposalId: "preview-proposal")
+    }
+
     func status() async throws -> NodeStatus {
         try await Task.sleep(for: .milliseconds(150))
         return NodeStatus(
