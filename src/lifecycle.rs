@@ -313,6 +313,12 @@ pub enum DaemonRequest {
     Artifact {
         id: String,
     },
+    Proposals,
+    ResolveProposal {
+        id: String,
+        approved: bool,
+        content_hash: String,
+    },
     Approvals,
     Approve {
         id: String,

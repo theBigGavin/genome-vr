@@ -39,6 +39,7 @@ struct CoreTests {
         try testProfilePersistence()
         try testLanePresentation()
         try await testArtifacts()
+        try await testProposalClient()
         print("Genome iOS core tests passed")
     }
 
@@ -149,6 +150,33 @@ struct CoreTests {
         try expect(!legacy.artifactDownload, "旧节点产物能力必须默认关闭")
         let revoked = NodeClientError.http(401, "缺少有效的 Bearer 凭据")
         try expect(revoked.localizedDescription.contains("失效或被吊销"), "双端应明确提示设备凭据失效")
+    }
+
+    private static func testProposalClient() async throws {
+        URLProtocolStub.handler = { request in
+            switch request.url!.path {
+            case "/v1/proposals":
+                return Data(#"{"items":[{"id":"proposal-1","action":"new_lane","objective":"真实任务","execution_input":"执行并验收","version":3,"content_hash":"sha256:current","created_at":"now","expires_at":null}]}"#.utf8)
+            case "/v1/proposals/proposal-1":
+                return Data(#"{"id":"proposal-1","approved":true,"status":"running","lane_id":"lane-1"}"#.utf8)
+            default:
+                throw URLError(.badURL)
+            }
+        }
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [URLProtocolStub.self]
+        let client = HTTPNodeClient(
+            baseURL: URL(string: "http://127.0.0.1:18080")!, token: "token",
+            session: URLSession(configuration: configuration)
+        )
+        let proposal = try await client.proposals().first
+        try expect(proposal?.version == 3, "提案版本解码失败")
+        if let proposal {
+            let decision = try await client.resolveProposal(id: proposal.id, approved: true, contentHash: proposal.contentHash)
+            try expect(decision.status == "running" && decision.laneId == "lane-1", "提案裁决结果错误")
+        } else {
+            throw TestFailure.failed("提案列表为空")
+        }
     }
 
     private static func testStoreRefresh() async throws {

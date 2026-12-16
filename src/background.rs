@@ -29,6 +29,7 @@ use crate::{
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BackgroundResult {
     pub session_path: PathBuf,
+    pub proposal_id: String,
     pub result: Result<OrchestratorResult, String>,
 }
 
@@ -245,6 +246,7 @@ impl<P: ModelProvider + Clone + Send + 'static> BackgroundManager<P> {
         let sender = self.sender.clone();
         let session_path = work_db.clone();
         let proposal_id = proposal.id.clone();
+        let task_proposal_id = proposal_id.clone();
         self.active.fetch_add(1, Ordering::SeqCst);
         let active = Arc::clone(&self.active);
 
@@ -260,6 +262,7 @@ impl<P: ModelProvider + Clone + Send + 'static> BackgroundManager<P> {
                     Err(error) => {
                         let _ = sender.send(BackgroundEvent::Finished(BackgroundResult {
                             session_path,
+                            proposal_id: task_proposal_id.clone(),
                             result: Err(format!("无法创建后台运行时：{error}")),
                         }));
                         return;
@@ -322,6 +325,7 @@ impl<P: ModelProvider + Clone + Send + 'static> BackgroundManager<P> {
 
                     let _ = sender.send(BackgroundEvent::Finished(BackgroundResult {
                         session_path,
+                        proposal_id: task_proposal_id,
                         result,
                     }));
                 });

@@ -9,6 +9,8 @@ protocol NodeClient: Sendable {
     func commandStatus(id: String) async throws -> NodeCommand
     func approvals() async throws -> [NodeApproval]
     func resolveApproval(id: String, approved: Bool, contentHash: String) async throws -> NodeApprovalDecision
+    func proposals() async throws -> [NodeProposal]
+    func resolveProposal(id: String, approved: Bool, contentHash: String) async throws -> NodeProposalDecision
     func artifacts(laneID: String) async throws -> [EvidenceSummary]
     func artifact(id: String) async throws -> NodeArtifact
 }
@@ -103,6 +105,21 @@ struct HTTPNodeClient: NodeClient {
             query: [],
             body: ["approved": approved, "content_hash": contentHash],
             timeout: 30
+        )
+    }
+
+    func proposals() async throws -> [NodeProposal] {
+        let page: ProposalPage = try await get("/v1/proposals", query: [])
+        return page.items
+    }
+
+    func resolveProposal(id: String, approved: Bool, contentHash: String) async throws -> NodeProposalDecision {
+        try await send(
+            "/v1/proposals/\(id)",
+            method: "POST",
+            query: [],
+            body: ["approved": approved, "content_hash": contentHash],
+            timeout: 600
         )
     }
 

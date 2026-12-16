@@ -44,6 +44,16 @@ pub struct OrchestratorResult {
     pub lane_id: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum RemoteProposalError {
+    #[error("提案不存在")]
+    NotFound,
+    #[error("提案已处理、过期或不再等待确认")]
+    NotPending,
+    #[error("提案内容或版本已变化，请刷新后重新裁决")]
+    ContentConflict,
+}
+
 /// 长期对话入口：主 Agent 负责路由，Lane 保存独立上下文并运行完整工具循环。
 pub struct Orchestrator<P: ModelProvider> {
     provider: P,
@@ -460,12 +470,60 @@ impl<P: ModelProvider> Orchestrator<P> {
         result
     }
 
+    /// 远程提案必须绑定当前内容哈希；调用方持有 daemon 状态锁，检查与裁决串行化。
+    pub async fn resolve_remote_proposal(
+        &mut self,
+        id: &str,
+        content_hash: &str,
+        approved: bool,
+        on_event: &mut dyn FnMut(StreamEvent),
+    ) -> anyhow::Result<OrchestratorResult> {
+        let proposal = match self.store.proposal(id) {
+            Ok(proposal) => proposal,
+            Err(error) if error.to_string().contains("提案不存在") => {
+                return Err(anyhow::anyhow!(RemoteProposalError::NotFound));
+            }
+            Err(error) => return Err(error),
+        };
+        if proposal.status != crate::discussion::ProposalStatus::Pending {
+            return Err(anyhow::anyhow!(RemoteProposalError::NotPending));
+        }
+        let target = self.store.proposal_target(id)?;
+        if proposal.content_hash != content_hash || target.content_hash != content_hash {
+            return Err(anyhow::anyhow!(RemoteProposalError::ContentConflict));
+        }
+
+        let mut scope = ExecutionScope::new();
+        let result = self
+            .resolve_proposal_record(proposal, approved, &mut |event| {
+                scope.record(&event);
+                on_event(event);
+            })
+            .await;
+        let lane_id = result
+            .as_ref()
+            .ok()
+            .and_then(|result| result.lane_id.clone());
+        scope.finish(&self.store, lane_id, None);
+        result
+    }
+
     async fn resolve_pending_proposal_inner(
         &mut self,
         approved: bool,
         on_event: &mut dyn FnMut(StreamEvent),
     ) -> anyhow::Result<OrchestratorResult> {
         let proposal = self.pending_proposal()?.context("没有等待确认的提案")?;
+        self.resolve_proposal_record(proposal, approved, on_event)
+            .await
+    }
+
+    async fn resolve_proposal_record(
+        &mut self,
+        proposal: ProposalRecord,
+        approved: bool,
+        on_event: &mut dyn FnMut(StreamEvent),
+    ) -> anyhow::Result<OrchestratorResult> {
         if proposal
             .expires_at
             .is_some_and(|expires| expires <= chrono::Utc::now())

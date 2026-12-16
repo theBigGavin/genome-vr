@@ -187,3 +187,21 @@ Session 不返回完整消息或工具参数；工作单不返回完整输入；
 - 服务运行中执行命令会自动重启加载；未运行时只保存配置，不擅自启动服务；
 - 删除 App、删除节点配置或关闭 frpc 都不是服务端撤销；本地凭据删除也不能替代吊销；
 - 这是节点本地的设备授权，不是多用户身份系统，也不提供跨机撤销广播。
+
+
+## 12. 提案读取与内容绑定裁决
+
+`GET /v1/proposals` 是受保护的读取接口，返回当前待确认提案的 ID、目标、执行内容、动作、版本、内容哈希和时间。读取不要求 `command_submission`，但确认与拒绝需要该开关显式开启。
+
+```http
+POST /v1/proposals/{id}
+Authorization: Bearer <设备 token>
+X-Genome-Protocol: 1
+Content-Type: application/json
+
+{"approved":true,"content_hash":"sha256:当前提案返回的完整哈希"}
+```
+
+裁决只调用原提案确认与执行主干。内容或版本变化返回 409 `proposal_conflict`；不存在返回 404 `proposal_not_found`；已处理或不再等待确认返回 409 `proposal_not_pending`。不得根据按钮已点击就宣称执行成功。
+
+确认后，原远程命令从 `waiting_confirmation` 进入 `running`，后台完成写回 `succeeded`／`failed`；拒绝写回 `rejected`，过期写回 `expired`。后台完成事件携带原提案 ID，终态不得被重复覆盖。该接口不提供跨 Session 隔离，也不把提案确认等同于工具自动审批。

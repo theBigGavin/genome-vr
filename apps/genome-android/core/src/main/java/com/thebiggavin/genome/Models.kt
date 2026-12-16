@@ -55,6 +55,29 @@ data class ApprovalPage(val items: List<NodeApproval>)
 data class NodeApprovalDecision(val id: String, val approved: Boolean)
 
 @Serializable
+data class NodeProposal(
+    val id: String,
+    val action: String,
+    val objective: String,
+    @SerialName("execution_input") val executionInput: String,
+    val version: ULong,
+    @SerialName("content_hash") val contentHash: String,
+    @SerialName("created_at") val createdAt: String,
+    @SerialName("expires_at") val expiresAt: String? = null,
+)
+
+@Serializable
+data class ProposalPage(val items: List<NodeProposal>)
+
+@Serializable
+data class NodeProposalDecision(
+    val id: String,
+    val approved: Boolean,
+    val status: String,
+    @SerialName("lane_id") val laneID: String? = null,
+)
+
+@Serializable
 data class NodeCommand(
     val id: String,
     val status: String,

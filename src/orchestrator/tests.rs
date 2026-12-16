@@ -2680,3 +2680,58 @@ async fn named_role_providers_cover_main_planning_worker_and_verifier() -> anyho
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn remote_proposal_binds_current_hash_and_never_repeats_decision() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = WorkStore::open(&directory.path().join("work.db"))?;
+    let provider = FallibleProvider {
+        replies: VecDeque::from([
+            Ok(text_message(
+                r#"{"action":"new","objective":"远程拒绝测试"}"#,
+            )),
+            Ok(text_message(
+                r#"{"action":"new","objective":"远程确认测试"}"#,
+            )),
+            Ok(text_message("远程确认执行完成")),
+        ]),
+    };
+    let mut orchestrator = Orchestrator::new(provider, store);
+
+    orchestrator.handle("创建拒绝提案").await?;
+    let pending = orchestrator.pending_proposal()?.expect("待确认提案");
+    let target = orchestrator.store.proposal_target(&pending.id)?;
+    let wrong = orchestrator
+        .resolve_remote_proposal(&pending.id, "sha256:wrong", true, &mut |_| {})
+        .await
+        .unwrap_err();
+    assert!(
+        wrong.downcast_ref::<RemoteProposalError>() == Some(&RemoteProposalError::ContentConflict)
+    );
+    let rejected = orchestrator
+        .resolve_remote_proposal(&pending.id, &target.content_hash, false, &mut |_| {})
+        .await?;
+    assert!(rejected.answer.contains("已取消"));
+    let repeated = orchestrator
+        .resolve_remote_proposal(&pending.id, &target.content_hash, false, &mut |_| {})
+        .await
+        .unwrap_err();
+    assert!(
+        repeated.downcast_ref::<RemoteProposalError>() == Some(&RemoteProposalError::NotPending)
+    );
+
+    orchestrator.handle("创建确认提案").await?;
+    let pending = orchestrator.pending_proposal()?.expect("第二个待确认提案");
+    let target = orchestrator.store.proposal_target(&pending.id)?;
+    let accepted = orchestrator
+        .resolve_remote_proposal(&pending.id, &target.content_hash, true, &mut |_| {})
+        .await?;
+    assert_eq!(accepted.answer, "远程确认执行完成");
+    assert!(orchestrator.pending_proposal()?.is_none());
+    let missing = orchestrator
+        .resolve_remote_proposal("missing", "sha256:any", true, &mut |_| {})
+        .await
+        .unwrap_err();
+    assert!(missing.downcast_ref::<RemoteProposalError>() == Some(&RemoteProposalError::NotFound));
+    Ok(())
+}

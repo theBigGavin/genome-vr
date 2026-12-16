@@ -124,7 +124,7 @@ fun MainScreen(model: AppViewModel) {
         },
     ) { insets ->
         LazyColumn(
-            modifier = Modifier.fillMaxSize().padding(insets),
+            modifier = Modifier.fillMaxSize().padding(insets).testTag("main-content"),
             contentPadding = androidx.compose.foundation.layout.PaddingValues(DesignTokens.screenPadding),
             verticalArrangement = Arrangement.spacedBy(DesignTokens.sectionSpacing),
         ) {
@@ -164,20 +164,25 @@ fun MainScreen(model: AppViewModel) {
                     }
                 }
             } else {
-                item { StatusSection(state) }
+                item { ActionRequiredSection(state, model) }
                 item { LanesSection(state, model) }
+                item { StatusSection(state) }
             }
         }
     }
     if (state.showingSettings) NodeSettingsDialog(model)
     if (state.showingCommand) CommandDialog(model)
     if (state.showingApprovals) ApprovalsDialog(model)
+    if (state.showingProposals) ProposalsDialog(model)
     if (state.artifactLane != null) ArtifactsDialog(model)
 }
 
 @Composable
 private fun ConnectionHeader(state: AppUiState) {
-    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.semantics(mergeDescendants = true) {}) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier.semantics(mergeDescendants = true) {}.testTag("connection-header"),
+    ) {
         Box(
             modifier = Modifier
                 .size(DesignTokens.connectionIcon)
@@ -229,8 +234,30 @@ private fun ErrorCard(message: String, retry: () -> Unit) {
 }
 
 @Composable
+private fun ActionRequiredSection(state: AppUiState, model: AppViewModel) {
+    val status = state.status ?: return
+    if (status.pendingProposals + status.pendingApprovalCount <= 0) return
+    Column(verticalArrangement = Arrangement.spacedBy(DesignTokens.smallSpacing)) {
+        Text("待我处理", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+        if (status.pendingProposals > 0) {
+            TextButton(
+                onClick = model::showProposals,
+                modifier = Modifier.fillMaxWidth().background(DesignTokens.warningSoft(), RoundedCornerShape(DesignTokens.rowRadius)).testTag("show-proposals-button"),
+            ) { Text("${status.pendingProposals} 个执行计划等待确认") }
+        }
+        if (status.pendingApprovalCount > 0) {
+            TextButton(
+                onClick = model::showApprovals,
+                modifier = Modifier.fillMaxWidth().background(DesignTokens.warningSoft(), RoundedCornerShape(DesignTokens.rowRadius)).testTag("action-approvals-button"),
+            ) { Text("${status.pendingApprovalCount} 个工具操作等待批准") }
+        }
+    }
+}
+
+@Composable
 private fun StatusSection(state: AppUiState) {
     Card(
+        modifier = Modifier.testTag("node-status"),
         shape = RoundedCornerShape(DesignTokens.cardRadius),
         colors = CardDefaults.cardColors(containerColor = DesignTokens.surface()),
     ) {
@@ -238,16 +265,13 @@ private fun StatusSection(state: AppUiState) {
             modifier = Modifier.padding(DesignTokens.screenPadding),
             verticalArrangement = Arrangement.spacedBy(DesignTokens.mediumSpacing),
         ) {
-            Text("节点概览", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+            Text("节点信息", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
             state.status?.let { status ->
-                Row(horizontalArrangement = Arrangement.spacedBy(DesignTokens.smallSpacing)) {
-                    Metric("Lane", status.lanes, Icons.Default.List, Modifier.weight(1f))
-                    Metric("后台执行", status.backgroundActive, Icons.Default.PlayArrow, Modifier.weight(1f))
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(DesignTokens.smallSpacing)) {
-                    Metric("待确认", status.pendingProposals, Icons.Default.CheckCircle, Modifier.weight(1f))
-                    Metric("待审批", status.pendingApprovalCount, Icons.Default.Warning, Modifier.weight(1f))
-                }
+                Text(
+                    "${status.lanes} 个任务 · ${status.backgroundActive} 个执行中",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = DesignTokens.text(),
+                )
                 Text(
                     "${status.version} · ${status.model}",
                     style = MaterialTheme.typography.bodySmall,
@@ -291,7 +315,7 @@ private fun Metric(title: String, value: Int, icon: ImageVector, modifier: Modif
 @Composable
 private fun LanesSection(state: AppUiState, model: AppViewModel) {
     Column(verticalArrangement = Arrangement.spacedBy(DesignTokens.smallSpacing)) {
-        Text("任务 Lane", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+        Text("任务", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
         if (state.lanes.isEmpty() && state.status != null && !state.isLoading) {
             Column(
                 modifier = Modifier.fillMaxWidth().height(180.dp),
@@ -337,7 +361,7 @@ private fun LaneRow(
     ) {
         Column(modifier = Modifier.padding(DesignTokens.rowSpacing), verticalArrangement = Arrangement.spacedBy(DesignTokens.smallSpacing)) {
             Row(modifier = Modifier.fillMaxWidth()) {
-                Text(lane.latestWorkStatus ?: "active", style = MaterialTheme.typography.labelMedium, color = statusColor)
+                Text(LanePresentation.statusText(lane.latestWorkStatus), style = MaterialTheme.typography.labelMedium, color = statusColor)
                 Spacer(Modifier.weight(1f))
                 Text(
                     LanePresentation.timestamp(lane.updatedAt),

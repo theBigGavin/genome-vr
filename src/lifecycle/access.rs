@@ -62,6 +62,7 @@ pub async fn listen(
         .route("/v1/lanes", get(lanes))
         .route("/v1/lanes/{id}/work-items", get(work_items))
         .route("/v1/work-items/{id}/evidence", get(evidence))
+        .route("/v1/proposals", get(proposals))
         .route("/v1/logs/summary", get(log_summary))
         .route_layer(from_fn_with_state(state.clone(), authorize))
         .layer(DefaultBodyLimit::max(1024))
@@ -77,6 +78,7 @@ pub async fn listen(
         .route("/v1/commands/{id}", get(command_status))
         .route("/v1/approvals", get(pending_approvals))
         .route("/v1/approvals/{id}", post(resolve_approval))
+        .route("/v1/proposals/{id}", post(resolve_proposal))
         .route("/v1/artifacts/{id}", get(download_artifact))
         .route_layer(from_fn_with_state(state.clone(), authorize))
         .layer(DefaultBodyLimit::max(16 * 1024))
@@ -108,10 +110,11 @@ async fn version(State(state): State<AccessState>) -> Json<serde_json::Value> {
         "lanes",
         "work_items",
         "evidence",
+        "proposal_list",
         "log_metadata",
     ];
     if state.config.command_submission {
-        capabilities.extend(["command_submit", "command_status"]);
+        capabilities.extend(["command_submit", "command_status", "proposal_decision"]);
     }
     if state.config.remote_approval {
         capabilities.extend(["approval_list", "approval_decision"]);
@@ -333,6 +336,9 @@ async fn command_request(
             (StatusCode::CONFLICT, "approval_conflict")
         }
         "approval_unavailable" => (StatusCode::SERVICE_UNAVAILABLE, "approval_unavailable"),
+        "proposal_not_found" => (StatusCode::NOT_FOUND, "proposal_not_found"),
+        "proposal_not_pending" => (StatusCode::CONFLICT, "proposal_not_pending"),
+        "proposal_conflict" => (StatusCode::CONFLICT, "proposal_conflict"),
         "artifact_not_found" => (StatusCode::NOT_FOUND, "artifact_not_found"),
         "artifact_forbidden" => (StatusCode::FORBIDDEN, "artifact_forbidden"),
         "artifact_too_large" => (StatusCode::PAYLOAD_TOO_LARGE, "artifact_too_large"),
@@ -365,6 +371,30 @@ async fn resolve_approval(
     let response = command_request(
         &state,
         DaemonRequest::RemoteApprove {
+            id,
+            approved: body.approved,
+            content_hash: body.content_hash,
+        },
+    )
+    .await?;
+    Ok(Json(response.data))
+}
+
+async fn proposals(
+    State(state): State<AccessState>,
+) -> Result<Json<serde_json::Value>, AccessError> {
+    read(state, DaemonRequest::Proposals).await
+}
+
+async fn resolve_proposal(
+    State(state): State<AccessState>,
+    Path(id): Path<String>,
+    Json(body): Json<ResolveApprovalBody>,
+) -> Result<Json<serde_json::Value>, AccessError> {
+    ensure_command_submission(&state)?;
+    let response = command_request(
+        &state,
+        DaemonRequest::ResolveProposal {
             id,
             approved: body.approved,
             content_hash: body.content_hash,

@@ -21,6 +21,18 @@ enum LanePresentation {
         }
     }
 
+    static func statusText(_ status: String?) -> String {
+        switch status?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "succeeded", "success", "passed", "completed": "已完成"
+        case "failed", "failure", "error": "失败"
+        case "needs_intervention": "需要处理"
+        case "blocked": "等待前置任务"
+        case "ready", "pending": "待执行"
+        case "running": "执行中"
+        default: "进行中"
+        }
+    }
+
     static func timestamp(_ raw: String, timeZone: TimeZone = .current) -> String {
         let iso = ISO8601DateFormatter()
         iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]

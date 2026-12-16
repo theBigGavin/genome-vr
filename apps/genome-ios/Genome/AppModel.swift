@@ -25,6 +25,11 @@ final class AppModel {
     var artifactMessage: String?
     var artifactResults: [String: String] = [:]
     var downloadingArtifacts: Set<String> = []
+    var showingProposals = false
+    var proposals: [NodeProposal] = []
+    var isLoadingProposals = false
+    var proposalMessage: String?
+    var resolvingProposalID: String?
 
     private let profileStore: ProfileStore
     private let keychain: KeychainStore
@@ -127,6 +132,9 @@ final class AppModel {
                 commandDrafts.clear(nodeID: draft.nodeID)
                 commandDraft = nil
             }
+            if command.status == "waiting_confirmation" {
+                nodes.refresh()
+            }
         } catch {
             guard profile.id == self.profile?.id else { return }
             commandMessage = error.localizedDescription
@@ -200,6 +208,11 @@ final class AppModel {
             artifactMessage = nil
             downloadingArtifacts = []
             isLoadingArtifacts = false
+            showingProposals = false
+            proposals = []
+            proposalMessage = nil
+            isLoadingProposals = false
+            resolvingProposalID = nil
             Task { await connect() }
         } catch {
             connectionError = "无法保存节点选择：\(error.localizedDescription)"

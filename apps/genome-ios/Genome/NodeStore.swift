@@ -87,6 +87,17 @@ final class NodeStore {
         return try await client.resolveApproval(id: id, approved: approved, contentHash: contentHash)
     }
 
+    func proposals() async throws -> [NodeProposal] {
+        try await client.proposals()
+    }
+
+    func resolveProposal(id: String, approved: Bool, contentHash: String) async throws -> NodeProposalDecision {
+        guard commandSubmission else {
+            throw AppError.invalidProfile("节点未开启远程任务提交，不能裁决提案")
+        }
+        return try await client.resolveProposal(id: id, approved: approved, contentHash: contentHash)
+    }
+
     func artifacts(laneID: String) async throws -> [EvidenceSummary] {
         guard artifactDownload else {
             throw AppError.invalidProfile("节点未开启产物下载")

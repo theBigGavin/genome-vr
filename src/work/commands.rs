@@ -141,6 +141,24 @@ impl WorkStore {
         transaction.commit()?;
         Ok(command)
     }
+
+    /// 提案确认、拒绝与后台完成共用同一原命令；终态不得被重复覆盖。
+    pub fn transition_remote_command_by_proposal(
+        &mut self,
+        proposal_id: &str,
+        status: &str,
+        message: &str,
+    ) -> anyhow::Result<usize> {
+        let transaction = self.transaction_with_immediate()?;
+        let changed = transaction.execute(
+            "UPDATE remote_commands
+             SET status = ?2, message = ?3, updated_at = ?4
+             WHERE proposal_id = ?1 AND status IN ('running', 'waiting_confirmation')",
+            params![proposal_id, status, message, Utc::now().to_rfc3339()],
+        )?;
+        transaction.commit()?;
+        Ok(changed)
+    }
 }
 
 #[cfg(test)]
@@ -179,13 +197,35 @@ mod tests {
             .unwrap();
         assert_eq!(finished.status, "waiting_confirmation");
         assert_eq!(finished.proposal_id.as_deref(), Some("proposal-1"));
+        assert_eq!(
+            store
+                .transition_remote_command_by_proposal("proposal-1", "running", "已确认并执行")
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            store
+                .transition_remote_command_by_proposal("proposal-1", "succeeded", "执行完成")
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            store
+                .transition_remote_command_by_proposal("proposal-1", "rejected", "不应覆盖终态")
+                .unwrap(),
+            0
+        );
 
         let restored = WorkStore::open(&directory.path().join("work.db"))
             .unwrap()
             .remote_command("command-1")
             .unwrap()
             .unwrap();
-        assert_eq!(restored, finished);
+        assert_eq!(restored.id, finished.id);
+        assert_eq!(restored.proposal_id, finished.proposal_id);
+        assert_eq!(restored.status, "succeeded");
+        assert_eq!(restored.message, "执行完成");
+        assert!(restored.updated_at >= finished.updated_at);
         assert!(store.remote_command("missing").unwrap().is_none());
     }
 

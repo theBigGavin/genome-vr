@@ -66,6 +66,28 @@ class ArtifactClientTest {
     }
 
     @Test
+    fun proposalDecisionPreservesCurrentContentHash() = runBlocking {
+        val server = MockWebServer()
+        server.enqueue(json("""{"items":[{"id":"proposal-1","action":"new_lane","objective":"真实任务","execution_input":"执行并验收","version":3,"content_hash":"sha256:current","created_at":"now","expires_at":null}]}"""))
+        server.enqueue(json("""{"id":"proposal-1","approved":true,"status":"running","lane_id":"lane-1"}"""))
+        server.start()
+        try {
+            val client = HttpNodeClient(server.url("/").toString(), "token", OkHttpClient(), OkHttpClient())
+            val proposal = client.proposals().single()
+            assertEquals(3UL, proposal.version)
+            val decision = client.resolveProposal(proposal.id, true, proposal.contentHash)
+            assertEquals("running", decision.status)
+            server.takeRequest()
+            val request = server.takeRequest()
+            val body = request.body.readUtf8()
+            assertTrue(body.contains("sha256:current"))
+            assertTrue(body.contains("\"approved\":true"))
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
     fun revokedCredentialHasActionableMessage() = runBlocking {
         val server = MockWebServer()
         server.enqueue(

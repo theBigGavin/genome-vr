@@ -29,9 +29,9 @@ genome report efficiency
 | 文件与命令审批 | 宿主审批器；服务使用 `approvals` / `approve` | 写入和命令默认需要明确批准 | 只能批准或拒绝具体请求，没有全局“关闭审批” |
 | 后台执行 | 安装并运行 `genomed`；确认提案后由服务接管 | 退出客户端不取消后台任务 | 停止服务会停止新执行；恢复仍按原 DAG 和确认进行 |
 | Evidence 与证据时效 | WorkStore 和宿主验收器 | 始终启用 | 不提供关闭开关；不能绕过当前工作单、真实结果或时序要求 |
-| loopback 节点网关 | `[gateway]` 的 `enabled`、`bind`、`auth_token`、`clients`、提交／审批／产物开关、大小上限与两类超时 | 默认关闭且只读 | 仅在 loopback 启用；owner 与设备 token 分离；`gateway revoke` 只吊销目标设备；三种能力分别显式开启，审批绑定原请求，产物绑定真实验收 Evidence 与哈希 |
-| iOS 多节点客户端 | `apps/genome-ios/`；节点配置在 App 内，凭据在 Keychain，草稿本地持久化 | 多节点、定向提交、远程审批与授权产物下载 | iPhone 真机、长期后台和功耗仍待验收；模拟器证据不外推 |
-| Android 多节点客户端 | `apps/genome-android/`；凭据由 Android Keystore 加密，草稿按节点保存 | 多节点、定向提交、远程审批与授权产物下载；JVM 核心测试覆盖协议和本地哈希 | 不把模拟器或 iOS 结果移植为 Android 真机证据 |
+| loopback 节点网关 | `[gateway]` 的 `enabled`、`bind`、`auth_token`、`clients`、提交／审批／产物开关、大小上限与两类超时 | 默认关闭且只读 | 仅在 loopback 启用；owner 与设备 token 分离；提案确认绑定当前哈希并推进原命令；`gateway revoke` 只吊销目标设备；审批与产物保持独立边界 |
+| iOS 多节点客户端 | `apps/genome-ios/`；节点配置在 App 内，凭据在 Keychain，草稿本地持久化 | 任务导向首页、定向提交、提案确认、远程审批与授权产物下载 | iPhone 真机、长期后台和功耗仍待验收；模拟器证据不外推 |
+| Android 多节点客户端 | `apps/genome-android/`；凭据由 Android Keystore 加密，草稿按节点保存 | 任务导向首页、定向提交、提案确认、远程审批与授权产物下载；核心测试覆盖协议和本地哈希 | 不把模拟器或 iOS 结果移植为 Android 真机证据 |
 | 双端设计 token | `apps/design-tokens.json` 与双端 `DesignTokens` | 颜色、间距、圆角和组件尺寸同源 | 字体使用原生动态层级；一致不等于强迫导航控件相同 |
 | 代理 | `proxy.mode`、`proxy.url`、`proxy.no_proxy` | 默认跟随系统代理 | 可设为 `off` 或显式 `url`，并配置排除规则 |
 

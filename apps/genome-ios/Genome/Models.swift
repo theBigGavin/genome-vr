@@ -56,6 +56,28 @@ struct NodeApprovalDecision: Decodable, Equatable, Sendable {
     let approved: Bool
 }
 
+struct NodeProposal: Decodable, Equatable, Identifiable, Sendable {
+    let id: String
+    let action: String
+    let objective: String
+    let executionInput: String
+    let version: UInt64
+    let contentHash: String
+    let createdAt: String
+    let expiresAt: String?
+}
+
+struct ProposalPage: Decodable, Sendable {
+    let items: [NodeProposal]
+}
+
+struct NodeProposalDecision: Decodable, Equatable, Sendable {
+    let id: String
+    let approved: Bool
+    let status: String
+    let laneId: String?
+}
+
 struct ApprovalPage: Decodable, Sendable {
     let items: [NodeApproval]
 }

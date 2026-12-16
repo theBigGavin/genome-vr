@@ -1,5 +1,6 @@
 package com.thebiggavin.genome
 
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
@@ -8,6 +9,7 @@ import androidx.compose.ui.test.printToLog
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextClearance
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.semantics.SemanticsProperties
@@ -89,6 +91,23 @@ class NodeFlowTest {
         val secondDuplicate = kotlinx.coroutines.runBlocking { client.submitCommand(commandID, objective) }
         assertTrue(firstDuplicate.proposalID != null)
         org.junit.Assert.assertEquals(firstDuplicate.proposalID, secondDuplicate.proposalID)
+        val proposal = kotlinx.coroutines.runBlocking { client.proposals().single() }
+        val stale = kotlinx.coroutines.runBlocking {
+            runCatching { client.resolveProposal(proposal.id, true, "sha256:wrong") }.exceptionOrNull()
+        }
+        assertNotNull(stale)
+        compose.waitUntil(30_000) {
+            compose.onAllNodesWithTag("show-proposals-button").fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithTag("show-proposals-button").performClick()
+        compose.waitUntil(10_000) {
+            compose.onAllNodesWithTag("approve-proposal-${proposal.id}").fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithTag("approve-proposal-${proposal.id}").performClick()
+        compose.waitUntil(30_000) {
+            compose.onAllNodesWithText("running", substring = true).fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithTag("close-proposals").performClick()
 
         println("GENOME_TEST_APPROVAL_READY")
         var pending: NodeApproval? = null
@@ -151,6 +170,11 @@ class NodeFlowTest {
         assertTrue(saved.isFile)
         org.junit.Assert.assertEquals("approved by real tool flow\n", saved.readText())
         compose.onNodeWithTag("close-artifacts").performClick()
+        compose.waitUntil(30_000) {
+            kotlinx.coroutines.runBlocking {
+                runCatching { client.commandStatus(commandID).status == "succeeded" }.getOrDefault(false)
+            }
+        }
 
         compose.onNodeWithTag("node-switcher").performClick()
         compose.onNodeWithTag("select-node-mini1").performClick()
@@ -188,9 +212,14 @@ class NodeFlowTest {
         compose.waitUntil(90_000) {
             compose.onAllNodesWithText(name, substring = false).fetchSemanticsNodes().isNotEmpty() &&
                 compose.onAllNodesWithText("已同步", substring = true)
-                    .fetchSemanticsNodes().isNotEmpty() &&
-                (model == null || compose.onAllNodesWithText(model, substring = true)
-                    .fetchSemanticsNodes().isNotEmpty())
+                    .fetchSemanticsNodes().isNotEmpty()
+        }
+        if (model != null) {
+            compose.onNodeWithTag("main-content").performScrollToNode(hasTestTag("node-status"))
+            compose.waitUntil(30_000) {
+                compose.onAllNodesWithText(model, substring = true).fetchSemanticsNodes().isNotEmpty()
+            }
+            compose.onNodeWithTag("main-content").performScrollToNode(hasTestTag("connection-header"))
         }
     }
 

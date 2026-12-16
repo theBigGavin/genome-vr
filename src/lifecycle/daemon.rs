@@ -594,6 +594,58 @@ async fn handle_connection(
             }
             DaemonRequest::CommandStatus { id } => remote_command_status(&state, &id).await?,
             DaemonRequest::Artifact { id } => download_artifact(&state, &id).await?,
+            DaemonRequest::Proposals => {
+                let state = state.lock().await;
+                proposals_response(&state)?
+            }
+            DaemonRequest::ResolveProposal {
+                id,
+                approved,
+                content_hash,
+            } => {
+                let mut state = state.lock().await;
+                match state
+                    .orchestrator
+                    .resolve_remote_proposal(&id, &content_hash, approved, &mut |_| {})
+                    .await
+                {
+                    Ok(result) => {
+                        let background = state.orchestrator.background_activity().is_some();
+                        let status = if !approved {
+                            "rejected"
+                        } else if result.answer.contains("已过期") {
+                            "expired"
+                        } else if background {
+                            "running"
+                        } else {
+                            "succeeded"
+                        };
+                        state
+                            .orchestrator
+                            .store_mut()
+                            .transition_remote_command_by_proposal(&id, status, &result.answer)?;
+                        DaemonResponse {
+                            ok: true,
+                            message: result.answer.clone(),
+                            data: serde_json::json!({
+                                "id": id,
+                                "approved": approved,
+                                "status": status,
+                                "lane_id": result.lane_id,
+                            }),
+                        }
+                    }
+                    Err(error) => {
+                        let code = match error.downcast_ref::<crate::orchestrator::RemoteProposalError>() {
+                            Some(crate::orchestrator::RemoteProposalError::NotFound) => "proposal_not_found",
+                            Some(crate::orchestrator::RemoteProposalError::NotPending) => "proposal_not_pending",
+                            Some(crate::orchestrator::RemoteProposalError::ContentConflict) => "proposal_conflict",
+                            None => return Err(error),
+                        };
+                        remote_command_error(code, error.to_string())
+                    }
+                }
+            }
             DaemonRequest::Prompt { text } => prompt(&state, &text).await?,
             DaemonRequest::Stop => {
                 stop_after_response = true;
@@ -817,6 +869,33 @@ fn session_history(session: &Session) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n\n")
+}
+
+fn proposals_response(state: &DaemonState) -> anyhow::Result<DaemonResponse> {
+    let proposals = state.orchestrator.store().pending_proposals()?;
+    let mut items = Vec::with_capacity(proposals.len());
+    for proposal in proposals {
+        let target = state.orchestrator.store().proposal_target(&proposal.id)?;
+        let action = match proposal.action {
+            ProposalAction::NewLane => "new_lane",
+            ProposalAction::ContinueLane => "continue_lane",
+        };
+        items.push(serde_json::json!({
+            "id": proposal.id,
+            "action": action,
+            "objective": target.objective,
+            "execution_input": target.execution_input,
+            "version": target.version,
+            "content_hash": target.content_hash,
+            "created_at": proposal.created_at.to_rfc3339(),
+            "expires_at": proposal.expires_at.map(|value| value.to_rfc3339()),
+        }));
+    }
+    Ok(DaemonResponse {
+        ok: true,
+        message: format!("{} 个待确认提案", items.len()),
+        data: serde_json::json!({"items": items}),
+    })
 }
 
 fn artifact_error(code: &str, message: impl Into<String>) -> DaemonResponse {
@@ -1076,22 +1155,27 @@ async fn run_prompt(
 fn handle_background(state: &mut DaemonState, event: BackgroundEvent) -> anyhow::Result<()> {
     let BackgroundEvent::Finished(BackgroundResult {
         session_path,
+        proposal_id,
         result,
     }) = event
     else {
         return Ok(());
     };
-    let message = match result {
-        Ok(result) => result.answer,
+    let (message, status) = match result {
+        Ok(result) => (result.answer, "succeeded"),
         Err(error) => {
             tracing::warn!(
                 session_path = %session_path.display(),
                 error = %error,
                 "后台任务执行失败"
             );
-            format!("后台任务失败：{error}")
+            (format!("后台任务失败：{error}"), "failed")
         }
     };
+    state
+        .orchestrator
+        .store_mut()
+        .transition_remote_command_by_proposal(&proposal_id, status, &message)?;
     if session_path.as_path() == state.orchestrator.store().path() {
         let checkpoint = state.session.messages().len();
         state

@@ -322,7 +322,7 @@ xcodebuild -project apps/genome-ios/Genome.xcodeproj \
 
 节点命令测试包括 `work::commands::` 和 `cargo test --locked --test lifecycle_e2e command_submission_ -- --test-threads=1`。覆盖默认关闭、原子登记、相同 ID 不重复调用模型、目标冲突 409、状态查询、原提案返回、服务中断后失败且不重放。新增并发时序测试应使用 `tokio::sync::Barrier` 等确定性同步，不用短睡眠碰运气。
 
-远程审批核心测试为 `lifecycle::tests::remote_approval_binds_content_and_never_repeats_a_decision`，HTTP 默认拒绝为 `remote_approval_is_disabled_by_default`。真实双节点用例沿用 `testSecondRealNodeAndSwitchBack`／`registersSecondRealNodeAndSwitchesBothWays`：测试编排只确认原提案，受控模型随后请求真实 `write_file`，双端先验证错误哈希被拒绝，再批准并验证重复裁决失败。任务规划包含 `outputs = ["remote-approval.txt"]` 和结构化 `artifact` 验收，宿主根据实际文件生成 `acceptance_success` 后，双端从 Lane 展开产物页、下载并复核内容；Android 另外读取应用私有文件确认字节，iOS 模拟器以界面保存回执配合核心保存测试验收。测试不手工插入成功 Evidence，也不证明外部模型质量。
+远程审批核心测试为 `lifecycle::tests::remote_approval_binds_content_and_never_repeats_a_decision`，提案核心测试为 `remote_proposal_binds_current_hash_and_never_repeats_decision`。真实双节点用例沿用 `testSecondRealNodeAndSwitchBack`／`registersSecondRealNodeAndSwitchesBothWays`：测试编排不再用电脑端 `chat 确认`，而是先以错误提案哈希验证拒绝，再由手机确认当前提案；受控模型随后请求真实 `write_file`，双端先验证错误工具哈希被拒绝，再批准并验证重复裁决失败。任务规划包含 `outputs = ["remote-approval.txt"]` 和结构化 `artifact` 验收，宿主根据实际文件生成 `acceptance_success` 后，双端从 Lane 展开产物页、下载并复核内容。最终必须查询原命令为 `succeeded`，不能只验证提案按钮消失。测试不手工插入成功 Evidence，也不证明外部模型质量。
 
 设备凭据测试为 `cargo test --locked gateway_access:: --lib` 和 `lifecycle::access::tests::`：覆盖签发、哈希落盘、列表不泄露、单设备吊销、重新签发、owner 轮换、非法 ID，以及“目标设备失效而 owner 和其他设备不受影响”。双端核心测试覆盖 401 的吊销提示。mini1 实机验收应使用独立探测设备完成“签发成功 → 吊销后 401”，同时确认 owner 与正式设备仍可用；不得为了测试吊销用户正在使用的正式设备。
 

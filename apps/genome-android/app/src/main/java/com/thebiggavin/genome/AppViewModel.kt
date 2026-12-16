@@ -42,6 +42,11 @@ data class AppUiState(
     val artifactMessage: String? = null,
     val artifactResults: Map<String, String> = emptyMap(),
     val downloadingArtifacts: Set<String> = emptySet(),
+    val showingProposals: Boolean = false,
+    val proposals: List<NodeProposal> = emptyList(),
+    val isLoadingProposals: Boolean = false,
+    val proposalMessage: String? = null,
+    val resolvingProposalID: String? = null,
 )
 
 class AppViewModel(
@@ -131,6 +136,7 @@ class AppViewModel(
                     commandDrafts.clear(draft.nodeID)
                     state = state.copy(commandDraft = null)
                 }
+                if (command.status == "waiting_confirmation") refresh()
             } catch (error: Throwable) {
                 if (state.profile?.id == draft.nodeID) {
                     state = state.copy(commandMessage = error.message)
@@ -264,6 +270,54 @@ class AppViewModel(
         }
     }
 
+    fun showProposals() {
+        state = state.copy(showingProposals = true)
+        refreshProposals()
+    }
+
+    fun dismissProposals() { state = state.copy(showingProposals = false) }
+
+    fun refreshProposals() {
+        val profile = state.profile ?: return
+        val currentClient = client ?: return
+        state = state.copy(isLoadingProposals = true)
+        viewModelScope.launch {
+            try {
+                val records = currentClient.proposals()
+                if (state.profile?.id == profile.id) {
+                    state = state.copy(proposals = records, proposalMessage = null)
+                }
+            } catch (error: Throwable) {
+                if (state.profile?.id == profile.id) state = state.copy(proposalMessage = error.message)
+            } finally {
+                if (state.profile?.id == profile.id) state = state.copy(isLoadingProposals = false)
+            }
+        }
+    }
+
+    fun resolveProposal(proposal: NodeProposal, approved: Boolean) {
+        val profile = state.profile ?: return
+        val currentClient = client ?: return
+        if (!state.commandSubmission || state.resolvingProposalID != null) return
+        state = state.copy(resolvingProposalID = proposal.id, proposalMessage = null)
+        viewModelScope.launch {
+            try {
+                val decision = currentClient.resolveProposal(proposal.id, approved, proposal.contentHash)
+                if (state.profile?.id == profile.id) {
+                    state = state.copy(
+                        proposals = state.proposals.filterNot { it.id == proposal.id },
+                        proposalMessage = if (approved) "已确认，任务状态：${decision.status}" else "已拒绝该提案",
+                    )
+                    refresh()
+                }
+            } catch (error: Throwable) {
+                if (state.profile?.id == profile.id) state = state.copy(proposalMessage = error.message)
+            } finally {
+                if (state.profile?.id == profile.id) state = state.copy(resolvingProposalID = null)
+            }
+        }
+    }
+
     fun selectNode(id: String) {
         if (id == state.profile?.id) return
         try {
@@ -287,6 +341,11 @@ class AppViewModel(
                 artifactMessage = null,
                 downloadingArtifacts = emptySet(),
                 isLoadingArtifacts = false,
+                showingProposals = false,
+                proposals = emptyList(),
+                proposalMessage = null,
+                isLoadingProposals = false,
+                resolvingProposalID = null,
             )
             connect()
         } catch (error: Throwable) {

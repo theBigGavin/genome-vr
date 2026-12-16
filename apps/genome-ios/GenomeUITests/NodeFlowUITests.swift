@@ -98,6 +98,21 @@ final class NodeFlowUITests: XCTestCase {
         let secondDuplicate = try await submitDirect(id: commandID, objective: objective, token: token)
         XCTAssertNotNil(firstDuplicate)
         XCTAssertEqual(firstDuplicate, secondDuplicate)
+        let proposal = try await currentProposal(token: token)
+        let stale = try await decideProposalDirect(
+            id: proposal.id, approved: true, contentHash: "sha256:wrong", token: token
+        )
+        XCTAssertEqual(stale, 409)
+        let showProposals = app.buttons["show-proposals-button"]
+        XCTAssertTrue(showProposals.waitForExistence(timeout: 30))
+        showProposals.tap()
+        let approveProposal = app.buttons["approve-proposal-\(proposal.id)"]
+        XCTAssertTrue(approveProposal.waitForExistence(timeout: 10))
+        approveProposal.tap()
+        let proposalMessage = app.staticTexts["proposal-message"]
+        XCTAssertTrue(proposalMessage.waitForExistence(timeout: 30))
+        XCTAssertTrue(proposalMessage.label.contains("running"))
+        app.buttons["close-proposals"].tap()
 
         print("GENOME_TEST_APPROVAL_READY")
         let pending = try await waitForApproval(token: token)
@@ -137,6 +152,14 @@ final class NodeFlowUITests: XCTestCase {
             .firstMatch
         XCTAssertTrue(downloaded.waitForExistence(timeout: 30), "真实产物未通过下载和本地哈希复核")
         app.buttons["close-artifacts"].tap()
+        var finalStatus = ""
+        for _ in 0..<30 {
+            let command = try await getJSON(path: "/v1/commands/\(commandID)", token: token)
+            finalStatus = command["status"] as? String ?? ""
+            if finalStatus == "succeeded" { break }
+            Thread.sleep(forTimeInterval: 1)
+        }
+        XCTAssertEqual(finalStatus, "succeeded", "原命令未从提案确认推进到最终成功")
 
         app.buttons["node-switcher"].tap()
         app.buttons["select-node-mini1"].tap()
@@ -195,7 +218,15 @@ final class NodeFlowUITests: XCTestCase {
                 }
             }
         }
-        try waitForSync(app)
+        do {
+            try waitForSync(app)
+        } catch let error as UnexpectedUIState {
+            guard error.message.contains("凭据") else { throw error }
+            // Keychain 可跨卸载保留；必须用当前设备凭据显式恢复，而不是假装卸载已清理。
+            app.buttons["settings-button"].tap()
+            configureSettings(app)
+            try waitForSync(app)
+        }
         return app
     }
 
@@ -333,6 +364,30 @@ final class NodeFlowUITests: XCTestCase {
         let (data, response) = try await URLSession(configuration: .ephemeral).data(for: request)
         XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
         return try JSONSerialization.jsonObject(with: data) as? [String: Any] ?? [:]
+    }
+
+    private func currentProposal(token: String) async throws -> (id: String, contentHash: String) {
+        let body = try await getJSON(path: "/v1/proposals", token: token)
+        guard let proposal = (body["items"] as? [[String: Any]])?.first,
+              let id = proposal["id"] as? String,
+              let hash = proposal["content_hash"] as? String else {
+            throw UnexpectedUIState(message: "没有真实的待确认提案")
+        }
+        return (id, hash)
+    }
+
+    private func decideProposalDirect(id: String, approved: Bool, contentHash: String, token: String) async throws -> Int {
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:28081/v1/proposals/\(id)")!)
+        request.httpMethod = "POST"
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue("1", forHTTPHeaderField: "X-Genome-Protocol")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: [
+            "approved": approved,
+            "content_hash": contentHash,
+        ])
+        let (_, response) = try await URLSession(configuration: .ephemeral).data(for: request)
+        return (response as? HTTPURLResponse)?.statusCode ?? 0
     }
 
     private func waitForApproval(token: String) async throws -> (id: String, contentHash: String) {

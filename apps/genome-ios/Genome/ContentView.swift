@@ -38,8 +38,9 @@ struct ContentView: View {
                         .accessibilityIdentifier("configure-node-button")
                         .frame(maxWidth: .infinity)
                     } else {
-                        statusSection
+                        actionRequiredSection
                         lanesSection
+                        statusSection
                     }
                 }
                 .padding(DesignTokens.screenPadding)
@@ -122,6 +123,12 @@ struct ContentView: View {
             )) {
                 ApprovalsView(model: model)
             }
+            .sheet(isPresented: Binding(
+                get: { model.showingProposals },
+                set: { model.showingProposals = $0 }
+            )) {
+                ProposalsView(model: model)
+            }
             .sheet(item: Binding(
                 get: { model.artifactLane },
                 set: { if $0 == nil { model.dismissArtifacts() } }
@@ -176,18 +183,56 @@ struct ContentView: View {
         return model.nodes.status == nil ? DesignTokens.textSecondary : DesignTokens.success
     }
 
+    @ViewBuilder
+    private var actionRequiredSection: some View {
+        if let status = model.nodes.status, status.pendingProposals + status.pendingApprovalCount > 0 {
+            VStack(alignment: .leading, spacing: DesignTokens.smallSpacing) {
+                Text("待我处理")
+                    .font(.title3.weight(.semibold))
+                    .foregroundStyle(DesignTokens.text)
+                if status.pendingProposals > 0 {
+                    Button {
+                        model.showProposals()
+                    } label: {
+                        HStack {
+                            Image(systemName: "doc.text.magnifyingglass")
+                            Text("\(status.pendingProposals) 个执行计划等待确认")
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                        }
+                        .padding(DesignTokens.rowSpacing)
+                        .background(DesignTokens.warningSoft, in: RoundedRectangle(cornerRadius: DesignTokens.rowRadius))
+                    }
+                    .accessibilityIdentifier("show-proposals-button")
+                }
+                if status.pendingApprovalCount > 0 {
+                    Button {
+                        model.showApprovals()
+                    } label: {
+                        HStack {
+                            Image(systemName: "hand.raised")
+                            Text("\(status.pendingApprovalCount) 个工具操作等待批准")
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                        }
+                        .padding(DesignTokens.rowSpacing)
+                        .background(DesignTokens.warningSoft, in: RoundedRectangle(cornerRadius: DesignTokens.rowRadius))
+                    }
+                    .accessibilityIdentifier("action-approvals-button")
+                }
+            }
+        }
+    }
+
     private var statusSection: some View {
-        VStack(alignment: .leading, spacing: DesignTokens.mediumSpacing) {
-            Text("节点概览")
-                .font(.title3.weight(.semibold))
+        VStack(alignment: .leading, spacing: DesignTokens.smallSpacing) {
+            Text("节点信息")
+                .font(.headline)
                 .foregroundStyle(DesignTokens.text)
             if let status = model.nodes.status {
-                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: DesignTokens.smallSpacing) {
-                    MetricView(title: "Lane", value: status.lanes, icon: "point.split.diamondpath")
-                    MetricView(title: "后台执行", value: status.backgroundActive, icon: "bolt.horizontal.circle")
-                    MetricView(title: "待确认", value: status.pendingProposals, icon: "checkmark.circle.badge.questionmark")
-                    MetricView(title: "待审批", value: status.pendingApprovalCount, icon: "hand.raised.circle")
-                }
+                Text("\(status.lanes) 个任务 · \(status.backgroundActive) 个执行中")
+                    .font(.callout)
+                    .foregroundStyle(DesignTokens.text)
                 Text("\(status.version) · \(status.model)")
                     .font(.footnote)
                     .foregroundStyle(DesignTokens.textSecondary)
@@ -198,8 +243,6 @@ struct ContentView: View {
                     Text("正在读取真实节点状态")
                         .foregroundStyle(DesignTokens.textSecondary)
                 }
-                .frame(maxWidth: .infinity, alignment: .center)
-                .padding(DesignTokens.screenPadding)
             }
             if let lastUpdated = model.nodes.lastUpdated {
                 Text("更新于 \(lastUpdated.formatted(date: .omitted, time: .standard))")
@@ -208,12 +251,13 @@ struct ContentView: View {
             }
         }
         .padding(DesignTokens.screenPadding)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .background(DesignTokens.surface, in: RoundedRectangle(cornerRadius: DesignTokens.cardRadius))
     }
 
     private var lanesSection: some View {
         VStack(alignment: .leading, spacing: DesignTokens.smallSpacing) {
-            Text("任务 Lane")
+            Text("任务")
                 .font(.title3.weight(.semibold))
                 .foregroundStyle(DesignTokens.text)
             if model.nodes.lanes.isEmpty && model.nodes.phase == .ready {
@@ -285,7 +329,7 @@ private struct LaneRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: DesignTokens.smallSpacing) {
             HStack {
-                Text(lane.latestWorkStatus ?? "active")
+                Text(LanePresentation.statusText(lane.latestWorkStatus))
                     .font(.caption.weight(.medium))
                     .foregroundStyle(statusColor)
                 Spacer()
