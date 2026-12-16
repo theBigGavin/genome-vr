@@ -376,3 +376,53 @@ fn mobile_clients_share_design_tokens_and_android_core_ci() {
         );
     }
 }
+
+#[test]
+fn ios_real_node_ui_acceptance_is_wired_and_fails_loudly() {
+    let project = fs::read_to_string("apps/genome-ios/Genome.xcodeproj/project.pbxproj")
+        .expect("缺少 iOS Xcode 工程");
+    for expected in [
+        "NodeFlowUITests.swift in Sources",
+        "com.apple.product-type.bundle.ui-testing",
+        "com.thebiggavin.genome.uitests",
+        "TEST_TARGET_NAME = Genome",
+    ] {
+        assert!(
+            project.contains(expected),
+            "iOS UI 测试目标缺少：{expected}"
+        );
+    }
+
+    let test = fs::read_to_string("apps/genome-ios/GenomeUITests/NodeFlowUITests.swift")
+        .expect("缺少 iOS 真实节点 UI 验收");
+    for expected in [
+        "GENOME_TEST_GATEWAY",
+        "GENOME_TEST_FRPC_SECRET",
+        "GENOME_TEST_FRPS_TOKEN",
+        "save-node-button",
+        "STCP · 只读 · 已同步",
+        "app.launchEnvironment[name]",
+        "MissingEnvironmentVariable",
+    ] {
+        assert!(test.contains(expected), "iOS 真实节点验收缺少：{expected}");
+    }
+    assert!(
+        !test.contains("XCTSkip"),
+        "真实节点验收不得跳过缺少凭据的失败"
+    );
+
+    let content =
+        fs::read_to_string("apps/genome-ios/Genome/ContentView.swift").expect("缺少 iOS 主界面");
+    assert!(content.contains("if case .failed(let message) = model.nodes.phase"));
+    assert!(content.contains("displayedConnectionError"));
+    assert!(content.contains("connection-error"));
+
+    let settings = fs::read_to_string("apps/genome-ios/Genome/NodeSettingsView.swift")
+        .expect("缺少 iOS 节点设置界面");
+    assert!(settings.contains("#if DEBUG"));
+    assert!(settings.contains("environment[\"GENOME_TEST_GATEWAY\"]"));
+
+    let development = fs::read_to_string("docs/development.md").expect("缺少开发指南");
+    assert!(development.contains("defaultOptions.environmentVariableEntries"));
+    assert!(development.contains("GenomeUITests/NodeFlowUITests.swift"));
+}

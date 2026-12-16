@@ -303,6 +303,17 @@ Go visitor 在 `apps/genome-ios/frp-mobile/` 运行 `go test -tags noweb ./...`�
 
 CI 的 `quality` 增加 Go visitor 测试，`ios-core` 在 macOS 上运行 Swift 核心测试。真实模拟器／真机预览仍需要匹配 Xcode 的 CoreSimulator 和已安装 runtime。
 
+`apps/genome-ios/GenomeUITests/NodeFlowUITests.swift` 是真实节点 UI 验收，工程中对应 `GenomeUITests` target。测试实际填写节点、frps 和 STCP visitor，点击保存，并等待真实同步或把界面错误作为失败输出。独立凭据通过 `app.launchEnvironment` 传给 DEBUG 构建，由 `NodeSettingsView` 中编译期隔离的测试接缝预填；Release 不包含该行为。运行前通过本机 `.xctestplan` 的 `defaultOptions.environmentVariableEntries` 注入 `GENOME_TEST_GATEWAY`、`GENOME_TEST_FRPC_SECRET` 和 `GENOME_TEST_FRPS_TOKEN`；测试计划和含绝对路径的用户 scheme 均留在忽略目录，不入库、不打印秘密。缺少变量必须失败，不得跳过。
+
+```bash
+xcodebuild -project apps/genome-ios/Genome.xcodeproj \
+  -scheme GenomeAcceptance \
+  -destination 'platform=iOS Simulator,id=<任务自有模拟器 UDID>' \
+  test
+```
+
+普通字段按实际旧值清空。安全字段在本机 iOS 27 模拟器上的逐字输入、剪贴板与快捷键均出现过间歇失败，因此可重复回归使用 DEBUG 预填，不把该路径作为键盘输入证据，也不把掩码字符数当作 token 内容。测试结束后还要观察真实界面；`TEST SUCCEEDED`、进程启动回执和截图文件存在本身都不是节点连接证据。主界面必须同时呈现 `NodeStore.phase.failed` 的错误，不能把请求失败隐藏成空闲状态。
+
 ## 18. Android 与双端设计验证
 
 Android 工程位于 `apps/genome-android/`，使用 Kotlin、Compose、OkHttp 和 GoMobile AAR。`:core` 是不依赖 Android 设备或 AAR 的 JVM 模块，运行 `./gradlew :core:test --no-daemon` 即可验证真实 HTTP、模型、分页、游标和配置校验。完整 APK 通过共享 `native-build.sh` 构建，使用 JDK 21、SDK 35 和 Build Tools 35.0.1。

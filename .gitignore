@@ -11,6 +11,7 @@ experience/calculator/Cargo.lock
 *.backup
 .ios-build/
 /apps/genome-ios/Vendor/
+/apps/genome-ios/Genome.xcodeproj/xcuserdata/
 /apps/genome-android/.gradle/
 /apps/genome-android/.android-build/
 /apps/genome-android/.kotlin/

@@ -8,7 +8,7 @@ struct ContentView: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: DesignTokens.sectionSpacing) {
                     connectionHeader
-                    if let connectionError = model.connectionError {
+                    if let connectionError = displayedConnectionError {
                         ErrorCard(message: connectionError) {
                             Task { await model.connect() }
                         }
@@ -89,15 +89,21 @@ struct ContentView: View {
         .accessibilityElement(children: .combine)
     }
 
+    private var displayedConnectionError: String? {
+        if let connectionError = model.connectionError { return connectionError }
+        if case .failed(let message) = model.nodes.phase { return message }
+        return nil
+    }
+
     private var connectionSubtitle: String {
         if model.isConnecting || model.nodes.isLoading { return "正在通过 STCP 读取节点" }
-        if model.connectionError != nil { return "连接需要处理" }
+        if displayedConnectionError != nil { return "连接需要处理" }
         if model.nodes.status != nil { return "STCP · 只读 · 已同步" }
         return "仅读取，不提交任务"
     }
 
     private var statusColor: Color {
-        if model.connectionError != nil { return DesignTokens.warning }
+        if displayedConnectionError != nil { return DesignTokens.warning }
         return model.nodes.status == nil ? DesignTokens.textSecondary : DesignTokens.success
     }
 
@@ -247,6 +253,7 @@ private struct ErrorCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: DesignTokens.mediumSpacing) {
             Label(message, systemImage: "exclamationmark.triangle")
+                .accessibilityIdentifier("connection-error")
                 .font(.callout)
                 .foregroundStyle(DesignTokens.text)
                 .fixedSize(horizontal: false, vertical: true)

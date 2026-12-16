@@ -10,6 +10,12 @@ struct NodeSettingsView: View {
     init(model: AppModel) {
         self.model = model
         _draft = State(initialValue: model.profile ?? .initial)
+        #if DEBUG
+        let environment = ProcessInfo.processInfo.environment
+        _gatewayToken = State(initialValue: environment["GENOME_TEST_GATEWAY"] ?? "")
+        _frpSecret = State(initialValue: environment["GENOME_TEST_FRPC_SECRET"] ?? "")
+        _frpsToken = State(initialValue: environment["GENOME_TEST_FRPS_TOKEN"] ?? "")
+        #endif
     }
 
     var body: some View {
