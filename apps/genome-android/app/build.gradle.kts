@@ -14,8 +14,8 @@ android {
         applicationId = "com.thebiggavin.genome"
         minSdk = 26
         targetSdk = 35
-        versionCode = 6
-        versionName = "0.11.5"
+        versionCode = 7
+        versionName = "0.12.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 

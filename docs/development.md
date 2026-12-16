@@ -316,6 +316,8 @@ xcodebuild -project apps/genome-ios/Genome.xcodeproj \
 
 生命周期验收可用 `-only-testing:GenomeUITests/NodeFlowUITests/testForegroundBackgroundRefresh` 单独运行；它通过 `XCUIDevice.home` 实际进入后台，再激活并比较刷新前后的更新时间。frpc 重启验收先重启 mini1 的 `ai.genome.frpc` 用户服务，再单独运行 `testRefreshSavedRealNode`；它验证重新启动 App 后的连接和刷新，不应写成 App 驻留期间的无缝恢复。没有真实 iPhone 时，不得把这两个模拟器结果扩展成真机、锁屏或功耗结论。
 
+多节点核心测试分别位于 iOS `Tests/CoreTests.swift` 与 Android `:core` 的 `NodeRegistryTest.kt`，覆盖迁移、多节点持久化、显式选择及 `serverName`／visitor 端口冲突。真实双节点 UI 验收分别为 iOS `testSecondRealNodeAndSwitchBack` 和 Android `registersSecondRealNodeAndSwitchesBothWays`：第二节点必须是独立隔离的真实 genomed 与 frpc 代理，核对其 `local-test-model` 后切回 mini1。第二节点秘密使用独立测试参数或 `GENOME_TEST_LOCAL_*` 注入，不写入源码。该验收证明多节点只读，不提供远程执行证据。
+
 ## 18. Android 与双端设计验证
 
 Android 工程位于 `apps/genome-android/`，使用 Kotlin、Compose、OkHttp 和 GoMobile AAR。`:core` 是不依赖 Android 设备或 AAR 的 JVM 模块，运行 `./gradlew :core:test --no-daemon` 即可验证真实 HTTP、模型、分页、游标和配置校验。完整 APK 通过共享 `native-build.sh` 构建，使用 JDK 21、SDK 35 和 Build Tools 35.0.1。

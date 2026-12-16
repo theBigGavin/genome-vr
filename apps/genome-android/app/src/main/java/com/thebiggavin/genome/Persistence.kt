@@ -14,12 +14,21 @@ import javax.crypto.spec.GCMParameterSpec
 class ProfileStore(context: Context) {
     private val preferences = context.getSharedPreferences("genome.node", Context.MODE_PRIVATE)
 
-    fun load(): NodeProfile? = preferences.getString("profile", null)?.let {
-        GenomeJson.decodeFromString(NodeProfile.serializer(), it)
+    fun load(): NodeRegistry {
+        preferences.getString("registry", null)?.let {
+            return GenomeJson.decodeFromString(NodeRegistry.serializer(), it)
+        }
+        preferences.getString("profile", null)?.let {
+            val profile = GenomeJson.decodeFromString(NodeProfile.serializer(), it)
+            return NodeRegistry(listOf(profile), profile.id)
+        }
+        return NodeRegistry()
     }
 
-    fun save(profile: NodeProfile) {
-        preferences.edit().putString("profile", GenomeJson.encodeToString(NodeProfile.serializer(), profile)).apply()
+    fun save(registry: NodeRegistry) {
+        preferences.edit()
+            .putString("registry", GenomeJson.encodeToString(NodeRegistry.serializer(), registry))
+            .apply()
     }
 }
 

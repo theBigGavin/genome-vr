@@ -58,6 +58,31 @@ data class NodeProfile(
 }
 
 @Serializable
+data class NodeRegistry(
+    val profiles: List<NodeProfile> = emptyList(),
+    @SerialName("selected_node_id") val selectedNodeID: String? = null,
+) {
+    val selectedProfile: NodeProfile?
+        get() = profiles.firstOrNull { it.id == selectedNodeID }
+
+    fun upsert(profile: NodeProfile): NodeRegistry {
+        require(profiles.none { it.id != profile.id && it.serverName == profile.serverName }) {
+            "serverName 已被其他节点使用"
+        }
+        require(profiles.none { it.id != profile.id && it.visitorPort == profile.visitorPort }) {
+            "visitor 端口已被其他节点使用"
+        }
+        val updated = profiles.toMutableList()
+        val index = updated.indexOfFirst { it.id == profile.id }
+        if (index >= 0) updated[index] = profile else updated += profile
+        return NodeRegistry(updated, profile.id)
+    }
+
+    fun select(id: String): NodeRegistry =
+        if (profiles.any { it.id == id }) copy(selectedNodeID = id) else this
+}
+
+@Serializable
 data class NodeErrorResponse(val error: Detail) {
     @Serializable
     data class Detail(val code: String, val message: String)

@@ -20,7 +20,7 @@ struct ContentView: View {
                             description: Text("先配置 mini1 和独立凭据，再建立只读连接。")
                         )
                         Button("配置 mini1") {
-                            model.showingSettings = true
+                            model.showAddNode()
                         }
                         .buttonStyle(.borderedProminent)
                         .accessibilityIdentifier("configure-node-button")
@@ -36,6 +36,27 @@ struct ContentView: View {
             .navigationTitle("Genome")
             .toolbar {
                 ToolbarItemGroup(placement: .topBarTrailing) {
+                    Menu {
+                        ForEach(model.profiles, id: \.id) { profile in
+                            Button {
+                                model.selectNode(profile.id)
+                            } label: {
+                                if profile.id == model.profile?.id {
+                                    Label(profile.name, systemImage: "checkmark")
+                                } else {
+                                    Text(profile.name)
+                                }
+                            }
+                            .accessibilityIdentifier("select-node-\(profile.id)")
+                        }
+                        Divider()
+                        Button("添加节点") { model.showAddNode() }
+                            .accessibilityIdentifier("add-node-button")
+                    } label: {
+                        Image(systemName: "server.rack")
+                    }
+                    .accessibilityLabel("节点列表")
+                    .accessibilityIdentifier("node-switcher")
                     Button {
                         Task { await model.connect() }
                     } label: {
@@ -45,7 +66,7 @@ struct ContentView: View {
                     .accessibilityIdentifier("refresh-button")
                     .disabled(model.isConnecting || model.profile == nil)
                     Button {
-                        model.showingSettings = true
+                        model.showSettings()
                     } label: {
                         Image(systemName: "slider.horizontal.3")
                     }

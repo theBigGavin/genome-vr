@@ -1,13 +1,13 @@
 # Genome iOS
 
-这是 Genome 的原生 SwiftUI 只读客户端。当前目标是单节点 mini1：通过 App 内嵌 frpc STCP visitor 连接节点 loopback 网关，展示真实节点状态和 Lane 摘要。
+这是 Genome 的原生 SwiftUI 只读客户端。可注册多个 Genome 节点并显式选择当前节点，通过 App 内嵌 frpc STCP visitor 连接其 loopback 网关，展示真实节点状态和 Lane 摘要。同一时间只激活一个 visitor，切换节点会清除旧状态并取消过期请求。
 
 ## 源码结构
 
 - `Models.swift`：节点配置、状态、Lane、Session 事件和分页模型；
 - `NodeClient.swift`：只读 HTTP 客户端、Bearer／协议头和防重复分页；
 - `NodeStore.swift`：加载、刷新、取消和过期响应隔离；
-- `Persistence.swift`：UserDefaults 节点配置与 Keychain 独立凭据；
+- `Persistence.swift`：UserDefaults 多节点注册表、旧单节点配置读取迁移与 Keychain 独立凭据；
 - `FrpVisitor.swift`：frpc 生命周期接缝；
 - `AppModel.swift`：配置、连接和保存流程；
 - `ContentView.swift` / `NodeSettingsView.swift`：原生节点概览、任务和设置界面；

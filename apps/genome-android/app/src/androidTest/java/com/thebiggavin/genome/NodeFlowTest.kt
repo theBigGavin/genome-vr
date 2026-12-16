@@ -33,6 +33,49 @@ class NodeFlowTest {
 
     @Test
     fun configuresRealNodeAndReadsStatus() {
+        configureMini1IfNeeded()
+        waitForNode("mini1", null)
+    }
+
+    @Test
+    fun registersSecondRealNodeAndSwitchesBothWays() {
+        configureMini1IfNeeded()
+        waitForNode("mini1", null)
+        val args = InstrumentationRegistry.getArguments()
+        val localGateway = args.getString("localGateway")
+        val localSecret = args.getString("localFrpSecret")
+        val localServer = args.getString("localServerName")
+        assertNotNull(localGateway)
+        assertNotNull(localSecret)
+        assertNotNull(localServer)
+
+        compose.onNodeWithTag("node-switcher").performClick()
+        compose.onNodeWithTag("add-node-button").performClick()
+        fill("node-name-field", "local-test")
+        fill("node-id-field", "local-test")
+        fill("frps-host-field", "121.9.219.163")
+        fill("frps-port-field", "50193")
+        fill("server-name-field", localServer!!)
+        fill("visitor-port-field", "28081")
+        fill("gateway-token-field", localGateway!!)
+        fill("frp-secret-field", localSecret!!)
+        compose.onNodeWithTag("frps-token-field").performScrollTo()
+        fill("frps-token-field", args.getString("frpsToken")!!)
+        compose.onNodeWithTag("save-node-button").performClick()
+        waitForNode("local-test", "local-test-model")
+
+        compose.onNodeWithTag("node-switcher").performClick()
+        compose.onNodeWithTag("select-node-mini1").performClick()
+        waitForNode("mini1", "qwen3.8-flash-next-iq3_s")
+    }
+
+    private fun configureMini1IfNeeded() {
+        if (compose.onAllNodesWithTag("node-name-field").fetchSemanticsNodes().isEmpty()) {
+            compose.onNodeWithTag("settings-button").performClick()
+        }
+        compose.waitUntil(10_000) {
+            compose.onAllNodesWithTag("node-name-field").fetchSemanticsNodes().isNotEmpty()
+        }
         val args = InstrumentationRegistry.getArguments()
         val gateway = args.getString("gateway")
         val frpSecret = args.getString("frpSecret")
@@ -40,13 +83,6 @@ class NodeFlowTest {
         assertNotNull(gateway)
         assertNotNull(frpSecret)
         assertNotNull(frpsToken)
-
-        if (compose.onAllNodesWithTag("node-name-field").fetchSemanticsNodes().isEmpty()) {
-            compose.onNodeWithTag("settings-button").performClick()
-        }
-        compose.waitUntil(10_000) {
-            compose.onAllNodesWithTag("node-name-field").fetchSemanticsNodes().isNotEmpty()
-        }
         fill("node-name-field", "mini1")
         fill("node-id-field", "mini1")
         fill("frps-host-field", "121.9.219.163")
@@ -58,9 +94,15 @@ class NodeFlowTest {
         compose.onNodeWithTag("frps-token-field").performScrollTo()
         fill("frps-token-field", frpsToken!!)
         compose.onNodeWithTag("save-node-button").performClick()
+    }
+
+    private fun waitForNode(name: String, model: String?) {
         compose.waitUntil(90_000) {
-            compose.onAllNodesWithText("STCP · 只读 · 已同步", substring = true)
-                .fetchSemanticsNodes().isNotEmpty()
+            compose.onAllNodesWithText(name, substring = false).fetchSemanticsNodes().isNotEmpty() &&
+                compose.onAllNodesWithText("STCP · 只读 · 已同步", substring = true)
+                    .fetchSemanticsNodes().isNotEmpty() &&
+                (model == null || compose.onAllNodesWithText(model, substring = true)
+                    .fetchSemanticsNodes().isNotEmpty())
         }
     }
 

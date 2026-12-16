@@ -14,6 +14,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 
 data class AppUiState(
+    val profiles: List<NodeProfile> = emptyList(),
     val profile: NodeProfile? = null,
     val status: NodeStatus? = null,
     val lanes: List<LaneSummary> = emptyList(),
@@ -21,6 +22,7 @@ data class AppUiState(
     val isLoading: Boolean = false,
     val connectionError: String? = null,
     val showingSettings: Boolean = false,
+    val editingProfile: NodeProfile? = null,
     val lastUpdated: Long? = null,
     val expandedLanes: Set<String> = emptySet(),
 )
@@ -41,16 +43,41 @@ class AppViewModel(
         if (didLoad) return
         didLoad = true
         try {
-            val profile = profileStore.load()
-            state = state.copy(profile = profile, showingSettings = profile == null)
-            if (profile == null) showSettings() else connect()
+            val registry = profileStore.load()
+            state = state.copy(
+                profiles = registry.profiles,
+                profile = registry.selectedProfile,
+                showingSettings = registry.profiles.isEmpty(),
+            )
+            if (registry.selectedProfile == null) showAddNode() else connect()
         } catch (error: Throwable) {
             state = state.copy(connectionError = "无法读取节点配置：${error.message}")
         }
     }
 
-    fun showSettings() { state = state.copy(showingSettings = true) }
+    fun showSettings() {
+        state = state.copy(showingSettings = true, editingProfile = state.profile)
+    }
+
+    fun showAddNode() {
+        state = state.copy(showingSettings = true, editingProfile = null)
+    }
+
     fun dismissSettings() { state = state.copy(showingSettings = false) }
+
+    fun selectNode(id: String) {
+        if (id == state.profile?.id) return
+        try {
+            val registry = NodeRegistry(state.profiles, state.profile?.id).select(id)
+            val selected = registry.selectedProfile ?: return
+            profileStore.save(registry)
+            state = state.copy(profile = selected, expandedLanes = emptySet())
+            connect()
+        } catch (error: Throwable) {
+            state = state.copy(connectionError = "无法保存节点选择：${error.message}")
+        }
+    }
+
     fun toggleLane(id: String) {
         state = state.copy(expandedLanes = state.expandedLanes.toMutableSet().apply {
             if (!add(id)) remove(id)
@@ -61,10 +88,18 @@ class AppViewModel(
         viewModelScope.launch {
             val current = ++generation
             val profile = state.profile ?: run {
-                state = state.copy(showingSettings = true)
+                showAddNode()
                 return@launch
             }
-            state = state.copy(isConnecting = true, connectionError = null)
+            client = null
+            state = state.copy(
+                status = null,
+                lanes = emptyList(),
+                lastUpdated = null,
+                isConnecting = true,
+                isLoading = false,
+                connectionError = null,
+            )
             try {
                 val token = credentials.get(CredentialStore.gatewayAccount(profile.id))
                 val secret = credentials.get(CredentialStore.frpAccount(profile.id))
@@ -130,8 +165,14 @@ class AppViewModel(
                 if (credentials.get(CredentialStore.gatewayAccount(draft.id)) == null ||
                     credentials.get(CredentialStore.frpAccount(draft.id)) == null
                 ) throw IOException("请配置网关 token 和 frp secretKey")
-                profileStore.save(draft)
-                state = state.copy(profile = draft, showingSettings = false)
+                val registry = NodeRegistry(state.profiles, state.profile?.id).upsert(draft)
+                profileStore.save(registry)
+                state = state.copy(
+                    profiles = registry.profiles,
+                    profile = draft,
+                    showingSettings = false,
+                    editingProfile = null,
+                )
                 connect()
             } catch (error: Throwable) {
                 state = state.copy(connectionError = error.message)

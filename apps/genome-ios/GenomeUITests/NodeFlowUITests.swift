@@ -50,6 +50,54 @@ final class NodeFlowUITests: XCTestCase {
     }
 
     @MainActor
+    func testSecondRealNodeAndSwitchBack() throws {
+        let app = try launchAndSyncSavedNode()
+        app.terminate()
+        app.launchEnvironment["GENOME_TEST_GATEWAY"] = try required("GENOME_TEST_LOCAL_GATEWAY")
+        app.launchEnvironment["GENOME_TEST_FRPC_SECRET"] = try required("GENOME_TEST_LOCAL_FRPC_SECRET")
+        app.launchEnvironment["GENOME_TEST_FRPS_TOKEN"] = try required("GENOME_TEST_FRPS_TOKEN")
+        app.launch()
+        try waitForSync(app)
+
+        app.buttons["node-switcher"].tap()
+        app.buttons["add-node-button"].tap()
+        XCTAssertTrue(app.textFields["node-name-field"].waitForExistence(timeout: 10))
+        replace(app.textFields["node-name-field"], with: "local-test")
+        replace(app.textFields["node-id-field"], with: "local-test")
+        replace(app.textFields["frps-host-field"], with: "121.9.219.163")
+        replace(app.textFields["frps-port-field"], with: "50193")
+        replace(app.textFields["server-name-field"], with: try required("GENOME_TEST_LOCAL_SERVER"))
+        replace(app.textFields["visitor-port-field"], with: "28081")
+        app.buttons["save-node-button"].tap()
+        try waitForNode(app, name: "local-test", model: "local-test-model")
+
+        app.buttons["node-switcher"].tap()
+        app.buttons["select-node-mini1"].tap()
+        try waitForNode(app, name: "mini1", model: "qwen3.8-flash-next-iq3_s")
+    }
+
+    @MainActor
+    private func waitForNode(_ app: XCUIApplication, name: String, model: String) throws {
+        try waitForSync(app)
+        for _ in 0..<60 {
+            let nameExists = app.descendants(matching: .any)
+                .matching(NSPredicate(format: "label CONTAINS %@", name))
+                .firstMatch.exists
+            let modelExists = app.staticTexts
+                .matching(NSPredicate(format: "label CONTAINS %@", model))
+                .firstMatch.exists
+            if nameExists && modelExists { return }
+            if app.staticTexts["connection-error"].exists {
+                throw UnexpectedUIState(
+                    message: "节点 \(name) 连接失败：\(app.staticTexts["connection-error"].label)"
+                )
+            }
+            Thread.sleep(forTimeInterval: 1)
+        }
+        throw UnexpectedUIState(message: "未看到节点 \(name) 的真实模型标识")
+    }
+
+    @MainActor
     private func launchWithCredentials() throws -> XCUIApplication {
         let app = XCUIApplication()
         for name in ["GENOME_TEST_GATEWAY", "GENOME_TEST_FRPC_SECRET", "GENOME_TEST_FRPS_TOKEN"] {

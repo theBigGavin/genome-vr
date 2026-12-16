@@ -87,6 +87,9 @@ struct CoreTests {
         try expect(store.phase == .ready, "NodeStore 没有进入 ready")
         try expect(store.lanes.count == 2, "NodeStore Lane 数量错误")
         try expect(store.status?.version == "0.9.0", "NodeStore 状态错误")
+        store.clear()
+        try expect(store.status == nil && store.lanes.isEmpty, "切换节点前必须清除旧节点数据")
+        try expect(store.phase == .idle && store.lastUpdated == nil, "清除后不得保留旧节点更新状态")
     }
 
     private static func testProfilePersistence() throws {
@@ -97,12 +100,47 @@ struct CoreTests {
         defer { defaults.removePersistentDomain(forName: suite) }
         let store = ProfileStore(defaults: defaults)
         let initial = try store.load()
-        try expect(initial == nil, "初始配置应为空")
-        var profile = NodeProfile.initial
-        profile.frpsHost = "frps.test"
-        try store.save(profile)
+        try expect(initial.profiles.isEmpty && initial.selectedProfile == nil, "初始注册表应为空")
+
+        var first = NodeProfile.initial
+        first.frpsHost = "frps.test"
+        var second = NodeProfile(
+            id: "office", name: "办公室", frpsHost: "frps.test", frpsPort: 7000,
+            serverName: "genome-office", visitorPort: 28081
+        )
+        var registry = NodeRegistry()
+        try registry.upsert(first)
+        try registry.upsert(second)
+        try expect(registry.selectedProfile == second, "新增后应选中第二个节点")
+        try expect(registry.select(first.id), "已注册节点应可选择")
+        try expect(!registry.select("missing"), "未知节点不得静默选中")
+        try store.save(registry)
         let restored = try store.load()
-        try expect(restored == profile, "节点配置保存后无法恢复")
+        try expect(restored.profiles == [first, second], "多节点配置保存后无法恢复")
+        try expect(restored.selectedProfile == first, "节点选择保存后无法恢复")
+
+        second.visitorPort = first.visitorPort
+        var portRejected = false
+        do { try registry.upsert(second) } catch { portRejected = true }
+        try expect(portRejected, "不同节点不得共用 visitor 端口")
+        second.visitorPort = 28081
+        second.serverName = first.serverName
+        var nameRejected = false
+        do { try registry.upsert(second) } catch { nameRejected = true }
+        try expect(nameRejected, "不同节点不得共用 serverName")
+
+        let legacySuite = "genome.tests.\(UUID().uuidString)"
+        guard let legacyDefaults = UserDefaults(suiteName: legacySuite) else {
+            throw TestFailure.failed("无法创建旧配置测试 UserDefaults")
+        }
+        defer { legacyDefaults.removePersistentDomain(forName: legacySuite) }
+        legacyDefaults.set(
+            try JSONEncoder().encode(first),
+            forKey: "genome.node.profile.v1"
+        )
+        let migrated = try ProfileStore(defaults: legacyDefaults).load()
+        try expect(migrated.profiles == [first], "旧单节点配置迁移失败")
+        try expect(migrated.selectedProfile == first, "旧配置迁移后未选中原节点")
     }
 
     private static func testLanePresentation() throws {

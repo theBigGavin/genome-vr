@@ -9,7 +9,7 @@ struct NodeSettingsView: View {
 
     init(model: AppModel) {
         self.model = model
-        _draft = State(initialValue: model.profile ?? .initial)
+        _draft = State(initialValue: model.editingProfile ?? .initial)
         #if DEBUG
         let environment = ProcessInfo.processInfo.environment
         _gatewayToken = State(initialValue: environment["GENOME_TEST_GATEWAY"] ?? "")

@@ -74,3 +74,4 @@ python3 scripts/run_evaluation.py \
 - [v0.11.0 双端移动客户端验证](evaluations/v0.11.0.md)：Android Compose、独立 JVM 核心、Android Keystore、双端设计 token、APK 与设备验收边界。
 - [v0.11.1 双端展示与真机连接验证](evaluations/v0.11.1.md)：状态语义、精简时间、长任务展开、双端构建和 Android 真机首屏证据。
 - [v0.11.5 Android 真机验收与启动图标](evaluations/v0.11.5.md)：launcher 图标、Android 时间解析、真实配置、Keystore、交互、锁屏、frpc 恢复和稳定 Release 运行器。
+- [v0.12.0 多节点只读管理验收](evaluations/v0.12.0.md)：双端注册表、旧配置迁移、冲突防护、ZTE 与 iOS 模拟器的真实双节点往返切换及发布结果。

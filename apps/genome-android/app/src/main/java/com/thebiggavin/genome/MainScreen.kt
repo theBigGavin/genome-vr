@@ -27,6 +27,8 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -37,6 +39,10 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -52,6 +58,7 @@ import java.util.Date
 @Composable
 fun MainScreen(model: AppViewModel) {
     val state = model.state
+    var nodeMenuExpanded by remember { mutableStateOf(false) }
     Scaffold(
         containerColor = DesignTokens.background(),
         topBar = {
@@ -59,6 +66,37 @@ fun MainScreen(model: AppViewModel) {
                 title = { Text("Genome", fontWeight = FontWeight.Bold) },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = DesignTokens.background()),
                 actions = {
+                    Box {
+                        IconButton(
+                            onClick = { nodeMenuExpanded = true },
+                            modifier = Modifier.testTag("node-switcher"),
+                        ) { Icon(Icons.Default.List, contentDescription = "节点列表") }
+                        DropdownMenu(
+                            expanded = nodeMenuExpanded,
+                            onDismissRequest = { nodeMenuExpanded = false },
+                        ) {
+                            state.profiles.forEach { profile ->
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(if (profile.id == state.profile?.id) "✓ ${profile.name}" else profile.name)
+                                    },
+                                    onClick = {
+                                        nodeMenuExpanded = false
+                                        model.selectNode(profile.id)
+                                    },
+                                    modifier = Modifier.testTag("select-node-${profile.id}"),
+                                )
+                            }
+                            DropdownMenuItem(
+                                text = { Text("添加节点") },
+                                onClick = {
+                                    nodeMenuExpanded = false
+                                    model.showAddNode()
+                                },
+                                modifier = Modifier.testTag("add-node-button"),
+                            )
+                        }
+                    }
                     IconButton(
                         onClick = model::refresh,
                         enabled = !state.isConnecting && state.profile != null,
@@ -87,7 +125,7 @@ fun MainScreen(model: AppViewModel) {
                     ) {
                         Text("还没有节点", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
                         Text("先配置 mini1 和独立凭据，再建立只读连接。", color = DesignTokens.textSecondary())
-                        Button(onClick = model::showSettings, modifier = Modifier.testTag("configure-node-button")) {
+                        Button(onClick = model::showAddNode, modifier = Modifier.testTag("configure-node-button")) {
                             Text("配置 mini1")
                         }
                     }

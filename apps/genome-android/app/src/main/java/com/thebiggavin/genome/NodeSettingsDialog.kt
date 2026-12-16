@@ -32,7 +32,7 @@ import androidx.compose.ui.window.DialogProperties
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun NodeSettingsDialog(model: AppViewModel) {
-    val initial = model.state.profile ?: NodeProfile.initial
+    val initial = model.state.editingProfile ?: NodeProfile.initial
     var id by remember { mutableStateOf(initial.id) }
     var name by remember { mutableStateOf(initial.name) }
     var frpsHost by remember { mutableStateOf(initial.frpsHost) }

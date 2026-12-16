@@ -71,6 +71,42 @@ struct NodeProfile: Codable, Equatable, Sendable {
     )
 }
 
+struct NodeRegistry: Codable, Equatable, Sendable {
+    var profiles: [NodeProfile] = []
+    private(set) var selectedNodeID: String?
+
+    var selectedProfile: NodeProfile? {
+        profiles.first { $0.id == selectedNodeID }
+    }
+
+    init(profiles: [NodeProfile] = [], selectedNodeID: String? = nil) {
+        self.profiles = profiles
+        self.selectedNodeID = selectedNodeID
+    }
+
+    mutating func upsert(_ profile: NodeProfile) throws {
+        if profiles.contains(where: { $0.id != profile.id && $0.serverName == profile.serverName }) {
+            throw AppError.invalidProfile("serverName 已被其他节点使用")
+        }
+        if profiles.contains(where: { $0.id != profile.id && $0.visitorPort == profile.visitorPort }) {
+            throw AppError.invalidProfile("visitor 端口已被其他节点使用")
+        }
+        if let index = profiles.firstIndex(where: { $0.id == profile.id }) {
+            profiles[index] = profile
+        } else {
+            profiles.append(profile)
+        }
+        selectedNodeID = profile.id
+    }
+
+    @discardableResult
+    mutating func select(_ id: String) -> Bool {
+        guard profiles.contains(where: { $0.id == id }) else { return false }
+        selectedNodeID = id
+        return true
+    }
+}
+
 enum LoadPhase: Equatable {
     case idle
     case loading

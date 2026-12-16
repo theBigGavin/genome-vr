@@ -1,6 +1,6 @@
 # Genome Android
 
-这是 Genome 的原生 Kotlin／Jetpack Compose 只读客户端，与 iOS 共用节点协议、信息架构和 `apps/design-tokens.json` 的设计语义。App 内嵌 GoMobile frpc STCP visitor，只监听手机 `127.0.0.1`，通过 frps 连接节点 loopback 网关。
+这是 Genome 的原生 Kotlin／Jetpack Compose 只读客户端，与 iOS 共用节点协议、信息架构和 `apps/design-tokens.json` 的设计语义。App 可注册多个节点并显式切换，内嵌 GoMobile frpc STCP visitor 只监听手机 `127.0.0.1`，通过 frps 连接当前节点的 loopback 网关。
 
 ## 结构
 
@@ -37,4 +37,4 @@ cd apps/genome-android
 
 App 只允许 `127.0.0.1`／`localhost` 的明文 HTTP，其他域名仍禁止明文。App 不提供派单、审批、写文件、完整日志或 Evidence payload 下载。
 
-`app/src/androidTest/.../NodeFlowTest.kt` 在指定真机上驱动真实配置、Keystore、frpc 和节点读取，并验证 Android 运行时的纳秒时间解析。运行时使用 instrumentation 参数 `gateway`、`frpSecret`、`frpsToken` 传入秘密，不得打印参数值；构建与执行均通过 `adb -s <序列号>` 显式限定设备。启动图标、Lane 交互、锁屏、切网、后台和功耗分别验收，不能由编译或宿主 STCP 结果推断。
+`app/src/androidTest/.../NodeFlowTest.kt` 在指定真机上驱动真实配置、Keystore、frpc 和节点读取，并验证 Android 运行时的纳秒时间解析。运行时使用 instrumentation 参数 `gateway`、`frpSecret`、`frpsToken` 传入秘密，不得打印参数值；构建与执行均通过 `adb -s <序列号>` 显式限定设备。双节点用例另需 `localGateway`、`localFrpSecret`、`localServerName`，验证本机隔离节点的独立模型标识和往返切换。启动图标、Lane 交互、锁屏、切网、后台和功耗分别验收，不能由编译或宿主 STCP 结果推断。

@@ -1,6 +1,6 @@
 # 应用场景：手机 App 内嵌 frpc 管理 Genome 设备集群
 
-> 状态：场景与架构设计，**尚未实现集群网络、App 或跨机执行**。当前 Genome 仍是单宿主系统，本文件不构成已实现能力声明。
+> 状态：双端原生 App、frps／STCP 组网和多节点只读注册／选择已实现，并有 ZTE 真机与 iOS 模拟器的双节点证据。**跨机执行、远程审批、产物下载和分布式调度尚未实现**；各节点仍独立持有自己的 WorkStore 与执行状态。
 
 ## 1. 用户故事
 
@@ -208,13 +208,13 @@ App 必须展示节点、Lane、工作单、请求类型、文件差异或脱敏
 
 ### 阶段 A：节点 loopback 只读网关
 
-**当前已实现**：单节点、无 frp 的只读节点状态／Session 事件／Lane／工作单／Evidence／日志元数据摘要，包含 Bearer 认证、版本协商、稳定分页、事件游标、限流、超时和资源上限，不提供远程写入。接口字段与验证方法见[loopback 只读节点接口](../access.md)。这不表示手机、frp 或集群网络已经实现。
+**当前已实现**：单节点、无 frp 的只读节点状态／Session 事件／Lane／工作单／Evidence／日志元数据摘要，包含 Bearer 认证、版本协商、稳定分页、事件游标、限流、超时和资源上限，不提供远程写入。接口字段与验证方法见[loopback 只读节点接口](../access.md)。这一阶段只规定节点接口，不包含远程写入能力。
 
-### 阶段 B：手机单节点 STCP 只读通道
+### 阶段 B：手机多节点 STCP 只读通道
 
-**部分已实现**：原生 SwiftUI 与 Android Compose 只读界面、真实 HTTP 客户端、Keychain／Android Keystore 凭据、GoMobile visitor 和停止／就绪等待已落地；双端共用 `apps/design-tokens.json`。iOS 已完成 Xcode 构建与静态链接，宿主 Go visitor 已通过临时 frps 和 mini1 的真实 STCP 读取。测试脚本 `scripts/test_stcp_local.py` 使用任务自有进程和合成 frp 凭据，并在结束后清理。
+**当前已实现**：原生 SwiftUI 与 Android Compose 只读界面、真实 HTTP 客户端、Keychain／Android Keystore 凭据、GoMobile visitor、多个节点注册及显式单选切换。双端共用 `apps/design-tokens.json` 和一致的 `NodeRegistry` 规则；`serverName` 与 visitor 端口冲突会拒绝，切换会取消旧请求并清除旧节点视图。同一时间只运行当前节点 visitor。ZTE 真机与 iOS 模拟器均已通过 mini1 加本机隔离节点的真实双节点读取和往返切换。
 
-**仍未完成**：双端各自的模拟器／真机 UI、锁屏、切网、frps 重启、端口冲突、后台行为和功耗验收。本机 CoreSimulator 与 Xcode 不匹配使 iOS 模拟器预览受阻；Android 设备结果单独记录。不把这些宿主结果冒充手机可用。仍不提供任务写入。
+**仍未完成**：iPhone 真机、双端长期后台与功耗，以及各自尚未覆盖的锁屏／切网场景。安全字段键盘输入、frps 重启和运行中隧道恢复分别按实际证据记录。阶段 B 不提供任务写入、审批、撤销或产物下载，也不以双节点只读结果代替阶段 C。
 
 ### 阶段 C：双节点远程执行闭环
 

@@ -61,9 +61,10 @@ fn overall_design_baseline_separates_current_target_and_deferred() {
 }
 
 #[test]
-fn app_cluster_scenario_is_explicitly_design_only() {
+fn app_cluster_scenario_separates_readonly_from_remote_execution() {
     let scenario = fs::read_to_string("docs/scenarios/app-cluster.md").expect("缺少 App 集群场景");
-    assert!(scenario.contains("尚未实现集群网络、App 或跨机执行"));
+    assert!(scenario.contains("跨机执行、远程审批、产物下载和分布式调度尚未实现"));
+    assert!(scenario.contains("NodeRegistry"));
     assert!(scenario.contains("双节点长期修复任务"));
     assert!(scenario.contains("远程审批"));
     assert!(scenario.contains("WorkStore"));
@@ -429,4 +430,62 @@ fn ios_real_node_ui_acceptance_is_wired_and_fails_loudly() {
     let development = fs::read_to_string("docs/development.md").expect("缺少开发指南");
     assert!(development.contains("defaultOptions.environmentVariableEntries"));
     assert!(development.contains("GenomeUITests/NodeFlowUITests.swift"));
+}
+
+#[test]
+fn multi_node_registry_is_consistent_and_prevents_cross_node_stale_state() {
+    let swift_models = fs::read_to_string("apps/genome-ios/Genome/Models.swift").unwrap();
+    let kotlin_models = fs::read_to_string(
+        "apps/genome-android/core/src/main/java/com/thebiggavin/genome/Models.kt",
+    )
+    .unwrap();
+    for (name, source) in [("iOS", swift_models), ("Android", kotlin_models)] {
+        for expected in [
+            "NodeRegistry",
+            "selectedNodeID",
+            "serverName",
+            "visitorPort",
+        ] {
+            assert!(
+                source.contains(expected),
+                "{name} 多节点注册表缺少 {expected}"
+            );
+        }
+    }
+    assert!(
+        Path::new(
+            "apps/genome-android/core/src/test/java/com/thebiggavin/genome/NodeRegistryTest.kt"
+        )
+        .is_file()
+    );
+
+    let swift_app = fs::read_to_string("apps/genome-ios/Genome/AppModel.swift").unwrap();
+    assert!(swift_app.contains("nodes.clear()"));
+    assert!(swift_app.contains("func selectNode"));
+    let kotlin_app = fs::read_to_string(
+        "apps/genome-android/app/src/main/java/com/thebiggavin/genome/AppViewModel.kt",
+    )
+    .unwrap();
+    assert!(kotlin_app.contains("fun selectNode"));
+    assert!(kotlin_app.contains("lanes = emptyList()"));
+
+    let swift_ui = fs::read_to_string("apps/genome-ios/Genome/ContentView.swift").unwrap();
+    assert!(swift_ui.contains("node-switcher"));
+    assert!(swift_ui.contains("add-node-button"));
+    let kotlin_ui = fs::read_to_string(
+        "apps/genome-android/app/src/main/java/com/thebiggavin/genome/MainScreen.kt",
+    )
+    .unwrap();
+    assert!(kotlin_ui.contains("node-switcher"));
+    assert!(kotlin_ui.contains("add-node-button"));
+
+    let ios_test =
+        fs::read_to_string("apps/genome-ios/GenomeUITests/NodeFlowUITests.swift").unwrap();
+    assert!(ios_test.contains("testSecondRealNodeAndSwitchBack"));
+    let android_test = fs::read_to_string(
+        "apps/genome-android/app/src/androidTest/java/com/thebiggavin/genome/NodeFlowTest.kt",
+    )
+    .unwrap();
+    assert!(android_test.contains("registersSecondRealNodeAndSwitchesBothWays"));
+    assert!(android_test.contains("select-node-mini1"));
 }

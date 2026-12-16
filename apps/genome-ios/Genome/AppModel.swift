@@ -4,8 +4,10 @@ import Foundation
 @Observable
 final class AppModel {
     let nodes: NodeStore
+    var profiles: [NodeProfile] = []
     var profile: NodeProfile?
     var showingSettings = false
+    var editingProfile: NodeProfile?
     var isConnecting = false
     var connectionError: String?
     var expandedLanes: Set<String> = []
@@ -31,14 +33,45 @@ final class AppModel {
         guard !didLoad else { return }
         didLoad = true
         do {
-            profile = try profileStore.load()
+            let registry = try profileStore.load()
+            profiles = registry.profiles
+            profile = registry.selectedProfile
         } catch {
             connectionError = "无法读取节点配置：\(error.localizedDescription)"
         }
         if profile == nil {
-            showingSettings = true
+            editingProfile = nil
+            showingSettings = profiles.isEmpty
         } else {
             Task { await connect() }
+        }
+    }
+
+    func showSettings() {
+        editingProfile = profile
+        showingSettings = true
+    }
+
+    func showAddNode() {
+        editingProfile = nil
+        showingSettings = true
+    }
+
+    func dismissSettings() {
+        showingSettings = false
+    }
+
+    func selectNode(_ id: String) {
+        guard let selected = profiles.first(where: { $0.id == id }), selected.id != profile?.id else { return }
+        do {
+            var registry = NodeRegistry(profiles: profiles, selectedNodeID: profile?.id)
+            guard registry.select(id) else { return }
+            try profileStore.save(registry)
+            profile = selected
+            expandedLanes = []
+            Task { await connect() }
+        } catch {
+            connectionError = "无法保存节点选择：\(error.localizedDescription)"
         }
     }
 
@@ -46,9 +79,10 @@ final class AppModel {
         connectionGeneration += 1
         let generation = connectionGeneration
         guard let profile else {
-            showingSettings = true
+            showAddNode()
             return
         }
+        nodes.clear()
         isConnecting = true
         connectionError = nil
         do {
@@ -90,8 +124,12 @@ final class AppModel {
                   try keychain.get(account: keychain.frpAccount(nodeID: draft.id)) != nil else {
                 throw AppError.missingCredentials
             }
-            try profileStore.save(draft)
+            var registry = NodeRegistry(profiles: profiles, selectedNodeID: profile?.id)
+            try registry.upsert(draft)
+            try profileStore.save(registry)
+            profiles = registry.profiles
             profile = draft
+            editingProfile = nil
             showingSettings = false
             await connect()
         } catch {
@@ -140,6 +178,7 @@ extension AppModel {
     static func preview() -> AppModel {
         let model = AppModel()
         model.profile = .initial
+        model.profiles = [.initial]
         model.didLoad = true
         model.nodes.useClient(PreviewNodeClient())
         return model

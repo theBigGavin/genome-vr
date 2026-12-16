@@ -20,6 +20,15 @@ final class NodeStore {
         phase == .loading
     }
 
+    func clear() {
+        refreshTask?.cancel()
+        generation += 1
+        status = nil
+        lanes = []
+        phase = .idle
+        lastUpdated = nil
+    }
+
     func useClient(_ client: any NodeClient) {
         refreshTask?.cancel()
         generation += 1

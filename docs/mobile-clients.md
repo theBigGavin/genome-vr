@@ -16,9 +16,13 @@ Genome iOS 与 Android 都是原生只读客户端：iOS 使用 SwiftUI，Androi
 
 一致的是信息层级、状态和视觉语义，不是强迫两个平台拥有相同的导航控件。iOS 使用 NavigationStack、Sheet 和 SF Symbols；Android 使用 Scaffold、全屏 Dialog、Material 3 和测试标签。
 
+## 多节点注册与切换
+
+双端使用语义一致的 `NodeRegistry` 保存节点列表和明确的 `selectedNodeID`。节点 ID 是更新键，不同节点不得共用 `serverName` 或 visitor 端口；未知节点 ID 不改变当前选择。旧单节点配置读取时迁移，凭据继续按节点 ID 隔离保存。节点菜单支持添加、选择和编辑；同一时间只激活选中节点的 visitor。切换会取消旧请求并清空旧状态、Lane 与更新时间，连接成功后只能显示当前节点的新响应。该能力不提供远程写入或跨机调度。
+
 ## 共同页面与状态
 
-1. 顶部为 Genome、刷新和节点设置；
+1. 顶部为 Genome、节点列表、刷新和当前节点设置；
 2. 连接头部显示节点名称、STCP 状态及成功／警告状态点；
 3. 节点概览包含 Lane、后台执行、待确认和待审批四个指标；
 4. Lane 卡片显示语义化状态、精简本地时间、目标和摘要；目标默认最多 3 行、摘要最多 2 行，点击卡片展开／收起；

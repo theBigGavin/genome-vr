@@ -3,19 +3,26 @@ import Security
 
 struct ProfileStore: @unchecked Sendable {
     private let defaults: UserDefaults
-    private let key = "genome.node.profile.v1"
+    private let registryKey = "genome.node.registry.v2"
+    private let legacyProfileKey = "genome.node.profile.v1"
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
     }
 
-    func load() throws -> NodeProfile? {
-        guard let data = defaults.data(forKey: key) else { return nil }
-        return try JSONDecoder().decode(NodeProfile.self, from: data)
+    func load() throws -> NodeRegistry {
+        if let data = defaults.data(forKey: registryKey) {
+            return try JSONDecoder().decode(NodeRegistry.self, from: data)
+        }
+        if let data = defaults.data(forKey: legacyProfileKey) {
+            let profile = try JSONDecoder().decode(NodeProfile.self, from: data)
+            return NodeRegistry(profiles: [profile], selectedNodeID: profile.id)
+        }
+        return NodeRegistry()
     }
 
-    func save(_ profile: NodeProfile) throws {
-        defaults.set(try JSONEncoder().encode(profile), forKey: key)
+    func save(_ registry: NodeRegistry) throws {
+        defaults.set(try JSONEncoder().encode(registry), forKey: registryKey)
     }
 }
 
