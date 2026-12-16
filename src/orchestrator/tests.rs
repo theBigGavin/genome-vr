@@ -358,6 +358,7 @@ impl ModelProvider for ParallelProvider {
 struct BoundedParallelProvider {
     active: Arc<AtomicUsize>,
     maximum_active: Arc<AtomicUsize>,
+    first_window: Arc<tokio::sync::Barrier>,
 }
 
 impl ModelProvider for BoundedParallelProvider {
@@ -386,13 +387,16 @@ impl ModelProvider for BoundedParallelProvider {
             + 1;
         self.maximum_active
             .fetch_max(active, std::sync::atomic::Ordering::SeqCst);
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        self.active
-            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         let content = messages
             .last()
             .and_then(|message| message.content.as_deref())
             .unwrap_or_default();
+        if content.contains("窗口第一片") || content.contains("窗口第二片") {
+            self.first_window.wait().await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        self.active
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         if content.contains("窗口第三片") {
             Ok(text_message("第三片完成"))
         } else if content.contains("窗口第二片") {
@@ -2095,6 +2099,7 @@ async fn frontier_uses_bounded_parallel_windows() -> anyhow::Result<()> {
     let provider = BoundedParallelProvider {
         active: Arc::clone(&active),
         maximum_active: Arc::clone(&maximum_active),
+        first_window: Arc::new(tokio::sync::Barrier::new(2)),
     };
     let mut orchestrator = Orchestrator::new(provider, store).with_vertical_slicing(true);
     let _events = orchestrator.enable_background();
