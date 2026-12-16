@@ -28,6 +28,15 @@ pub struct LaneInfo {
     pub latest_work_status: Option<WorkStatus>,
 }
 
+#[derive(Clone, Debug)]
+pub struct LaneMessageEvent {
+    pub sequence: u64,
+    pub recorded_at: DateTime<Utc>,
+    pub role: String,
+    pub content: String,
+    pub tool_call_count: usize,
+}
+
 /// 派生摘要的来源信息；原始 Lane 消息才是权威历史。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DerivedSummaryStatus {
@@ -371,6 +380,54 @@ impl WorkStore {
         Ok(messages)
     }
 
+    /// 按权威 sequence 续读 Lane 消息；返回原始内容，由访问层负责有界摘要。
+    pub fn lane_message_page(
+        &self,
+        lane_id: &str,
+        after: Option<u64>,
+        limit: usize,
+    ) -> anyhow::Result<(Vec<LaneMessageEvent>, bool)> {
+        let after = after.unwrap_or(0);
+        let mut statement = self.connection.prepare(
+            "SELECT sequence, message_json, created_at FROM lane_messages
+             WHERE lane_id = ?1 AND sequence > ?2
+             ORDER BY sequence LIMIT ?3",
+        )?;
+        let mut events = statement
+            .query_map(params![lane_id, after as i64, limit as i64 + 1], |row| {
+                let sequence = row.get::<_, i64>(0)? as u64;
+                let text = row.get::<_, String>(1)?;
+                let recorded = row.get::<_, String>(2)?;
+                let message: Message = serde_json::from_str(&text).map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        1,
+                        rusqlite::types::Type::Text,
+                        Box::new(error),
+                    )
+                })?;
+                let recorded_at = DateTime::parse_from_rfc3339(&recorded)
+                    .map_err(|error| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            2,
+                            rusqlite::types::Type::Text,
+                            error.into(),
+                        )
+                    })?
+                    .with_timezone(&Utc);
+                Ok(LaneMessageEvent {
+                    sequence,
+                    recorded_at,
+                    role: message.role,
+                    content: message.content.unwrap_or_default(),
+                    tool_call_count: message.tool_calls.as_deref().unwrap_or_default().len(),
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let has_more = events.len() > limit;
+        events.truncate(limit);
+        Ok((events, has_more))
+    }
+
     /// 删除指定序号之后的消息，用于失败轮次回滚。
     pub fn truncate_lane_messages(
         &self,
@@ -533,5 +590,31 @@ impl WorkStore {
             .query_map([lane_id], row_to_work_item)?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(items)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lane_message_events_resume_by_sequence() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = WorkStore::open(&directory.path().join("work.db"))?;
+        let lane = store.create_lane("时间线分页")?;
+        for text in ["第一", "第二", "第三"] {
+            store.append_lane_message(&lane.id, &Message::text("user", text))?;
+        }
+        let (first, more) = store.lane_message_page(&lane.id, None, 2)?;
+        assert!(more);
+        assert_eq!(first.len(), 2);
+        assert_eq!(first[0].content, "第一");
+        let cursor = first.last().map(|event| event.sequence);
+        let (second, more) = store.lane_message_page(&lane.id, cursor, 2)?;
+        assert!(!more);
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].content, "第三");
+        assert!(second[0].sequence > cursor.unwrap());
+        Ok(())
     }
 }

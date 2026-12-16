@@ -50,7 +50,7 @@ struct CoreTests {
             let url = request.url!
             switch url.path {
             case "/v1/version":
-                return Data(#"{"command_submission":true,"remote_approval":true}"#.utf8)
+                return Data(#"{"command_submission":true,"remote_approval":true,"capabilities":["lane_events","lane_continue"]}"#.utf8)
             case "/v1/approvals":
                 return Data(#"{"items":[{"id":"approval-1","kind":"write","detail":"原变更","content_hash":"sha256:abc"}]}"#.utf8)
             case "/v1/approvals/approval-1":
@@ -87,8 +87,10 @@ struct CoreTests {
         try expect(events.items.first?.seq == 2, "事件游标解码失败")
         let capabilities = try await client.capabilities()
         try expect(capabilities.commandSubmission, "命令能力解码失败")
+        try expect(capabilities.laneEventSupport && capabilities.laneContinueSupport, "Lane 详情能力解码失败")
         let legacyCapabilities = try JSONDecoder().decode(NodeCapabilities.self, from: Data("{}".utf8))
         try expect(!legacyCapabilities.commandSubmission, "旧节点缺少能力字段时必须保持只读")
+        try expect(!legacyCapabilities.laneEventSupport && !legacyCapabilities.laneContinueSupport, "旧节点必须关闭详情和追问")
         try expect(capabilities.remoteApproval && !legacyCapabilities.remoteApproval, "审批能力或默认值错误")
         let approvals = try await client.approvals()
         try expect(approvals.first?.contentHash == "sha256:abc", "审批内容哈希解码失败")
@@ -159,6 +161,10 @@ struct CoreTests {
                 return Data(#"{"items":[{"id":"proposal-1","action":"new_lane","objective":"真实任务","execution_input":"执行并验收","version":3,"content_hash":"sha256:current","created_at":"now","expires_at":null}]}"#.utf8)
             case "/v1/proposals/proposal-1":
                 return Data(#"{"id":"proposal-1","approved":true,"status":"running","lane_id":"lane-1"}"#.utf8)
+            case "/v1/lanes/lane-1/events":
+                return Data(#"{"items":[{"seq":2,"recorded_at":"now","role":"assistant","content_chars":4,"content_preview":"完成","tool_call_count":1}],"next_cursor":2,"has_more":false}"#.utf8)
+            case "/v1/commands":
+                return Data(#"{"id":"follow-up-1","status":"waiting_confirmation","message":"待确认","lane_id":"lane-1","proposal_id":"proposal-2"}"#.utf8)
             default:
                 throw URLError(.badURL)
             }
@@ -177,6 +183,10 @@ struct CoreTests {
         } else {
             throw TestFailure.failed("提案列表为空")
         }
+        let events = try await client.laneEvents(id: "lane-1", after: nil, limit: 100)
+        try expect(events.items.first?.toolCallCount == 1, "Lane 时间线解码失败")
+        let followUp = try await client.continueLane(id: "follow-up-1", laneID: "lane-1", objective: "补充说明")
+        try expect(followUp.proposalId == "proposal-2", "继续任务没有返回新提案")
     }
 
     private static func testStoreRefresh() async throws {
@@ -190,10 +200,12 @@ struct CoreTests {
         try expect(store.lanes.count == 2, "NodeStore Lane 数量错误")
         try expect(store.status?.version == "0.9.0", "NodeStore 状态错误")
         try expect(store.commandSubmission, "NodeStore 未读取命令能力")
+        try expect(store.laneEventSupport && store.laneContinueSupport, "NodeStore 未读取 Lane 详情能力")
         store.clear()
         try expect(store.status == nil && store.lanes.isEmpty, "切换节点前必须清除旧节点数据")
         try expect(store.phase == .idle && store.lastUpdated == nil, "清除后不得保留旧节点更新状态")
         try expect(!store.commandSubmission, "切换节点前必须清除旧节点命令能力")
+        try expect(!store.laneEventSupport && !store.laneContinueSupport, "切换节点前必须清除 Lane 详情能力")
     }
 
     private static func testProfilePersistence() throws {
@@ -271,7 +283,7 @@ struct CoreTests {
 
 private struct PreviewNodeClient: NodeClient {
     func capabilities() async throws -> NodeCapabilities {
-        NodeCapabilities(commandSubmission: true)
+        NodeCapabilities(commandSubmission: true, capabilities: ["lane_events", "lane_continue"])
     }
 
     func submitCommand(id: String, objective: String) async throws -> NodeCommand {

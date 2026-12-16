@@ -135,6 +135,12 @@ struct ContentView: View {
             )) { _ in
                 ArtifactsView(model: model)
             }
+            .sheet(item: Binding(
+                get: { model.detailLane },
+                set: { if $0 == nil { model.dismissTaskDetail() } }
+            )) { _ in
+                TaskDetailView(model: model)
+            }
         }
         .tint(DesignTokens.accent)
     }
@@ -273,8 +279,10 @@ struct ContentView: View {
                         lane: lane,
                         expanded: model.expandedLanes.contains(lane.id),
                         artifactDownload: model.nodes.artifactDownload,
+                        laneEventSupport: model.nodes.laneEventSupport,
                         onToggle: { model.toggleLane(lane.id) },
-                        onShowArtifacts: { model.showArtifacts(lane) }
+                        onShowArtifacts: { model.showArtifacts(lane) },
+                        onShowDetail: { model.showTaskDetail(lane) }
                     )
                     .background(DesignTokens.surface, in: RoundedRectangle(cornerRadius: DesignTokens.rowRadius))
                 }
@@ -314,8 +322,10 @@ private struct LaneRow: View {
     let lane: LaneSummary
     let expanded: Bool
     let artifactDownload: Bool
+    let laneEventSupport: Bool
     let onToggle: () -> Void
     let onShowArtifacts: () -> Void
+    let onShowDetail: () -> Void
 
     private var statusColor: Color {
         switch LanePresentation.statusKind(lane.latestWorkStatus) {
@@ -352,17 +362,26 @@ private struct LaneRow: View {
                     .foregroundStyle(DesignTokens.textSecondary)
                     .lineLimit(expanded ? nil : 2)
             }
-            if expanded && artifactDownload {
-                Button("产物", action: onShowArtifacts)
-                    .buttonStyle(.bordered)
-                    .accessibilityIdentifier("show-artifacts-\(lane.id)")
+            if expanded {
+                HStack(spacing: DesignTokens.mediumSpacing) {
+                    if laneEventSupport {
+                        Button("详情", action: onShowDetail)
+                            .buttonStyle(.bordered)
+                            .accessibilityIdentifier("open-lane-\(lane.id)")
+                    }
+                    if artifactDownload {
+                        Button("产物", action: onShowArtifacts)
+                            .buttonStyle(.bordered)
+                            .accessibilityIdentifier("show-artifacts-\(lane.id)")
+                    }
+                }
             }
         }
         .padding(DesignTokens.rowSpacing)
         .contentShape(Rectangle())
         .onTapGesture(perform: onToggle)
-        .accessibilityElement(children: expanded && artifactDownload ? .contain : .combine)
-        .accessibilityAddTraits(expanded && artifactDownload ? [] : .isButton)
+        .accessibilityElement(children: expanded ? .contain : .combine)
+        .accessibilityAddTraits(expanded ? [] : .isButton)
         .accessibilityHint(expanded ? "收起任务详情" : "展开任务详情")
         .accessibilityIdentifier("lane-\(lane.id)")
     }

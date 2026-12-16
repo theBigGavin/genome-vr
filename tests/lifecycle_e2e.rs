@@ -1210,6 +1210,19 @@ async fn command_submission_is_idempotent_and_returns_the_original_proposal() ->
     assert_eq!(duplicate.1["proposal_id"], first.1["proposal_id"]);
     assert_eq!(duplicate.1["status"], "waiting_confirmation");
 
+    let other_lane = gateway_post(
+        &client,
+        gateway_address,
+        &serde_json::json!({
+            "command_id": "remote-command-idempotent-1",
+            "objective": "创建远程幂等验收任务",
+            "lane_id": "another-lane"
+        }),
+    )
+    .await?;
+    assert_eq!(other_lane.0, reqwest::StatusCode::CONFLICT);
+    assert_eq!(other_lane.1["error"]["code"], "command_conflict");
+
     let conflict = gateway_post(
         &client,
         gateway_address,

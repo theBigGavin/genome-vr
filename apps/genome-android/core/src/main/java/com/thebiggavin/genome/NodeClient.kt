@@ -25,6 +25,8 @@ interface NodeClient {
     suspend fun allLanes(): List<LaneSummary>
     suspend fun sessionEvents(id: String, after: ULong?, limit: Int): EventPage<SessionEventSummary>
     suspend fun submitCommand(id: String, objective: String): NodeCommand
+    suspend fun continueLane(id: String, laneID: String, objective: String): NodeCommand
+    suspend fun laneEvents(id: String, after: ULong?, limit: Int): EventPage<SessionEventSummary>
     suspend fun commandStatus(id: String): NodeCommand
     suspend fun approvals(): List<NodeApproval>
     suspend fun resolveApproval(id: String, approved: Boolean, contentHash: String): NodeApprovalDecision
@@ -70,10 +72,23 @@ class HttpNodeClient(
         return get("/v1/sessions/$id/events", query)
     }
 
-    override suspend fun submitCommand(id: String, objective: String): NodeCommand {
+    override suspend fun laneEvents(id: String, after: ULong?, limit: Int): EventPage<SessionEventSummary> {
+        val query = mutableMapOf("limit" to limit.toString())
+        after?.let { query["after"] = it.toString() }
+        return get("/v1/lanes/$id/events", query)
+    }
+
+    override suspend fun submitCommand(id: String, objective: String): NodeCommand =
+        submitCommand(id, objective, null)
+
+    override suspend fun continueLane(id: String, laneID: String, objective: String): NodeCommand =
+        submitCommand(id, objective, laneID)
+
+    private suspend fun submitCommand(id: String, objective: String, laneID: String?): NodeCommand {
         val payload = buildJsonObject {
             put("command_id", id)
             put("objective", objective)
+            laneID?.let { put("lane_id", it) }
         }
         val request = Request.Builder()
             .url(baseUrl.toHttpUrl().newBuilder().encodedPath("/v1/commands").build())

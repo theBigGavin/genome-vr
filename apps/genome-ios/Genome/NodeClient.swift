@@ -6,6 +6,8 @@ protocol NodeClient: Sendable {
     func allLanes() async throws -> [LaneSummary]
     func sessionEvents(id: String, after: UInt64?, limit: Int) async throws -> EventPage<SessionEventSummary>
     func submitCommand(id: String, objective: String) async throws -> NodeCommand
+    func continueLane(id: String, laneID: String, objective: String) async throws -> NodeCommand
+    func laneEvents(id: String, after: UInt64?, limit: Int) async throws -> EventPage<SessionEventSummary>
     func commandStatus(id: String) async throws -> NodeCommand
     func approvals() async throws -> [NodeApproval]
     func resolveApproval(id: String, approved: Bool, contentHash: String) async throws -> NodeApprovalDecision
@@ -79,13 +81,25 @@ struct HTTPNodeClient: NodeClient {
         return try await get("/v1/sessions/\(id)/events", query: query)
     }
 
+    func laneEvents(id: String, after: UInt64?, limit: Int) async throws -> EventPage<SessionEventSummary> {
+        var query = [URLQueryItem(name: "limit", value: String(limit))]
+        if let after { query.append(URLQueryItem(name: "after", value: String(after))) }
+        return try await get("/v1/lanes/\(id)/events", query: query)
+    }
+
     func submitCommand(id: String, objective: String) async throws -> NodeCommand {
-        try await send(
-            "/v1/commands",
-            method: "POST",
-            query: [],
-            body: ["command_id": id, "objective": objective],
-            timeout: 600
+        try await submitCommand(id: id, objective: objective, laneID: nil)
+    }
+
+    func continueLane(id: String, laneID: String, objective: String) async throws -> NodeCommand {
+        try await submitCommand(id: id, objective: objective, laneID: laneID)
+    }
+
+    private func submitCommand(id: String, objective: String, laneID: String?) async throws -> NodeCommand {
+        var body: [String: Any] = ["command_id": id, "objective": objective]
+        if let laneID { body["lane_id"] = laneID }
+        return try await send(
+            "/v1/commands", method: "POST", query: [], body: body, timeout: 600
         )
     }
 

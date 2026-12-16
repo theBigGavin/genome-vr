@@ -92,6 +92,43 @@ pub(super) fn session_events_response(
     })
 }
 
+pub(super) fn lane_events_response(
+    state: &DaemonState,
+    lane_id: &str,
+    after: Option<u64>,
+    limit: usize,
+) -> anyhow::Result<DaemonResponse> {
+    let limit = page_limit(limit)?;
+    let (events, has_more) = state
+        .orchestrator
+        .store()
+        .lane_message_page(lane_id, after, limit)?;
+    let next_cursor = events.last().map(|event| event.sequence).or(after);
+    let items = events
+        .into_iter()
+        .map(|event| {
+            serde_json::json!({
+                "seq": event.sequence,
+                "recorded_at": event.recorded_at.to_rfc3339(),
+                "role": event.role,
+                "content_chars": event.content.chars().count(),
+                "content_preview": preview(&event.content, EVENT_PREVIEW_CHARS),
+                "tool_call_count": event.tool_call_count,
+            })
+        })
+        .collect::<Vec<_>>();
+    Ok(DaemonResponse {
+        ok: true,
+        message: format!("Lane {lane_id} 时间线一页"),
+        data: serde_json::json!({
+            "lane_id": lane_id,
+            "items": items,
+            "next_cursor": next_cursor,
+            "has_more": has_more,
+        }),
+    })
+}
+
 pub(super) fn lane_page_response(
     state: &DaemonState,
     cursor: Option<&str>,

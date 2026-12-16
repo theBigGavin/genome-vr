@@ -26,6 +26,8 @@ data class AppUiState(
     val lastUpdated: Long? = null,
     val expandedLanes: Set<String> = emptySet(),
     val commandSubmission: Boolean = false,
+    val laneEventSupport: Boolean = false,
+    val laneContinueSupport: Boolean = false,
     val showingCommand: Boolean = false,
     val commandDraft: CommandDraft? = null,
     val isSubmitting: Boolean = false,
@@ -47,6 +49,13 @@ data class AppUiState(
     val isLoadingProposals: Boolean = false,
     val proposalMessage: String? = null,
     val resolvingProposalID: String? = null,
+    val detailLane: LaneSummary? = null,
+    val laneEvents: List<SessionEventSummary> = emptyList(),
+    val isLoadingLaneEvents: Boolean = false,
+    val laneDetailMessage: String? = null,
+    val followUpDraft: String = "",
+    val isSendingFollowUp: Boolean = false,
+    val lastFollowUpCommandID: String? = null,
 )
 
 class AppViewModel(
@@ -318,6 +327,105 @@ class AppViewModel(
         }
     }
 
+    fun showTaskDetail(lane: LaneSummary) {
+        if (!state.laneEventSupport) return
+        state = state.copy(
+            detailLane = lane,
+            laneEvents = emptyList(),
+            laneDetailMessage = null,
+            followUpDraft = "",
+            lastFollowUpCommandID = null,
+        )
+        refreshLaneEvents()
+    }
+
+    fun dismissTaskDetail() {
+        state = state.copy(detailLane = null, isSendingFollowUp = false)
+    }
+
+    fun refreshLaneEvents() {
+        val profile = state.profile ?: return
+        val lane = state.detailLane ?: return
+        val currentClient = client ?: return
+        state = state.copy(isLoadingLaneEvents = true)
+        viewModelScope.launch {
+            try {
+                var after: ULong? = null
+                val records = mutableListOf<SessionEventSummary>()
+                val identifiers = mutableSetOf<ULong>()
+                var completed = false
+                for (pageIndex in 0 until 100) {
+                    val page = currentClient.laneEvents(lane.id, after, 100)
+                    for (event in page.items) {
+                        require(identifiers.add(event.seq)) { "节点返回了重复记录，已停止分页" }
+                        records += event
+                    }
+                    if (!page.hasMore) {
+                        completed = true
+                        break
+                    }
+                    val next = page.nextCursor
+                    require(next != null && next != after) { "节点分页游标无效" }
+                    after = next
+                }
+                require(completed) { "任务时间线超过 100 页上限，请缩小读取范围" }
+                if (state.profile?.id == profile.id && state.detailLane?.id == lane.id) {
+                    state = state.copy(
+                        laneEvents = records,
+                        laneDetailMessage = if (records.isEmpty()) "还没有执行记录" else null,
+                    )
+                }
+            } catch (error: Throwable) {
+                if (state.profile?.id == profile.id && state.detailLane?.id == lane.id) {
+                    state = state.copy(laneDetailMessage = error.message)
+                }
+            } finally {
+                if (state.profile?.id == profile.id && state.detailLane?.id == lane.id) {
+                    state = state.copy(isLoadingLaneEvents = false)
+                }
+            }
+        }
+    }
+
+    fun updateFollowUp(text: String) {
+        state = state.copy(followUpDraft = text)
+    }
+
+    fun sendFollowUp() {
+        val profile = state.profile ?: return
+        val lane = state.detailLane ?: return
+        val currentClient = client ?: return
+        if (!state.laneContinueSupport || state.isSendingFollowUp) return
+        val objective = state.followUpDraft.trim()
+        if (objective.isEmpty()) {
+            state = state.copy(laneDetailMessage = "请输入要补充或追问的内容")
+            return
+        }
+        val id = java.util.UUID.randomUUID().toString()
+        state = state.copy(isSendingFollowUp = true, laneDetailMessage = null)
+        viewModelScope.launch {
+            try {
+                val command = currentClient.continueLane(id, lane.id, objective)
+                if (state.profile?.id == profile.id && state.detailLane?.id == lane.id) {
+                    state = state.copy(
+                        lastFollowUpCommandID = command.id,
+                        followUpDraft = "",
+                        laneDetailMessage = if (command.status == "waiting_confirmation") {
+                            "补充要求已形成新提案，请到“待我处理”确认后执行"
+                        } else command.message,
+                    )
+                    refresh()
+                }
+            } catch (error: Throwable) {
+                if (state.profile?.id == profile.id && state.detailLane?.id == lane.id) {
+                    state = state.copy(laneDetailMessage = error.message)
+                }
+            } finally {
+                if (state.profile?.id == profile.id) state = state.copy(isSendingFollowUp = false)
+            }
+        }
+    }
+
     fun selectNode(id: String) {
         if (id == state.profile?.id) return
         try {
@@ -346,6 +454,13 @@ class AppViewModel(
                 proposalMessage = null,
                 isLoadingProposals = false,
                 resolvingProposalID = null,
+                detailLane = null,
+                laneEvents = emptyList(),
+                laneDetailMessage = null,
+                followUpDraft = "",
+                lastFollowUpCommandID = null,
+                isLoadingLaneEvents = false,
+                isSendingFollowUp = false,
             )
             connect()
         } catch (error: Throwable) {
@@ -372,6 +487,8 @@ class AppViewModel(
                 lanes = emptyList(),
                 lastUpdated = null,
                 commandSubmission = false,
+                laneEventSupport = false,
+                laneContinueSupport = false,
                 remoteApproval = false,
                 artifactDownload = false,
                 isConnecting = true,
@@ -420,6 +537,8 @@ class AppViewModel(
                     status = result.first,
                     lanes = result.second,
                     commandSubmission = result.third.commandSubmission,
+                    laneEventSupport = result.third.laneEventSupport,
+                    laneContinueSupport = result.third.laneContinueSupport,
                     remoteApproval = result.third.remoteApproval,
                     artifactDownload = result.third.artifactDownload,
                     isConnecting = false,

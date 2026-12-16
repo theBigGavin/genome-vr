@@ -81,3 +81,4 @@ python3 scripts/run_evaluation.py \
 - [v0.12.4 授权产物下载验收](evaluations/v0.12.4.md)：真实验收 Evidence、工作区边界、双端哈希复核和私有保存。
 - [v0.12.5 设备级凭据撤销验收](evaluations/v0.12.5.md)：独立签发、单设备吊销、owner 轮换和双端失效提示。
 - [v0.13.0 手机任务闭环与 UI 实用性验收](evaluations/v0.13.0.md)：待我处理、提案确认、原命令状态和真实产物闭环。
+- [v0.13.1 任务详情与原 Lane 追问验收](evaluations/v0.13.1.md)：真实时间线、显式继续、二次确认和第二命令状态。

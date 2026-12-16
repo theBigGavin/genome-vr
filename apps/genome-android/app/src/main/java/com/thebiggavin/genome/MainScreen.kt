@@ -175,6 +175,7 @@ fun MainScreen(model: AppViewModel) {
     if (state.showingApprovals) ApprovalsDialog(model)
     if (state.showingProposals) ProposalsDialog(model)
     if (state.artifactLane != null) ArtifactsDialog(model)
+    if (state.detailLane != null) TaskDetailDialog(model)
 }
 
 @Composable
@@ -331,8 +332,10 @@ private fun LanesSection(state: AppUiState, model: AppViewModel) {
                 lane = lane,
                 expanded = state.expandedLanes.contains(lane.id),
                 artifactDownload = state.artifactDownload,
+                laneEventSupport = state.laneEventSupport,
                 onToggle = { model.toggleLane(lane.id) },
                 onShowArtifacts = { model.showArtifacts(lane) },
+                onShowDetail = { model.showTaskDetail(lane) },
             )
         }
         Text("只读摘要 · 不保存节点完整历史", style = MaterialTheme.typography.labelSmall, color = DesignTokens.textSecondary())
@@ -344,8 +347,10 @@ private fun LaneRow(
     lane: LaneSummary,
     expanded: Boolean,
     artifactDownload: Boolean,
+    laneEventSupport: Boolean,
     onToggle: () -> Unit,
     onShowArtifacts: () -> Unit,
+    onShowDetail: () -> Unit,
 ) {
     val statusColor = when (LanePresentation.statusKind(lane.latestWorkStatus)) {
         LaneStatusKind.SUCCESS -> DesignTokens.success()
@@ -393,9 +398,18 @@ private fun LaneRow(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            if (expanded && artifactDownload) {
-                TextButton(onClick = onShowArtifacts, modifier = Modifier.testTag("show-artifacts-${lane.id}")) {
-                    Text("产物")
+            if (expanded) {
+                Row(horizontalArrangement = Arrangement.spacedBy(DesignTokens.mediumSpacing)) {
+                    if (laneEventSupport) {
+                        TextButton(onClick = onShowDetail, modifier = Modifier.testTag("open-lane-${lane.id}")) {
+                            Text("详情")
+                        }
+                    }
+                    if (artifactDownload) {
+                        TextButton(onClick = onShowArtifacts, modifier = Modifier.testTag("show-artifacts-${lane.id}")) {
+                            Text("产物")
+                        }
+                    }
                 }
             }
         }

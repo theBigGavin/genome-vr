@@ -306,6 +306,13 @@ pub enum DaemonRequest {
     SubmitCommand {
         id: String,
         text: String,
+        #[serde(default)]
+        lane_id: Option<String>,
+    },
+    LaneEvents {
+        lane_id: String,
+        after: Option<u64>,
+        limit: usize,
     },
     CommandStatus {
         id: String,

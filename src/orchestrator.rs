@@ -276,6 +276,37 @@ impl<P: ModelProvider> Orchestrator<P> {
         result
     }
 
+    /// 显式继续指定 Lane；仍生成提案，不能把补充输入当成已获执行授权。
+    pub async fn continue_lane_with_context(
+        &mut self,
+        lane_id: &str,
+        input: &str,
+        _history: &[Message],
+        on_event: &mut dyn FnMut(StreamEvent),
+    ) -> anyhow::Result<OrchestratorResult> {
+        if lane_id.trim().is_empty() {
+            bail!("继续任务必须提供 lane_id");
+        }
+        let scope = ExecutionScope::new();
+        let result = self
+            .create_task_proposal(
+                RouteDecision {
+                    action: RouteAction::Continue,
+                    lane_id: Some(lane_id.to_owned()),
+                    objective: None,
+                },
+                input,
+                on_event,
+            )
+            .await;
+        let result_lane = result
+            .as_ref()
+            .ok()
+            .and_then(|result| result.lane_id.clone());
+        scope.finish(&self.store, result_lane, None);
+        result
+    }
+
     async fn handle_with_context_inner(
         &mut self,
         input: &str,

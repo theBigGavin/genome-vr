@@ -8,6 +8,8 @@ final class NodeStore {
     private(set) var phase: LoadPhase = .idle
     private(set) var lastUpdated: Date?
     private(set) var commandSubmission = false
+    private(set) var laneEventSupport = false
+    private(set) var laneContinueSupport = false
     private(set) var remoteApproval = false
     private(set) var artifactDownload = false
 
@@ -31,6 +33,8 @@ final class NodeStore {
         phase = .idle
         lastUpdated = nil
         commandSubmission = false
+        laneEventSupport = false
+        laneContinueSupport = false
         remoteApproval = false
         artifactDownload = false
     }
@@ -44,6 +48,8 @@ final class NodeStore {
         phase = .idle
         lastUpdated = nil
         commandSubmission = false
+        laneEventSupport = false
+        laneContinueSupport = false
         remoteApproval = false
         artifactDownload = false
         refresh()
@@ -87,6 +93,20 @@ final class NodeStore {
         return try await client.resolveApproval(id: id, approved: approved, contentHash: contentHash)
     }
 
+    func laneEvents(id: String, after: UInt64?, limit: Int) async throws -> EventPage<SessionEventSummary> {
+        guard laneEventSupport else {
+            throw AppError.invalidProfile("节点版本不支持任务时间线，请升级节点")
+        }
+        return try await client.laneEvents(id: id, after: after, limit: limit)
+    }
+
+    func continueLane(id: String, laneID: String, objective: String) async throws -> NodeCommand {
+        guard laneContinueSupport else {
+            throw AppError.invalidProfile("节点未开启或不支持原 Lane 继续任务，请升级节点")
+        }
+        return try await client.continueLane(id: id, laneID: laneID, objective: objective)
+    }
+
     func proposals() async throws -> [NodeProposal] {
         try await client.proposals()
     }
@@ -128,6 +148,8 @@ final class NodeStore {
             self.status = result.0
             self.lanes = result.1
             commandSubmission = result.2.commandSubmission
+            laneEventSupport = result.2.laneEventSupport
+            laneContinueSupport = result.2.laneContinueSupport
             remoteApproval = result.2.remoteApproval
             artifactDownload = result.2.artifactDownload
             phase = .ready

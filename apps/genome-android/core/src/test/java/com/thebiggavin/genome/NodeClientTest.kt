@@ -107,6 +107,23 @@ class NodeClientTest {
         val capabilities = GenomeJson.decodeFromString(NodeCapabilities.serializer(), "{}")
         assertTrue(!capabilities.commandSubmission)
         assertTrue(!capabilities.remoteApproval)
+        assertTrue(!capabilities.laneEventSupport)
+        assertTrue(!capabilities.laneContinueSupport)
+    }
+
+    @Test
+    fun laneCapabilitiesAreExplicitAndSubmissionAloneIsInsufficient() {
+        val capabilities = GenomeJson.decodeFromString(
+            NodeCapabilities.serializer(),
+            """{"command_submission":true,"capabilities":["lane_events","lane_continue"]}""",
+        )
+        assertTrue(capabilities.laneEventSupport)
+        assertTrue(capabilities.laneContinueSupport)
+        val submissionOnly = GenomeJson.decodeFromString(
+            NodeCapabilities.serializer(), """{"command_submission":true}""",
+        )
+        assertTrue(!submissionOnly.laneEventSupport)
+        assertTrue(!submissionOnly.laneContinueSupport)
     }
 
     @Test

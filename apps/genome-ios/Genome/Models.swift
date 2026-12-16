@@ -10,11 +10,21 @@ struct NodeCapabilities: Decodable, Equatable, Sendable {
     let commandSubmission: Bool
     let remoteApproval: Bool
     let artifactDownload: Bool
+    let capabilities: [String]
 
-    init(commandSubmission: Bool, remoteApproval: Bool = false, artifactDownload: Bool = false) {
+    var laneEventSupport: Bool { capabilities.contains("lane_events") }
+    var laneContinueSupport: Bool { commandSubmission && capabilities.contains("lane_continue") }
+
+    init(
+        commandSubmission: Bool,
+        remoteApproval: Bool = false,
+        artifactDownload: Bool = false,
+        capabilities: [String] = []
+    ) {
         self.commandSubmission = commandSubmission
         self.remoteApproval = remoteApproval
         self.artifactDownload = artifactDownload
+        self.capabilities = capabilities
     }
 
     init(from decoder: Decoder) throws {
@@ -22,12 +32,14 @@ struct NodeCapabilities: Decodable, Equatable, Sendable {
         commandSubmission = try container.decodeIfPresent(Bool.self, forKey: .commandSubmission) ?? false
         remoteApproval = try container.decodeIfPresent(Bool.self, forKey: .remoteApproval) ?? false
         artifactDownload = try container.decodeIfPresent(Bool.self, forKey: .artifactDownload) ?? false
+        capabilities = try container.decodeIfPresent([String].self, forKey: .capabilities) ?? []
     }
 
     private enum CodingKeys: String, CodingKey {
         case commandSubmission
         case remoteApproval
         case artifactDownload
+        case capabilities
     }
 }
 
@@ -211,6 +223,7 @@ enum AppError: LocalizedError, Equatable {
     case visitorUnavailable
     case duplicateRecord
     case invalidCursor
+    case paginationLimit
 
     var errorDescription: String? {
         switch self {
@@ -226,6 +239,8 @@ enum AppError: LocalizedError, Equatable {
             return "节点返回了重复记录，已停止分页"
         case .invalidCursor:
             return "节点分页游标无效"
+        case .paginationLimit:
+            return "任务时间线超过 100 页上限，请缩小读取范围"
         }
     }
 }

@@ -60,6 +60,7 @@ pub async fn listen(
         .route("/v1/sessions", get(sessions))
         .route("/v1/sessions/{id}/events", get(session_events))
         .route("/v1/lanes", get(lanes))
+        .route("/v1/lanes/{id}/events", get(lane_events))
         .route("/v1/lanes/{id}/work-items", get(work_items))
         .route("/v1/work-items/{id}/evidence", get(evidence))
         .route("/v1/proposals", get(proposals))
@@ -111,10 +112,16 @@ async fn version(State(state): State<AccessState>) -> Json<serde_json::Value> {
         "work_items",
         "evidence",
         "proposal_list",
+        "lane_events",
         "log_metadata",
     ];
     if state.config.command_submission {
-        capabilities.extend(["command_submit", "command_status", "proposal_decision"]);
+        capabilities.extend([
+            "command_submit",
+            "command_status",
+            "proposal_decision",
+            "lane_continue",
+        ]);
     }
     if state.config.remote_approval {
         capabilities.extend(["approval_list", "approval_decision"]);
@@ -227,6 +234,23 @@ async fn lanes(
     .await
 }
 
+async fn lane_events(
+    State(state): State<AccessState>,
+    Path(id): Path<String>,
+    Query(query): Query<EventQuery>,
+) -> Result<Json<serde_json::Value>, AccessError> {
+    let limit = page_limit(&state, query.limit)?;
+    read(
+        state,
+        DaemonRequest::LaneEvents {
+            lane_id: id,
+            after: query.after,
+            limit,
+        },
+    )
+    .await
+}
+
 async fn work_items(
     State(state): State<AccessState>,
     Path(id): Path<String>,
@@ -271,6 +295,8 @@ async fn log_summary(
 struct SubmitCommandBody {
     command_id: String,
     objective: String,
+    #[serde(default)]
+    lane_id: Option<String>,
 }
 
 async fn submit_command(
@@ -283,6 +309,7 @@ async fn submit_command(
         DaemonRequest::SubmitCommand {
             id: body.command_id,
             text: body.objective,
+            lane_id: body.lane_id,
         },
     )
     .await?;
@@ -331,6 +358,7 @@ async fn command_request(
         "command_conflict" => (StatusCode::CONFLICT, "command_conflict"),
         "invalid_command_id" => (StatusCode::BAD_REQUEST, "invalid_command_id"),
         "invalid_objective" => (StatusCode::BAD_REQUEST, "invalid_objective"),
+        "invalid_lane_id" => (StatusCode::BAD_REQUEST, "invalid_lane_id"),
         "approval_not_found" => (StatusCode::NOT_FOUND, "approval_not_found"),
         "approval_conflict" | "approval_already_decided" => {
             (StatusCode::CONFLICT, "approval_conflict")

@@ -326,6 +326,8 @@ xcodebuild -project apps/genome-ios/Genome.xcodeproj \
 
 设备凭据测试为 `cargo test --locked gateway_access:: --lib` 和 `lifecycle::access::tests::`：覆盖签发、哈希落盘、列表不泄露、单设备吊销、重新签发、owner 轮换、非法 ID，以及“目标设备失效而 owner 和其他设备不受影响”。双端核心测试覆盖 401 的吊销提示。mini1 实机验收应使用独立探测设备完成“签发成功 → 吊销后 401”，同时确认 owner 与正式设备仍可用；不得为了测试吊销用户正在使用的正式设备。
 
+时间线与继续任务测试包括 `work::lanes::tests::lane_message_events_resume_by_sequence` 和 `explicit_lane_follow_up_keeps_confirmation_and_target`：覆盖序号续页、`has_more`、显式目标、补充内容、确认后原 Lane 执行。双端核心测试覆盖 Lane 事件解码、继续请求中的 `lane_id`、新旧节点能力门控与状态清理；超过 100 页必须明确失败。真实双节点验收在原有闭环后打开详情、读取真实消息、提交“不再修改文件”的补充要求，确认 `continue_lane` 提案并等待第二个命令 `succeeded`；同 ID 同 Lane 重试返回原提案，改绑其他 Lane 必须冲突。不能只检查输入框或提交回执。
+
 ## 18. Android 与双端设计验证
 
 Android 工程位于 `apps/genome-android/`，使用 Kotlin、Compose、OkHttp 和 GoMobile AAR。`:core` 是不依赖 Android 设备或 AAR 的 JVM 模块，运行 `./gradlew :core:test --no-daemon` 即可验证真实 HTTP、模型、分页、游标和配置校验。完整 APK 通过共享 `native-build.sh` 构建，使用 JDK 21、SDK 35 和 Build Tools 35.0.1。

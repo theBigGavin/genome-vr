@@ -161,6 +161,42 @@ final class NodeFlowUITests: XCTestCase {
         }
         XCTAssertEqual(finalStatus, "succeeded", "原命令未从提案确认推进到最终成功")
 
+        app.buttons["open-lane-\(laneID)"].tap()
+        XCTAssertTrue(app.staticTexts["lane-detail-title"].waitForExistence(timeout: 30))
+        let timeline = try await getJSON(path: "/v1/lanes/\(laneID)/events?limit=100", token: token)
+        XCTAssertFalse((timeline["items"] as? [[String: Any]])?.isEmpty ?? true)
+        let followUp = app.textViews["follow-up-input"]
+        XCTAssertTrue(followUp.waitForExistence(timeout: 10))
+        replace(followUp, with: "请补充一段结果说明，不再修改文件")
+        app.buttons["send-follow-up"].tap()
+        let followUpCommand = app.staticTexts["follow-up-command-id"]
+        XCTAssertTrue(followUpCommand.waitForExistence(timeout: 30))
+        let followUpID = followUpCommand.label
+        let pendingFollowUp = try await getJSON(path: "/v1/commands/\(followUpID)", token: token)
+        XCTAssertEqual(pendingFollowUp["status"] as? String, "waiting_confirmation")
+        app.buttons["close-lane-detail"].tap()
+        let showFollowUpProposal = app.buttons["show-proposals-button"]
+        XCTAssertTrue(showFollowUpProposal.waitForExistence(timeout: 30))
+        let proposalList = try await getJSON(path: "/v1/proposals", token: token)
+        let followUpProposal = (proposalList["items"] as? [[String: Any]])?.first
+        XCTAssertEqual(followUpProposal?["action"] as? String, "continue_lane")
+        XCTAssertTrue((followUpProposal?["execution_input"] as? String)?.contains("不再修改文件") == true)
+        showFollowUpProposal.tap()
+        let followUpPending = try await currentProposal(token: token)
+        let approveFollowUp = app.buttons["approve-proposal-\(followUpPending.id)"]
+        XCTAssertTrue(approveFollowUp.waitForExistence(timeout: 10))
+        approveFollowUp.tap()
+        XCTAssertTrue(app.staticTexts["proposal-message"].waitForExistence(timeout: 30))
+        app.buttons["close-proposals"].tap()
+        var followUpStatus = ""
+        for _ in 0..<30 {
+            let command = try await getJSON(path: "/v1/commands/\(followUpID)", token: token)
+            followUpStatus = command["status"] as? String ?? ""
+            if followUpStatus == "succeeded" { break }
+            Thread.sleep(forTimeInterval: 1)
+        }
+        XCTAssertEqual(followUpStatus, "succeeded", "补充要求未在原 Lane 完成")
+
         app.buttons["node-switcher"].tap()
         app.buttons["select-node-mini1"].tap()
         try waitForNode(app, name: "mini1", model: "qwen3.8-flash-next-iq3_s")

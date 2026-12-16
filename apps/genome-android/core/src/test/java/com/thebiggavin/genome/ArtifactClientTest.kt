@@ -88,6 +88,28 @@ class ArtifactClientTest {
     }
 
     @Test
+    fun laneEventsAndFollowUpPreserveTargetLane() = runBlocking {
+        val server = MockWebServer()
+        server.enqueue(json("""{"items":[{"seq":2,"recorded_at":"now","role":"assistant","content_chars":4,"content_preview":"完成","tool_call_count":1}],"next_cursor":2,"has_more":false}"""))
+        server.enqueue(json("""{"id":"follow-up-1","status":"waiting_confirmation","message":"待确认","lane_id":"lane-1","proposal_id":"proposal-2"}"""))
+        server.start()
+        try {
+            val client = HttpNodeClient(server.url("/").toString(), "token", OkHttpClient(), OkHttpClient())
+            val page = client.laneEvents("lane-1", null, 100)
+            assertEquals(2UL, page.items.single().seq)
+            val command = client.continueLane("follow-up-1", "lane-1", "补充说明")
+            assertEquals("proposal-2", command.proposalID)
+            server.takeRequest()
+            val request = server.takeRequest()
+            val body = request.body.readUtf8()
+            assertTrue(body.contains("\"lane_id\":\"lane-1\""))
+            assertTrue(body.contains("补充说明"))
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
     fun revokedCredentialHasActionableMessage() = runBlocking {
         val server = MockWebServer()
         server.enqueue(

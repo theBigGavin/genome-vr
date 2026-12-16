@@ -95,7 +95,7 @@ Session 不返回完整消息或工具参数；工作单不返回完整输入；
 - 命令 ID 为 8–128 位字母、数字、短横线或下划线；目标为 1–8,000 个非空字符；
 - 节点先以命令 ID 原子写入 `remote_commands`，再由 daemon 调用现有 Prompt 主干；
 - 同一 ID、同一 Session 和同一目标只处理一次，重复请求返回已有记录，不重复调用模型；
-- 同一 ID 绑定不同 Session 或目标返回 409 `command_conflict`；
+- 同一 ID 绑定不同 Session、目标或显式 Lane 返回 409 `command_conflict`；普通新命令重试不携带 `lane_id`，沿用原绑定；
 - 状态包括 `running`、`waiting_confirmation`、`succeeded`、`failed`，并包含可选 `lane_id`、`proposal_id` 与消息；
 - 服务在命令完成前重启时，恢复流程把 `running` 标记为 `failed`，保留记录但不自动重放；
 - 客户端在网络请求前持久化 ID 与目标。明确受理后才清除草稿；网络失败使用同 ID 重试，不自动重复提交。
@@ -205,3 +205,12 @@ Content-Type: application/json
 裁决只调用原提案确认与执行主干。内容或版本变化返回 409 `proposal_conflict`；不存在返回 404 `proposal_not_found`；已处理或不再等待确认返回 409 `proposal_not_pending`。不得根据按钮已点击就宣称执行成功。
 
 确认后，原远程命令从 `waiting_confirmation` 进入 `running`，后台完成写回 `succeeded`／`failed`；拒绝写回 `rejected`，过期写回 `expired`。后台完成事件携带原提案 ID，终态不得被重复覆盖。该接口不提供跨 Session 隔离，也不把提案确认等同于工具自动审批。
+
+
+## 13. Lane 时间线与显式继续任务
+
+`GET /v1/lanes/{id}/events` 按 `lane_messages.sequence` 升序返回真实记录。参数为 `after=<上一页最后 seq>` 和 `limit`，响应沿用 `items`、`next_cursor`、`has_more`。每项只包含序号、时间、角色、正文字符数、最多 512 字符摘要和工具调用数，不直接外发完整工具参数、日志正文或完整历史。
+
+`POST /v1/commands` 在原有 `command_id`、`objective` 外接受可选 `lane_id`。提供时必须非空且目标 Lane 真实存在，调用原主干的显式继续入口，生成 `continue_lane` 提案；仍须查看当前内容哈希并确认，不能因来自详情页就自动执行。等待确认时保留目标 Lane，后续状态仍由原提案与后台完成事件推进。
+
+该能力不提供跨 Session 队列，不允许用客户端伪造执行结果，也不把消息摘要当成完整审计导出。

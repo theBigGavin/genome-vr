@@ -28,7 +28,9 @@ mod telemetry;
 pub use commands::RemoteCommand;
 pub use dag::PlanRuntime;
 pub use evidence::{EvidenceRecord, NewEvidence};
-pub use lanes::{DerivedSummaryStatus, LaneInfo, LaneLease, LaneRecord, LaneStatus};
+pub use lanes::{
+    DerivedSummaryStatus, LaneInfo, LaneLease, LaneMessageEvent, LaneRecord, LaneStatus,
+};
 pub use recovery::RecoveryReport;
 pub use telemetry::StoredExecutionReport;
 

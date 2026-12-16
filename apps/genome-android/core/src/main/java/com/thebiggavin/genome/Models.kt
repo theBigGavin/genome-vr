@@ -14,7 +14,11 @@ data class NodeCapabilities(
     @SerialName("command_submission") val commandSubmission: Boolean = false,
     @SerialName("remote_approval") val remoteApproval: Boolean = false,
     @SerialName("artifact_download") val artifactDownload: Boolean = false,
-)
+    val capabilities: List<String> = emptyList(),
+) {
+    val laneEventSupport: Boolean get() = capabilities.contains("lane_events")
+    val laneContinueSupport: Boolean get() = commandSubmission && capabilities.contains("lane_continue")
+}
 
 @Serializable
 data class NodeWorkItem(val id: String)

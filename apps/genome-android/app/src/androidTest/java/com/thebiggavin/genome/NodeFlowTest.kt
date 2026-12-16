@@ -176,6 +176,54 @@ class NodeFlowTest {
             }
         }
 
+        compose.onNodeWithTag("open-lane-${lane.id}").performClick()
+        compose.waitUntil(30_000) {
+            compose.onAllNodesWithTag("lane-detail-title").fetchSemanticsNodes().isNotEmpty()
+        }
+        val timeline = kotlinx.coroutines.runBlocking { client.laneEvents(lane.id, null, 100) }
+        assertTrue(timeline.items.isNotEmpty())
+        compose.waitUntil(30_000) {
+            compose.onAllNodesWithTag("lane-event-${timeline.items.first().seq}").fetchSemanticsNodes().isNotEmpty()
+        }
+        fill("follow-up-input", "请补充一段结果说明，不再修改文件")
+        compose.onNodeWithTag("send-follow-up").performClick()
+        compose.waitUntil(30_000) {
+            compose.onAllNodesWithTag("follow-up-command-id").fetchSemanticsNodes().isNotEmpty()
+        }
+        val followUpID = compose.onNodeWithTag("follow-up-command-id").fetchSemanticsNode().config
+            .get(SemanticsProperties.Text).joinToString("") { it.text }
+        assertTrue(followUpID.isNotBlank())
+        assertTrue(kotlinx.coroutines.runBlocking { client.commandStatus(followUpID).status } == "waiting_confirmation")
+        val followUpText = "请补充一段结果说明，不再修改文件"
+        val duplicateFollowUp = kotlinx.coroutines.runBlocking {
+            client.continueLane(followUpID, lane.id, followUpText)
+        }
+        org.junit.Assert.assertEquals(followUpID, duplicateFollowUp.id)
+        assertTrue(duplicateFollowUp.proposalID != null)
+        val wrongLane = kotlinx.coroutines.runBlocking {
+            runCatching { client.continueLane(followUpID, "another-lane", followUpText) }.exceptionOrNull()
+        }
+        assertNotNull(wrongLane)
+        compose.onNodeWithTag("close-lane-detail").performClick()
+        compose.onNodeWithTag("main-content").performScrollToNode(hasTestTag("show-proposals-button"))
+        val followUpProposal = kotlinx.coroutines.runBlocking { client.proposals().single() }
+        org.junit.Assert.assertEquals("continue_lane", followUpProposal.action)
+        assertTrue(followUpProposal.executionInput.contains("不再修改文件"))
+        compose.onNodeWithTag("show-proposals-button").performClick()
+        compose.waitUntil(10_000) {
+            compose.onAllNodesWithTag("approve-proposal-${followUpProposal.id}").fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithTag("approve-proposal-${followUpProposal.id}").performClick()
+        compose.waitUntil(30_000) {
+            compose.onAllNodesWithTag("proposal-message").fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithTag("close-proposals").performClick()
+        compose.waitUntil(30_000) {
+            kotlinx.coroutines.runBlocking {
+                runCatching { client.commandStatus(followUpID).status == "succeeded" }.getOrDefault(false)
+            }
+        }
+
         compose.onNodeWithTag("node-switcher").performClick()
         compose.onNodeWithTag("select-node-mini1").performClick()
         waitForNode("mini1", "qwen3.8-flash-next-iq3_s")

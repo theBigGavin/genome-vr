@@ -30,6 +30,13 @@ final class AppModel {
     var isLoadingProposals = false
     var proposalMessage: String?
     var resolvingProposalID: String?
+    var detailLane: LaneSummary?
+    var laneEvents: [SessionEventSummary] = []
+    var isLoadingLaneEvents = false
+    var laneDetailMessage: String?
+    var followUpDraft = ""
+    var isSendingFollowUp = false
+    var lastFollowUpCommandID: String?
 
     private let profileStore: ProfileStore
     private let keychain: KeychainStore
@@ -213,6 +220,13 @@ final class AppModel {
             proposalMessage = nil
             isLoadingProposals = false
             resolvingProposalID = nil
+            detailLane = nil
+            laneEvents = []
+            laneDetailMessage = nil
+            followUpDraft = ""
+            lastFollowUpCommandID = nil
+            isLoadingLaneEvents = false
+            isSendingFollowUp = false
             Task { await connect() }
         } catch {
             connectionError = "无法保存节点选择：\(error.localizedDescription)"

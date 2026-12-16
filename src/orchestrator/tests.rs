@@ -2735,3 +2735,45 @@ async fn remote_proposal_binds_current_hash_and_never_repeats_decision() -> anyh
     assert!(missing.downcast_ref::<RemoteProposalError>() == Some(&RemoteProposalError::NotFound));
     Ok(())
 }
+
+#[tokio::test]
+async fn explicit_lane_follow_up_keeps_confirmation_and_target() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = WorkStore::open(&directory.path().join("work.db"))?;
+    let provider = FallibleProvider {
+        replies: VecDeque::from([
+            Ok(text_message(r#"{"action":"new","objective":"原任务"}"#)),
+            Ok(text_message("原任务完成")),
+            Ok(text_message("补充说明已完成")),
+        ]),
+    };
+    let mut orchestrator = Orchestrator::new(provider, store);
+    orchestrator.handle("创建原任务").await?;
+    let original = orchestrator
+        .resolve_pending_proposal(true, &mut |_| {})
+        .await?;
+    let lane_id = original.lane_id.expect("原 Lane");
+
+    let pending = orchestrator
+        .continue_lane_with_context(&lane_id, "补充一段结果说明", &[], &mut |_| {})
+        .await?;
+    assert!(pending.lane_id.is_none());
+    let proposal = orchestrator.pending_proposal()?.expect("补充提案");
+    assert_eq!(proposal.action, ProposalAction::ContinueLane);
+    assert_eq!(proposal.target_lane_id.as_deref(), Some(lane_id.as_str()));
+    let target = orchestrator.store.proposal_target(&proposal.id)?;
+    assert!(target.execution_input.contains("补充一段结果说明"));
+    let completed = orchestrator
+        .resolve_remote_proposal(&proposal.id, &target.content_hash, true, &mut |_| {})
+        .await?;
+    assert_eq!(completed.lane_id.as_deref(), Some(lane_id.as_str()));
+    assert_eq!(completed.answer, "补充说明已完成");
+    let messages = orchestrator.store.lane_messages(&lane_id)?;
+    assert!(messages.iter().any(|message| {
+        message
+            .content
+            .as_deref()
+            .is_some_and(|content| content.contains("补充一段结果说明"))
+    }));
+    Ok(())
+}

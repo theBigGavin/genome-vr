@@ -21,8 +21,8 @@ use uuid::Uuid;
 
 mod read_api;
 use read_api::{
-    evidence_page_response, lane_page_response, log_summary_response, session_events_response,
-    work_item_page_response,
+    evidence_page_response, lane_events_response, lane_page_response, log_summary_response,
+    session_events_response, work_item_page_response,
 };
 
 use crate::{
@@ -589,8 +589,20 @@ async fn handle_connection(
                     data: serde_json::Value::Null,
                 }
             }
-            DaemonRequest::SubmitCommand { id, text } => {
-                submit_remote_command(&state, &id, &text).await?
+            DaemonRequest::LaneEvents {
+                lane_id,
+                after,
+                limit,
+            } => {
+                let state = state.lock().await;
+                lane_events_response(&state, &lane_id, after, limit)?
+            }
+            DaemonRequest::SubmitCommand {
+                id,
+                text,
+                lane_id,
+            } => {
+                submit_remote_command(&state, &id, &text, lane_id.as_deref()).await?
             }
             DaemonRequest::CommandStatus { id } => remote_command_status(&state, &id).await?,
             DaemonRequest::Artifact { id } => download_artifact(&state, &id).await?,
@@ -1011,9 +1023,16 @@ async fn submit_remote_command(
     state: &Arc<AsyncMutex<DaemonState>>,
     id: &str,
     text: &str,
+    lane_id: Option<&str>,
 ) -> anyhow::Result<DaemonResponse> {
     if let Some(error) = validate_remote_command(id, text) {
         return Ok(error);
+    }
+    if lane_id.is_some_and(|id| id.trim().is_empty()) {
+        return Ok(remote_command_error(
+            "invalid_lane_id",
+            "继续任务时 lane_id 不能为空",
+        ));
     }
     let objective = text.trim();
     let begin = {
@@ -1034,15 +1053,21 @@ async fn submit_remote_command(
         }
     };
     if !is_new {
+        if lane_id.is_some_and(|requested| existing.lane_id.as_deref() != Some(requested)) {
+            return Ok(remote_command_error(
+                "command_conflict",
+                "命令 ID 已绑定其他 Lane，不能复用",
+            ));
+        }
         return remote_command_response(existing);
     }
 
-    let response = run_prompt(state, objective, &mut |_| {}).await;
+    let response = run_prompt_with_lane(state, objective, lane_id, &mut |_| {}).await;
     let mut state = state.lock().await;
     let finished = match response {
         Ok(response) => {
             let proposal_id = response.data["proposal_id"].as_str();
-            let lane_id = response.data["lane_id"].as_str();
+            let result_lane_id = response.data["lane_id"].as_str().or(lane_id);
             let status = if !response.ok {
                 "failed"
             } else if proposal_id.is_some() {
@@ -1054,7 +1079,7 @@ async fn submit_remote_command(
                 id,
                 status,
                 &response.message,
-                lane_id,
+                result_lane_id,
                 proposal_id,
             )?
         }
@@ -1081,6 +1106,15 @@ async fn run_prompt(
     text: &str,
     on_event: &mut dyn FnMut(crate::lifecycle::DaemonStreamEvent),
 ) -> anyhow::Result<DaemonResponse> {
+    run_prompt_with_lane(state, text, None, on_event).await
+}
+
+async fn run_prompt_with_lane(
+    state: &Arc<AsyncMutex<DaemonState>>,
+    text: &str,
+    lane_id: Option<&str>,
+    on_event: &mut dyn FnMut(crate::lifecycle::DaemonStreamEvent),
+) -> anyhow::Result<DaemonResponse> {
     if text.trim().is_empty() {
         bail!("输入不能为空");
     }
@@ -1098,9 +1132,19 @@ async fn run_prompt(
         let _ = event_sender.send(event);
     };
     let result = {
-        let task = state
-            .orchestrator
-            .handle_with_context(text, &history, &mut forward);
+        let task = async {
+            if let Some(lane_id) = lane_id {
+                state
+                    .orchestrator
+                    .continue_lane_with_context(lane_id, text, &history, &mut forward)
+                    .await
+            } else {
+                state
+                    .orchestrator
+                    .handle_with_context(text, &history, &mut forward)
+                    .await
+            }
+        };
         tokio::pin!(task);
         loop {
             tokio::select! {
