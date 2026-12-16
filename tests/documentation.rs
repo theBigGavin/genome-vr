@@ -364,6 +364,7 @@ fn mobile_clients_share_design_tokens_and_android_core_ci() {
         "apps/genome-android/app/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml",
         "apps/genome-android/app/src/main/res/drawable/ic_launcher_foreground.xml",
         "apps/genome-android/app/src/androidTest/java/com/thebiggavin/genome/NodeFlowTest.kt",
+        "apps/genome-android/app/src/androidTest/java/com/thebiggavin/genome/PortConflictTest.kt",
     ] {
         assert!(Path::new(path).is_file(), "缺少 Android 验收资源：{path}");
     }

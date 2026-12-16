@@ -311,4 +311,6 @@ Android 工程位于 `apps/genome-android/`，使用 Kotlin、Compose、OkHttp �
 
 设备验收优先使用任务自有的 Android 模拟器；实体手机必须由用户明确指定。本次用户指定 ZTE A2023P 后，使用 `app/src/androidTest/.../NodeFlowTest.kt` 驱动真实 Compose 控件，避免键盘遮挡下的坐标误点。测试通过 instrumentation 参数读取网关 token、STCP secretKey 和 frps token，输出不得打印这些值。构建测试 APK 后使用 `adb -s <序列号> install` 和 `am instrument` 显式限定设备，不使用会安装到所有设备的 Gradle install 任务。
 
+`PortConflictTest.kt` 在 ZTE 上真实占用 `127.0.0.1:28080`，验证 App 显示“连接需要处理”，释放端口后通过“重试连接”恢复同步。切网测试关闭并恢复蜂窝数据，保留失败状态和后续更新时间的证据。飞行模式广播若被厂商系统拒绝，不得把该路径冒充已验证。
+
 APK 构建、截图文件存在和启动回执都不能替代界面观察与交互。锁屏、前后台、frpc 重启、切网、长期后台、图标视觉和功耗分别记录。
