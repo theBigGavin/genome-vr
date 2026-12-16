@@ -402,6 +402,10 @@ fn ios_real_node_ui_acceptance_is_wired_and_fails_loudly() {
         "save-node-button",
         "STCP · 只读 · 已同步",
         "app.launchEnvironment[name]",
+        "testForegroundBackgroundRefresh",
+        "testRefreshSavedRealNode",
+        ".runningBackground",
+        "refreshAndWaitForUpdate",
         "MissingEnvironmentVariable",
     ] {
         assert!(test.contains(expected), "iOS 真实节点验收缺少：{expected}");

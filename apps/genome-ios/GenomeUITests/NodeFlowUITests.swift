@@ -8,21 +8,71 @@ private struct MissingEnvironmentVariable: Error, CustomStringConvertible {
     }
 }
 
+private struct UnexpectedUIState: Error, CustomStringConvertible {
+    let message: String
+
+    var description: String { message }
+}
+
 final class NodeFlowUITests: XCTestCase {
     @MainActor
     func testConfigureAndConnectRealNode() throws {
-        let app = XCUIApplication()
-        for name in ["GENOME_TEST_GATEWAY", "GENOME_TEST_FRPC_SECRET", "GENOME_TEST_FRPS_TOKEN"] {
-            app.launchEnvironment[name] = try required(name)
-        }
-        app.launch()
+        let app = try launchWithCredentials()
 
         let settings = app.buttons["节点设置"]
         if !app.textFields["node-name-field"].waitForExistence(timeout: 5) {
             settings.tap()
         }
         XCTAssertTrue(app.textFields["node-name-field"].waitForExistence(timeout: 10))
+        configureSettings(app)
+        try waitForSync(app)
+    }
 
+    @MainActor
+    func testForegroundBackgroundRefresh() throws {
+        let app = try launchAndSyncSavedNode()
+        let previous = try lastUpdate(app)
+
+        XCUIDevice.shared.press(.home)
+        XCTAssertTrue(app.wait(for: .runningBackground, timeout: 10), "App 未进入后台")
+        Thread.sleep(forTimeInterval: 3)
+        app.activate()
+        XCTAssertTrue(app.wait(for: .runningForeground, timeout: 10), "App 未恢复前台")
+        try waitForSync(app)
+        try refreshAndWaitForUpdate(app, previous: previous)
+    }
+
+    @MainActor
+    func testRefreshSavedRealNode() throws {
+        let app = try launchAndSyncSavedNode()
+        let previous = try lastUpdate(app)
+        try refreshAndWaitForUpdate(app, previous: previous)
+    }
+
+    @MainActor
+    private func launchWithCredentials() throws -> XCUIApplication {
+        let app = XCUIApplication()
+        for name in ["GENOME_TEST_GATEWAY", "GENOME_TEST_FRPC_SECRET", "GENOME_TEST_FRPS_TOKEN"] {
+            app.launchEnvironment[name] = try required(name)
+        }
+        app.launch()
+        return app
+    }
+
+    @MainActor
+    private func launchAndSyncSavedNode() throws -> XCUIApplication {
+        let app = try launchWithCredentials()
+        if app.textFields["node-name-field"].waitForExistence(timeout: 5) {
+            configureSettings(app)
+        } else {
+            XCTAssertTrue(app.buttons["refresh-button"].waitForExistence(timeout: 10))
+        }
+        try waitForSync(app)
+        return app
+    }
+
+    @MainActor
+    private func configureSettings(_ app: XCUIApplication) {
         replace(app.textFields["node-name-field"], with: "mini1")
         replace(app.textFields["node-id-field"], with: "mini1")
         replace(app.textFields["frps-host-field"], with: "121.9.219.163")
@@ -37,10 +87,11 @@ final class NodeFlowUITests: XCTestCase {
         XCTAssertTrue(saveButton.isEnabled, "保存按钮不可用，输入未通过表单校验")
         saveButton.tap()
         Thread.sleep(forTimeInterval: 1)
+    }
 
-        let synced = app.descendants(matching: .any)
-            .matching(NSPredicate(format: "label CONTAINS %@", "STCP · 只读 · 已同步"))
-            .firstMatch
+    @MainActor
+    private func waitForSync(_ app: XCUIApplication) throws {
+        let synced = syncedElement(app)
         let connectionError = app.staticTexts["connection-error"]
         let settingsError = app.staticTexts["settings-error"]
         for _ in 0..<60 {
@@ -48,14 +99,54 @@ final class NodeFlowUITests: XCTestCase {
             Thread.sleep(forTimeInterval: 1)
         }
         if settingsError.exists {
-            XCTFail("节点配置失败：\(settingsError.label)")
-            return
+            throw UnexpectedUIState(message: "节点配置失败：\(settingsError.label)")
         }
         if connectionError.exists {
-            XCTFail("真实节点连接失败：\(connectionError.label)")
-            return
+            throw UnexpectedUIState(message: "真实节点连接失败：\(connectionError.label)")
         }
-        XCTAssertTrue(synced.exists, "真实节点未在 60 秒内完成同步")
+        guard synced.exists else {
+            throw UnexpectedUIState(message: "真实节点未在 60 秒内完成同步")
+        }
+    }
+
+    @MainActor
+    private func lastUpdate(_ app: XCUIApplication) throws -> String {
+        let updated = app.staticTexts
+            .matching(NSPredicate(format: "label BEGINSWITH %@", "更新于 "))
+            .firstMatch
+        guard updated.waitForExistence(timeout: 10) else {
+            throw UnexpectedUIState(message: "没有真实节点更新时间")
+        }
+        return updated.label
+    }
+
+    @MainActor
+    private func refreshAndWaitForUpdate(_ app: XCUIApplication, previous: String) throws {
+        Thread.sleep(forTimeInterval: 1.1)
+        let refresh = app.buttons["refresh-button"]
+        XCTAssertTrue(refresh.isEnabled, "刷新按钮不可用")
+        refresh.tap()
+
+        let updated = app.staticTexts
+            .matching(NSPredicate(format: "label BEGINSWITH %@", "更新于 "))
+            .firstMatch
+        for _ in 0..<60 {
+            if updated.exists && updated.label != previous && syncedElement(app).exists { return }
+            if app.staticTexts["connection-error"].exists {
+                throw UnexpectedUIState(
+                    message: "刷新失败：\(app.staticTexts["connection-error"].label)"
+                )
+            }
+            Thread.sleep(forTimeInterval: 1)
+        }
+        throw UnexpectedUIState(message: "刷新后更新时间未变化：\(previous)")
+    }
+
+    @MainActor
+    private func syncedElement(_ app: XCUIApplication) -> XCUIElement {
+        app.descendants(matching: .any)
+            .matching(NSPredicate(format: "label CONTAINS %@", "STCP · 只读 · 已同步"))
+            .firstMatch
     }
 
     @MainActor
