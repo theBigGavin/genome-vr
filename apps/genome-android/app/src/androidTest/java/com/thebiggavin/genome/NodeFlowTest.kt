@@ -88,6 +88,34 @@ class NodeFlowTest {
         assertTrue(firstDuplicate.proposalID != null)
         org.junit.Assert.assertEquals(firstDuplicate.proposalID, secondDuplicate.proposalID)
 
+        println("GENOME_TEST_APPROVAL_READY")
+        var pending: NodeApproval? = null
+        compose.waitUntil(90_000) {
+            pending = kotlinx.coroutines.runBlocking {
+                runCatching { client.approvals() }.getOrNull()?.firstOrNull()
+            }
+            pending != null
+        }
+        val approval = pending!!
+        assertTrue(approval.detail.contains("remote-approval.txt"))
+        val wrong = kotlinx.coroutines.runBlocking {
+            runCatching { client.resolveApproval(approval.id, false, "sha256:wrong") }.exceptionOrNull()
+        }
+        assertNotNull(wrong)
+        compose.onNodeWithTag("show-approvals-button").performClick()
+        compose.waitUntil(10_000) {
+            compose.onAllNodesWithTag("approve-${approval.id}").fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithTag("approve-${approval.id}").performClick()
+        compose.waitUntil(30_000) {
+            compose.onAllNodesWithTag("approval-message").fetchSemanticsNodes().isNotEmpty()
+        }
+        val repeated = kotlinx.coroutines.runBlocking {
+            runCatching { client.resolveApproval(approval.id, false, approval.contentHash) }.exceptionOrNull()
+        }
+        assertNotNull(repeated)
+        compose.onNodeWithTag("close-approvals").performClick()
+
         compose.onNodeWithTag("node-switcher").performClick()
         compose.onNodeWithTag("select-node-mini1").performClick()
         waitForNode("mini1", "qwen3.8-flash-next-iq3_s")

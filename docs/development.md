@@ -320,6 +320,8 @@ xcodebuild -project apps/genome-ios/Genome.xcodeproj \
 
 节点命令测试包括 `work::commands::` 和 `cargo test --locked --test lifecycle_e2e command_submission_ -- --test-threads=1`。覆盖默认关闭、原子登记、相同 ID 不重复调用模型、目标冲突 409、状态查询、原提案返回、服务中断后失败且不重放。新增并发时序测试应使用 `tokio::sync::Barrier` 等确定性同步，不用短睡眠碰运气。
 
+远程审批核心测试为 `lifecycle::tests::remote_approval_binds_content_and_never_repeats_a_decision`，HTTP 默认拒绝为 `remote_approval_is_disabled_by_default`。真实双节点用例沿用 `testSecondRealNodeAndSwitchBack`／`registersSecondRealNodeAndSwitchesBothWays`：测试编排只确认原提案，受控模型随后请求真实 `write_file`，双端先验证错误哈希被拒绝，再批准并验证重复裁决失败，最后核对 `remote-approval.txt` 由原工具写入。审批测试结束先关闭审批页，再切回 mini1，避免把遮挡菜单误判为节点切换失败。
+
 ## 18. Android 与双端设计验证
 
 Android 工程位于 `apps/genome-android/`，使用 Kotlin、Compose、OkHttp 和 GoMobile AAR。`:core` 是不依赖 Android 设备或 AAR 的 JVM 模块，运行 `./gradlew :core:test --no-daemon` 即可验证真实 HTTP、模型、分页、游标和配置校验。完整 APK 通过共享 `native-build.sh` 构建，使用 JDK 21、SDK 35 和 Build Tools 35.0.1。

@@ -294,6 +294,9 @@ fn loopback_access_documents_authentication_and_opt_in_commands() {
         "不包含日志正文",
         "command_submission = false",
         "command_timeout_ms",
+        "remote_approval = false",
+        "approvals_disabled",
+        "content_hash",
         "command_conflict",
         "不自动重放",
     ] {
@@ -304,13 +307,15 @@ fn loopback_access_documents_authentication_and_opt_in_commands() {
     assert!(implementation.contains("DaemonRequest::SessionEvents"));
     assert!(implementation.contains("DaemonRequest::SubmitCommand"));
     assert!(implementation.contains("DaemonRequest::CommandStatus"));
-    assert!(!implementation.contains("DaemonRequest::Approve"));
+    assert!(implementation.contains("DaemonRequest::RemoteApprove"));
+    assert!(!implementation.contains("DaemonRequest::Approve {"));
 
     let work = fs::read_to_string("src/work/commands.rs").expect("缺少远程命令存储");
     assert!(work.contains("ON CONFLICT(id) DO NOTHING"));
     assert!(work.contains("objective_hash"));
     let config = fs::read_to_string("config.base.toml").unwrap();
     assert!(config.contains("command_submission = false"));
+    assert!(config.contains("remote_approval = false"));
     assert!(config.contains("command_timeout_ms = 600000"));
 }
 
@@ -527,4 +532,31 @@ fn mobile_command_submission_is_capability_gated_and_persistent() {
     .unwrap();
     assert!(android.contains("commandDrafts.save(draft)"));
     assert!(android.contains("state.commandSubmission"));
+}
+
+#[test]
+fn remote_approval_is_separately_gated_and_content_bound() {
+    let daemon = fs::read_to_string("src/lifecycle/daemon.rs").expect("缺少审批 broker");
+    assert!(daemon.contains("content_hash: String"));
+    assert!(daemon.contains("resolve_bound"));
+    assert!(daemon.contains("ConstantTimeEq"));
+    let lifecycle = fs::read_to_string("src/lifecycle.rs").unwrap();
+    assert!(lifecycle.contains("RemoteApprove"));
+    assert!(lifecycle.contains("content_hash: String"));
+
+    for path in [
+        "apps/genome-ios/Genome/ApprovalsView.swift",
+        "apps/genome-android/app/src/main/java/com/thebiggavin/genome/ApprovalsDialog.kt",
+    ] {
+        assert!(Path::new(path).is_file(), "缺少双端审批界面：{path}");
+    }
+    let ios = fs::read_to_string("apps/genome-ios/Genome/AppModel.swift").unwrap();
+    assert!(ios.contains("contentHash: approval.contentHash"));
+    assert!(ios.contains("approvals.removeAll"));
+    let android = fs::read_to_string(
+        "apps/genome-android/app/src/main/java/com/thebiggavin/genome/AppViewModel.kt",
+    )
+    .unwrap();
+    assert!(android.contains("approval.contentHash"));
+    assert!(android.contains("filterNot"));
 }

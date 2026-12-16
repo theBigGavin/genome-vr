@@ -10,7 +10,24 @@ val GenomeJson: Json = Json { ignoreUnknownKeys = true }
 data class CommandDraft(val id: String, val nodeID: String, val objective: String)
 
 @Serializable
-data class NodeCapabilities(@SerialName("command_submission") val commandSubmission: Boolean = false)
+data class NodeCapabilities(
+    @SerialName("command_submission") val commandSubmission: Boolean = false,
+    @SerialName("remote_approval") val remoteApproval: Boolean = false,
+)
+
+@Serializable
+data class NodeApproval(
+    val id: String,
+    val kind: String,
+    val detail: String,
+    @SerialName("content_hash") val contentHash: String,
+)
+
+@Serializable
+data class ApprovalPage(val items: List<NodeApproval>)
+
+@Serializable
+data class NodeApprovalDecision(val id: String, val approved: Boolean)
 
 @Serializable
 data class NodeCommand(

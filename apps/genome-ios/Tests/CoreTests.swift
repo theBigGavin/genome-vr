@@ -48,7 +48,11 @@ struct CoreTests {
             let url = request.url!
             switch url.path {
             case "/v1/version":
-                return Data(#"{"command_submission":true}"#.utf8)
+                return Data(#"{"command_submission":true,"remote_approval":true}"#.utf8)
+            case "/v1/approvals":
+                return Data(#"{"items":[{"id":"approval-1","kind":"write","detail":"原变更","content_hash":"sha256:abc"}]}"#.utf8)
+            case "/v1/approvals/approval-1":
+                return Data(#"{"id":"approval-1","approved":true}"#.utf8)
             case "/v1/commands":
                 return Data(#"{"id":"command-1","status":"waiting_confirmation","message":"提案等待确认","lane_id":null,"proposal_id":"proposal-1"}"#.utf8)
             case "/v1/commands/command-1":
@@ -83,6 +87,11 @@ struct CoreTests {
         try expect(capabilities.commandSubmission, "命令能力解码失败")
         let legacyCapabilities = try JSONDecoder().decode(NodeCapabilities.self, from: Data("{}".utf8))
         try expect(!legacyCapabilities.commandSubmission, "旧节点缺少能力字段时必须保持只读")
+        try expect(capabilities.remoteApproval && !legacyCapabilities.remoteApproval, "审批能力或默认值错误")
+        let approvals = try await client.approvals()
+        try expect(approvals.first?.contentHash == "sha256:abc", "审批内容哈希解码失败")
+        let decision = try await client.resolveApproval(id: "approval-1", approved: true, contentHash: "sha256:abc")
+        try expect(decision.approved, "审批裁决未按原值返回")
         let command = try await client.submitCommand(id: "command-1", objective: "测试任务")
         try expect(command.proposalId == "proposal-1", "提交命令未返回原提案")
         let stored = try await client.commandStatus(id: "command-1")
@@ -193,6 +202,14 @@ private struct PreviewNodeClient: NodeClient {
 
     func commandStatus(id: String) async throws -> NodeCommand {
         NodeCommand(id: id, status: "waiting_confirmation", message: "等待确认", laneId: nil, proposalId: "proposal-1")
+    }
+
+    func approvals() async throws -> [NodeApproval] {
+        []
+    }
+
+    func resolveApproval(id: String, approved: Bool, contentHash: String) async throws -> NodeApprovalDecision {
+        NodeApprovalDecision(id: id, approved: approved)
     }
 
     func status() async throws -> NodeStatus {

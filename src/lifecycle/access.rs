@@ -75,6 +75,8 @@ pub async fn listen(
     let commands = Router::new()
         .route("/v1/commands", post(submit_command))
         .route("/v1/commands/{id}", get(command_status))
+        .route("/v1/approvals", get(pending_approvals))
+        .route("/v1/approvals/{id}", post(resolve_approval))
         .route_layer(from_fn_with_state(state.clone(), authorize))
         .layer(DefaultBodyLimit::max(16 * 1024))
         .layer(
@@ -110,12 +112,16 @@ async fn version(State(state): State<AccessState>) -> Json<serde_json::Value> {
     if state.config.command_submission {
         capabilities.extend(["command_submit", "command_status"]);
     }
+    if state.config.remote_approval {
+        capabilities.extend(["approval_list", "approval_decision"]);
+    }
     Json(serde_json::json!({
         "protocol": PROTOCOL_VERSION,
         "supported_protocols": [PROTOCOL_VERSION],
         "version": env!("CARGO_PKG_VERSION"),
-        "read_only": !state.config.command_submission,
+        "read_only": !(state.config.command_submission || state.config.remote_approval),
         "command_submission": state.config.command_submission,
+        "remote_approval": state.config.remote_approval,
         "capabilities": capabilities,
     }))
 }
@@ -317,9 +323,57 @@ async fn command_request(
         "command_conflict" => (StatusCode::CONFLICT, "command_conflict"),
         "invalid_command_id" => (StatusCode::BAD_REQUEST, "invalid_command_id"),
         "invalid_objective" => (StatusCode::BAD_REQUEST, "invalid_objective"),
+        "approval_not_found" => (StatusCode::NOT_FOUND, "approval_not_found"),
+        "approval_conflict" | "approval_already_decided" => {
+            (StatusCode::CONFLICT, "approval_conflict")
+        }
+        "approval_unavailable" => (StatusCode::SERVICE_UNAVAILABLE, "approval_unavailable"),
         _ => (StatusCode::BAD_REQUEST, "command_rejected"),
     };
     Err(AccessError::new(status, error_code, response.message))
+}
+
+#[derive(Deserialize)]
+struct ResolveApprovalBody {
+    approved: bool,
+    content_hash: String,
+}
+
+async fn pending_approvals(
+    State(state): State<AccessState>,
+) -> Result<Json<serde_json::Value>, AccessError> {
+    ensure_remote_approval(&state)?;
+    let response = command_request(&state, DaemonRequest::Approvals).await?;
+    Ok(Json(serde_json::json!({"items": response.data})))
+}
+
+async fn resolve_approval(
+    State(state): State<AccessState>,
+    Path(id): Path<String>,
+    Json(body): Json<ResolveApprovalBody>,
+) -> Result<Json<serde_json::Value>, AccessError> {
+    ensure_remote_approval(&state)?;
+    let response = command_request(
+        &state,
+        DaemonRequest::RemoteApprove {
+            id,
+            approved: body.approved,
+            content_hash: body.content_hash,
+        },
+    )
+    .await?;
+    Ok(Json(response.data))
+}
+
+fn ensure_remote_approval(state: &AccessState) -> Result<(), AccessError> {
+    if state.config.remote_approval {
+        return Ok(());
+    }
+    Err(AccessError::new(
+        StatusCode::FORBIDDEN,
+        "approvals_disabled",
+        "节点未开启远程审批；请显式设置 gateway.remote_approval = true",
+    ))
 }
 
 fn page_limit(state: &AccessState, requested: Option<usize>) -> Result<usize, AccessError> {

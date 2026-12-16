@@ -15,6 +15,10 @@ final class AppModel {
     var commandDraft: CommandDraft?
     var isSubmitting = false
     var commandMessage: String?
+    var showingApprovals = false
+    var approvals: [NodeApproval] = []
+    var isLoadingApprovals = false
+    var approvalMessage: String?
 
     private let profileStore: ProfileStore
     private let keychain: KeychainStore
@@ -124,6 +128,50 @@ final class AppModel {
         isSubmitting = false
     }
 
+    func showApprovals() {
+        guard nodes.remoteApproval else { return }
+        showingApprovals = true
+        Task { await refreshApprovals() }
+    }
+
+    func dismissApprovals() {
+        showingApprovals = false
+    }
+
+    func refreshApprovals() async {
+        guard let profile, nodes.remoteApproval else { return }
+        isLoadingApprovals = true
+        do {
+            let records = try await nodes.approvals()
+            guard profile.id == self.profile?.id else { return }
+            approvals = records
+            approvalMessage = nil
+        } catch {
+            guard profile.id == self.profile?.id else { return }
+            approvalMessage = error.localizedDescription
+        }
+        isLoadingApprovals = false
+    }
+
+    func resolveApproval(_ approval: NodeApproval, approved: Bool) async {
+        guard let profile, nodes.remoteApproval else { return }
+        isLoadingApprovals = true
+        do {
+            let decision = try await nodes.resolveApproval(
+                id: approval.id,
+                approved: approved,
+                contentHash: approval.contentHash
+            )
+            guard profile.id == self.profile?.id else { return }
+            approvals.removeAll { $0.id == approval.id }
+            approvalMessage = decision.approved ? "已批准原请求" : "已拒绝原请求"
+        } catch {
+            guard profile.id == self.profile?.id else { return }
+            approvalMessage = error.localizedDescription
+        }
+        isLoadingApprovals = false
+    }
+
     func selectNode(_ id: String) {
         guard let selected = profiles.first(where: { $0.id == id }), selected.id != profile?.id else { return }
         do {
@@ -136,6 +184,10 @@ final class AppModel {
             commandDraft = nil
             commandMessage = nil
             isSubmitting = false
+            showingApprovals = false
+            approvals = []
+            approvalMessage = nil
+            isLoadingApprovals = false
             Task { await connect() }
         } catch {
             connectionError = "无法保存节点选择：\(error.localizedDescription)"
@@ -236,6 +288,14 @@ private struct UnavailableNodeClient: NodeClient {
     }
 
     func commandStatus(id: String) async throws -> NodeCommand {
+        throw AppError.visitorUnavailable
+    }
+
+    func approvals() async throws -> [NodeApproval] {
+        throw AppError.visitorUnavailable
+    }
+
+    func resolveApproval(id: String, approved: Bool, contentHash: String) async throws -> NodeApprovalDecision {
         throw AppError.visitorUnavailable
     }
 

@@ -7,6 +7,8 @@ protocol NodeClient: Sendable {
     func sessionEvents(id: String, after: UInt64?, limit: Int) async throws -> EventPage<SessionEventSummary>
     func submitCommand(id: String, objective: String) async throws -> NodeCommand
     func commandStatus(id: String) async throws -> NodeCommand
+    func approvals() async throws -> [NodeApproval]
+    func resolveApproval(id: String, approved: Bool, contentHash: String) async throws -> NodeApprovalDecision
 }
 
 struct HTTPNodeClient: NodeClient {
@@ -87,6 +89,21 @@ struct HTTPNodeClient: NodeClient {
         try await get("/v1/commands/\(id)", query: [])
     }
 
+    func approvals() async throws -> [NodeApproval] {
+        let page: ApprovalPage = try await get("/v1/approvals", query: [])
+        return page.items
+    }
+
+    func resolveApproval(id: String, approved: Bool, contentHash: String) async throws -> NodeApprovalDecision {
+        try await send(
+            "/v1/approvals/\(id)",
+            method: "POST",
+            query: [],
+            body: ["approved": approved, "content_hash": contentHash],
+            timeout: 30
+        )
+    }
+
     private func get<Model: Decodable>(_ path: String, query: [URLQueryItem]) async throws -> Model {
         try await send(path, method: "GET", query: query, body: nil, timeout: 10)
     }
@@ -95,7 +112,7 @@ struct HTTPNodeClient: NodeClient {
         _ path: String,
         method: String,
         query: [URLQueryItem],
-        body: [String: String]?,
+        body: [String: Any]?,
         timeout: TimeInterval
     ) async throws -> Model {
         var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false)
@@ -111,7 +128,7 @@ struct HTTPNodeClient: NodeClient {
         request.setValue("1", forHTTPHeaderField: "X-Genome-Protocol")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         if let body {
-            request.httpBody = try JSONEncoder().encode(body)
+            request.httpBody = try JSONSerialization.data(withJSONObject: body)
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         }
         let (data, response) = try await session.data(for: request)

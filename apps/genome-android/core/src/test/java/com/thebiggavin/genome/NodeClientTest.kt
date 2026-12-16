@@ -106,6 +106,7 @@ class NodeClientTest {
     fun missingCommandCapabilityRemainsReadOnly() {
         val capabilities = GenomeJson.decodeFromString(NodeCapabilities.serializer(), "{}")
         assertTrue(!capabilities.commandSubmission)
+        assertTrue(!capabilities.remoteApproval)
     }
 
     @Test
@@ -134,6 +135,32 @@ class NodeClientTest {
                 assertTrue(request.body.readUtf8().contains("command-1"))
             }
             assertEquals("GET", server.takeRequest().method)
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun remoteApprovalPreservesContentHashAndDecision() = runBlocking {
+        val server = MockWebServer()
+        server.enqueue(json("""{"command_submission":false,"remote_approval":true}"""))
+        server.enqueue(json("""{"items":[{"id":"approval-1","kind":"write","detail":"原变更","content_hash":"sha256:abc"}]}"""))
+        server.enqueue(json("""{"id":"approval-1","approved":true}"""))
+        server.start()
+        try {
+            val client = HttpNodeClient(
+                server.url("/").toString(), "synthetic-token", OkHttpClient(), OkHttpClient(),
+            )
+            assertTrue(client.capabilities().remoteApproval)
+            assertEquals("sha256:abc", client.approvals().first().contentHash)
+            assertTrue(client.resolveApproval("approval-1", true, "sha256:abc").approved)
+            assertEquals("GET", server.takeRequest().method)
+            assertEquals("GET", server.takeRequest().method)
+            val decision = server.takeRequest()
+            assertEquals("POST", decision.method)
+            val body = decision.body.readUtf8()
+            assertTrue(body.contains("sha256:abc"))
+            assertTrue(body.contains("\"approved\":true"))
         } finally {
             server.shutdown()
         }

@@ -1067,6 +1067,33 @@ async fn command_submission_is_disabled_by_default() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn remote_approval_is_disabled_by_default() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let mut config = fixture.paths.load_config()?.gateway;
+    config.enabled = true;
+    config.bind = "127.0.0.1:0".to_owned();
+    config.auth_token = Some("disabled-approval-token".to_owned());
+    let (address, server) =
+        genome_vr::lifecycle::access::listen(fixture.paths.clone(), config).await?;
+    let task = tokio::spawn(server);
+    let response = reqwest::Client::builder()
+        .no_proxy()
+        .build()?
+        .get(format!("http://{address}/v1/approvals"))
+        .header("authorization", "Bearer disabled-approval-token")
+        .header("x-genome-protocol", "1")
+        .send()
+        .await?;
+    assert_eq!(response.status(), reqwest::StatusCode::FORBIDDEN);
+    assert_eq!(
+        response.json::<serde_json::Value>().await?["error"]["code"],
+        "approvals_disabled"
+    );
+    task.abort();
+    Ok(())
+}
+
+#[tokio::test]
 async fn command_submission_is_idempotent_and_returns_the_original_proposal() -> anyhow::Result<()>
 {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};

@@ -9,6 +9,8 @@ use std::{
 use anyhow::{Context, bail};
 use chrono::Utc;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
@@ -42,6 +44,15 @@ pub struct ApprovalRequest {
     pub id: String,
     pub kind: String,
     pub detail: String,
+    pub content_hash: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RemoteApprovalError {
+    NotFound,
+    AlreadyDecided,
+    ContentConflict,
+    Unavailable,
 }
 
 #[derive(Default)]
@@ -55,13 +66,24 @@ pub struct ApprovalHub {
     state: Arc<(Mutex<ApprovalState>, Condvar)>,
 }
 
+fn approval_content_hash(kind: &str, detail: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(kind.len().to_be_bytes());
+    hasher.update(kind.as_bytes());
+    hasher.update(detail.len().to_be_bytes());
+    hasher.update(detail.as_bytes());
+    format!("sha256:{}", hex::encode(hasher.finalize()))
+}
+
 impl ApprovalHub {
     pub fn request(&self, kind: &str, detail: String) -> bool {
         let id = Uuid::new_v4().to_string();
+        let content_hash = approval_content_hash(kind, &detail);
         let request = ApprovalRequest {
             id: id.clone(),
             kind: kind.to_owned(),
             detail,
+            content_hash,
         };
         let (lock, signal) = &*self.state;
         let mut state = match lock.lock() {
@@ -104,6 +126,30 @@ impl ApprovalHub {
         *decision = Some(approved);
         signal.notify_all();
         true
+    }
+
+    pub(crate) fn resolve_bound(
+        &self,
+        id: &str,
+        approved: bool,
+        content_hash: &str,
+    ) -> Result<(), RemoteApprovalError> {
+        let (lock, signal) = &*self.state;
+        let mut state = lock.lock().map_err(|_| RemoteApprovalError::Unavailable)?;
+        let Some((request, decision)) = state.pending.get_mut(id) else {
+            return Err(RemoteApprovalError::NotFound);
+        };
+        if decision.is_some() {
+            return Err(RemoteApprovalError::AlreadyDecided);
+        }
+        let expected = Sha256::digest(request.content_hash.as_bytes());
+        let provided = Sha256::digest(content_hash.as_bytes());
+        if !bool::from(expected.ct_eq(&provided)) {
+            return Err(RemoteApprovalError::ContentConflict);
+        }
+        *decision = Some(approved);
+        signal.notify_all();
+        Ok(())
     }
 
     pub fn list(&self) -> Vec<ApprovalRequest> {
@@ -403,6 +449,30 @@ async fn handle_connection(
                     data: serde_json::Value::Null,
                 }
             }
+            DaemonRequest::RemoteApprove {
+                id,
+                approved,
+                content_hash,
+            } => match approvals.resolve_bound(&id, approved, &content_hash) {
+                Ok(()) => DaemonResponse {
+                    ok: true,
+                    message: if approved { "远程批准已提交" } else { "远程拒绝已提交" }.to_owned(),
+                    data: serde_json::json!({"id": id, "approved": approved}),
+                },
+                Err(error) => {
+                    let (code, message) = match error {
+                        RemoteApprovalError::NotFound => ("approval_not_found", "审批不存在或已处理"),
+                        RemoteApprovalError::AlreadyDecided => ("approval_already_decided", "审批已被其他客户端处理"),
+                        RemoteApprovalError::ContentConflict => ("approval_conflict", "审批内容已变化，拒绝使用旧内容裁决"),
+                        RemoteApprovalError::Unavailable => ("approval_unavailable", "审批服务暂时不可用"),
+                    };
+                    DaemonResponse {
+                        ok: false,
+                        message: message.to_owned(),
+                        data: serde_json::json!({"code": code}),
+                    }
+                }
+            },
             DaemonRequest::ResolveIntervention { lane_id, resolution } => {
                 let mut state = state.lock().await;
                 let item = state

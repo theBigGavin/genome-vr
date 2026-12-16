@@ -410,3 +410,35 @@ fn service_approval_requires_an_explicit_client_decision() {
     assert!(worker.join().expect("审批线程异常"));
     assert!(hub.list().is_empty());
 }
+
+#[test]
+fn remote_approval_binds_content_and_never_repeats_a_decision() {
+    let hub = daemon::ApprovalHub::default();
+    let waiting = hub.clone();
+    let worker = std::thread::spawn(move || waiting.request("command", "原命令内容".to_owned()));
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let requests = loop {
+        let requests = hub.list();
+        if !requests.is_empty() {
+            break requests;
+        }
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let request = &requests[0];
+    assert!(!request.content_hash.is_empty());
+    assert_eq!(
+        hub.resolve_bound(&request.id, false, "sha256:wrong"),
+        Err(daemon::RemoteApprovalError::ContentConflict)
+    );
+    assert!(!worker.is_finished(), "错误内容不得唤醒原请求");
+    hub.resolve_bound(&request.id, true, &request.content_hash)
+        .expect("原内容应批准成功");
+    assert!(worker.join().expect("审批线程异常"));
+    let repeated = hub.resolve_bound(&request.id, false, &request.content_hash);
+    assert!(matches!(
+        repeated,
+        Err(daemon::RemoteApprovalError::AlreadyDecided | daemon::RemoteApprovalError::NotFound)
+    ));
+    assert!(hub.list().is_empty());
+}

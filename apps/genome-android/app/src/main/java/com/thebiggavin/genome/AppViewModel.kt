@@ -30,6 +30,11 @@ data class AppUiState(
     val commandDraft: CommandDraft? = null,
     val isSubmitting: Boolean = false,
     val commandMessage: String? = null,
+    val remoteApproval: Boolean = false,
+    val showingApprovals: Boolean = false,
+    val approvals: List<NodeApproval> = emptyList(),
+    val isLoadingApprovals: Boolean = false,
+    val approvalMessage: String? = null,
 )
 
 class AppViewModel(
@@ -130,6 +135,55 @@ class AppViewModel(
         }
     }
 
+    fun showApprovals() {
+        if (!state.remoteApproval) return
+        state = state.copy(showingApprovals = true)
+        refreshApprovals()
+    }
+
+    fun dismissApprovals() { state = state.copy(showingApprovals = false) }
+
+    fun refreshApprovals() {
+        val profile = state.profile ?: return
+        val currentClient = client ?: return
+        if (!state.remoteApproval) return
+        state = state.copy(isLoadingApprovals = true)
+        viewModelScope.launch {
+            try {
+                val records = currentClient.approvals()
+                if (state.profile?.id == profile.id) {
+                    state = state.copy(approvals = records, approvalMessage = null)
+                }
+            } catch (error: Throwable) {
+                if (state.profile?.id == profile.id) state = state.copy(approvalMessage = error.message)
+            } finally {
+                if (state.profile?.id == profile.id) state = state.copy(isLoadingApprovals = false)
+            }
+        }
+    }
+
+    fun resolveApproval(approval: NodeApproval, approved: Boolean) {
+        val profile = state.profile ?: return
+        val currentClient = client ?: return
+        if (!state.remoteApproval) return
+        state = state.copy(isLoadingApprovals = true)
+        viewModelScope.launch {
+            try {
+                val decision = currentClient.resolveApproval(approval.id, approved, approval.contentHash)
+                if (state.profile?.id == profile.id) {
+                    state = state.copy(
+                        approvals = state.approvals.filterNot { it.id == approval.id },
+                        approvalMessage = if (decision.approved) "已批准原请求" else "已拒绝原请求",
+                    )
+                }
+            } catch (error: Throwable) {
+                if (state.profile?.id == profile.id) state = state.copy(approvalMessage = error.message)
+            } finally {
+                if (state.profile?.id == profile.id) state = state.copy(isLoadingApprovals = false)
+            }
+        }
+    }
+
     fun selectNode(id: String) {
         if (id == state.profile?.id) return
         try {
@@ -143,6 +197,10 @@ class AppViewModel(
                 commandDraft = null,
                 commandMessage = null,
                 isSubmitting = false,
+                showingApprovals = false,
+                approvals = emptyList(),
+                approvalMessage = null,
+                isLoadingApprovals = false,
             )
             connect()
         } catch (error: Throwable) {
@@ -169,6 +227,7 @@ class AppViewModel(
                 lanes = emptyList(),
                 lastUpdated = null,
                 commandSubmission = false,
+                remoteApproval = false,
                 isConnecting = true,
                 isLoading = false,
                 connectionError = null,
@@ -215,6 +274,7 @@ class AppViewModel(
                     status = result.first,
                     lanes = result.second,
                     commandSubmission = result.third.commandSubmission,
+                    remoteApproval = result.third.remoteApproval,
                     isConnecting = false,
                     isLoading = false,
                     connectionError = null,

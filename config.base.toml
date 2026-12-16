@@ -22,6 +22,8 @@ enabled = false
 bind = "127.0.0.1:18080"
 # 远程定向任务提交默认关闭；开启后仍走节点原提案与确认流程。
 command_submission = false
+# 远程审批独立关闭；提交能力不隐含审批能力。
+remote_approval = false
 command_timeout_ms = 600000
 request_timeout_ms = 5000
 requests_per_second = 20

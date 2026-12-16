@@ -26,6 +26,8 @@ interface NodeClient {
     suspend fun sessionEvents(id: String, after: ULong?, limit: Int): EventPage<SessionEventSummary>
     suspend fun submitCommand(id: String, objective: String): NodeCommand
     suspend fun commandStatus(id: String): NodeCommand
+    suspend fun approvals(): List<NodeApproval>
+    suspend fun resolveApproval(id: String, approved: Boolean, contentHash: String): NodeApprovalDecision
 }
 
 class HttpNodeClient(
@@ -84,6 +86,30 @@ class HttpNodeClient(
     }
 
     override suspend fun commandStatus(id: String): NodeCommand = get("/v1/commands/$id", emptyMap())
+
+    override suspend fun approvals(): List<NodeApproval> {
+        val page: ApprovalPage = get("/v1/approvals", emptyMap())
+        return page.items
+    }
+
+    override suspend fun resolveApproval(id: String, approved: Boolean, contentHash: String): NodeApprovalDecision {
+        val payload = buildJsonObject {
+            put("approved", approved)
+            put("content_hash", contentHash)
+        }
+        val request = Request.Builder()
+            .url(baseUrl.toHttpUrl().newBuilder().encodedPath("/v1/approvals/$id").build())
+            .post(
+                GenomeJson.encodeToString(JsonObject.serializer(), payload)
+                    .toRequestBody("application/json".toMediaType())
+            )
+            .header("Authorization", "Bearer $token")
+            .header("X-Genome-Protocol", "1")
+            .header("Accept", "application/json")
+            .build()
+        val response = execute(request, command = true)
+        return GenomeJson.decodeFromString(NodeApprovalDecision.serializer(), response)
+    }
 
     private suspend inline fun <reified T> get(path: String, query: Map<String, String>): T =
         get(path, query, serializer())

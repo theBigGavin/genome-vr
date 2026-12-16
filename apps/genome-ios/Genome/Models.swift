@@ -8,19 +8,39 @@ struct CommandDraft: Codable, Equatable, Sendable {
 
 struct NodeCapabilities: Decodable, Equatable, Sendable {
     let commandSubmission: Bool
+    let remoteApproval: Bool
 
-    init(commandSubmission: Bool) {
+    init(commandSubmission: Bool, remoteApproval: Bool = false) {
         self.commandSubmission = commandSubmission
+        self.remoteApproval = remoteApproval
     }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         commandSubmission = try container.decodeIfPresent(Bool.self, forKey: .commandSubmission) ?? false
+        remoteApproval = try container.decodeIfPresent(Bool.self, forKey: .remoteApproval) ?? false
     }
 
     private enum CodingKeys: String, CodingKey {
         case commandSubmission
+        case remoteApproval
     }
+}
+
+struct NodeApproval: Decodable, Equatable, Identifiable, Sendable {
+    let id: String
+    let kind: String
+    let detail: String
+    let contentHash: String
+}
+
+struct NodeApprovalDecision: Decodable, Equatable, Sendable {
+    let id: String
+    let approved: Bool
+}
+
+struct ApprovalPage: Decodable, Sendable {
+    let items: [NodeApproval]
 }
 
 struct NodeCommand: Decodable, Equatable, Identifiable, Sendable {

@@ -14,6 +14,14 @@ struct PreviewNodeClient: NodeClient {
         NodeCommand(id: id, status: "waiting_confirmation", message: "预览提案等待确认", laneId: nil, proposalId: "preview-proposal")
     }
 
+    func approvals() async throws -> [NodeApproval] {
+        []
+    }
+
+    func resolveApproval(id: String, approved: Bool, contentHash: String) async throws -> NodeApprovalDecision {
+        NodeApprovalDecision(id: id, approved: approved)
+    }
+
     func status() async throws -> NodeStatus {
         try await Task.sleep(for: .milliseconds(150))
         return NodeStatus(

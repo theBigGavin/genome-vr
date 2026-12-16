@@ -83,6 +83,7 @@ pub struct GatewayConfig {
     pub bind: String,
     pub auth_token: Option<String>,
     pub command_submission: bool,
+    pub remote_approval: bool,
     pub command_timeout_ms: u64,
     pub request_timeout_ms: u64,
     pub requests_per_second: u32,
@@ -97,6 +98,7 @@ impl Default for GatewayConfig {
             bind: "127.0.0.1:18080".to_owned(),
             auth_token: None,
             command_submission: false,
+            remote_approval: false,
             command_timeout_ms: 600_000,
             request_timeout_ms: 5_000,
             requests_per_second: 20,
@@ -688,6 +690,7 @@ model = "test"
         let defaults = Config::load_layers(std::slice::from_ref(&path))?;
         assert!(!defaults.gateway.enabled);
         assert!(!defaults.gateway.command_submission);
+        assert!(!defaults.gateway.remote_approval);
         assert_eq!(defaults.gateway.command_timeout_ms, 600_000);
         assert_eq!(defaults.gateway.bind, "127.0.0.1:18080");
         assert_eq!(defaults.gateway.max_page_size, 100);

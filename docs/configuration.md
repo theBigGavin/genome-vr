@@ -243,7 +243,7 @@ default = "/path/to/your/project"
 
 `[gateway]` 控制可选的节点 HTTP 接口，默认 `enabled = false`，不监听 TCP。`bind` 只接受数字 loopback `IP:端口`，默认 `127.0.0.1:18080`；启用时必须在本地扩展中设置至少 16 字符的独立 `auth_token`，不得写入入库配置。
 
-`request_timeout_ms`、`requests_per_second` 和 `burst` 必须大于零；`max_page_size` 必须在 1–500，默认 100。`command_submission` 默认 `false`，只有显式 `true` 才允许当前 Session 的定向任务提交与命令状态查询。`command_timeout_ms` 独立控制命令路由，默认 600,000 ms；普通读取仍使用 `request_timeout_ms`。HTTP 命令超时不等于节点取消，客户端用同一 ID 查询或重试。
+`request_timeout_ms`、`requests_per_second`、`burst` 和 `command_timeout_ms` 必须大于零；`max_page_size` 必须在 1–500，默认 100。`command_submission` 默认 `false`，只有显式 `true` 才允许当前 Session 的定向任务提交与命令状态查询。`remote_approval` 也默认 `false`，独立控制审批详情和裁决，不继承提交开关。`command_timeout_ms` 独立控制命令路由，默认 600,000 ms；普通读取仍使用 `request_timeout_ms`。HTTP 命令超时不等于节点取消，客户端用同一 ID 查询或重试。
 
 模型配置向导会保留该表，`config show` 显示生效值、提交开关和两类超时，token 只显示“已配置（隐藏）”。修改后需要重启服务，doctor 会检查已启用网关的真实认证读取。
 

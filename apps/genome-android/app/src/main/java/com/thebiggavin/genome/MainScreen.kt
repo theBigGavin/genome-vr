@@ -68,6 +68,11 @@ fun MainScreen(model: AppViewModel) {
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = DesignTokens.background()),
                 actions = {
                     IconButton(
+                        onClick = model::showApprovals,
+                        enabled = state.remoteApproval && !state.isConnecting,
+                        modifier = Modifier.testTag("show-approvals-button"),
+                    ) { Icon(Icons.Default.CheckCircle, contentDescription = "远程审批") }
+                    IconButton(
                         onClick = model::showCommand,
                         enabled = state.commandSubmission && !state.isConnecting,
                         modifier = Modifier.testTag("show-command-button"),
@@ -158,6 +163,7 @@ fun MainScreen(model: AppViewModel) {
     }
     if (state.showingSettings) NodeSettingsDialog(model)
     if (state.showingCommand) CommandDialog(model)
+    if (state.showingApprovals) ApprovalsDialog(model)
 }
 
 @Composable

@@ -20,6 +20,7 @@ requests_per_second = 20
 burst = 40
 max_page_size = 100
 command_submission = false
+remote_approval = false
 command_timeout_ms = 600000
 ```
 
@@ -30,6 +31,7 @@ command_timeout_ms = 600000
 - `requests_per_second` / `burst`：所有受保护请求的共享令牌桶速率与突发额度，未认证和版本错误也计数；
 - `max_page_size`：每页上限，允许范围为 1–500，默认 100；
 - `command_submission`：默认 `false`，只有显式 `true` 才允许提交和查询远程命令；
+- `remote_approval`：默认 `false`，只有显式 `true` 才允许读取审批详情和批准／拒绝；不继承提交开关；
 - `command_timeout_ms`：命令路由的独立超时，默认 600,000 ms。HTTP 超时不等于节点取消；客户端可使用相同 ID 查询或重试。
 
 修改后执行 `genome service restart`，再运行 `genome doctor --require-service`。启用状态下 doctor 会直连 `/v1/status`，校验 Bearer 凭据和节点版本，不经过系统代理。`config show` 显示提交开关和超时，但隐藏 token。
@@ -43,7 +45,7 @@ Authorization: Bearer <gateway.auth_token>
 X-Genome-Protocol: 1
 ```
 
-缺少或错误凭据返回 401。省略版本头暂时按 1 处理；显式传入不支持的版本返回 400。`/v1/version` 无需凭据，返回节点版本、协议、能力清单和 `command_submission` 布尔值。旧节点没有该字段时，客户端必须按 `false` 处理，保持只读。
+缺少或错误凭据返回 401。省略版本头暂时按 1 处理；显式传入不支持的版本返回 400。`/v1/version` 无需凭据，返回节点版本、协议、能力清单以及 `command_submission`、`remote_approval` 布尔值。旧节点缺少任一字段时，客户端必须按 `false` 处理对应能力，保持只读。
 
 ```bash
 curl -s http://127.0.0.1:18080/v1/version
@@ -96,7 +98,29 @@ Session 不返回完整消息或工具参数；工作单不返回完整输入；
 
 这是当前 Session 的命令提交，不是跨 Session 隔离队列。需要指定其他 Session 或工作区时，必须另行设计显式语义，不能通过全局切换静默影响其他客户端。
 
-## 6. 分页与事件游标
+## 6. 远程审批
+
+只有显式设置 `remote_approval = true` 才开放；未开启时返回 403 `approvals_disabled`：
+
+| 方法 | 路径 | 语义 |
+|---|---|---|
+| GET | `/v1/approvals` | 返回当前待审批请求的 ID、类型、详情和内容哈希 |
+| POST | `/v1/approvals/{id}` | 用原请求 ID、批准布尔值和内容哈希裁决 |
+
+裁决正文：
+
+```json
+{
+  "approved": true,
+  "content_hash": "sha256:实际请求返回的完整哈希"
+}
+```
+
+哈希由 broker 使用请求类型和详情的长度前缀字节计算。客户端必须展示详情，不得由 frps 或模型自动批准。错误哈希返回 409，已处理或不存在的请求返回 404／409；重复裁决不会再次唤醒工具。批准或拒绝只通知原来的 Condvar 等待者，不创建新工具调用。
+
+审批内容可能是敏感差异或命令，未开启时不提供详情数组。远程审批不修改提案确认语义，也不提供任意命令执行。
+
+## 7. 分页与事件游标
 
 分页响应统一包含 `items`、`next_cursor` 和 `has_more`：
 
@@ -109,12 +133,12 @@ Session 不返回完整消息或工具参数；工作单不返回完整输入；
 
 `has_more = true` 时使用返回的游标继续；不要假设时间戳唯一。游标分页减少插入时重复／遗漏，但这不是跨资源快照或分布式事务。
 
-## 7. 错误与资源边界
+## 8. 错误与资源边界
 
-错误正文统一为 `{"error":{"code":"...","message":"..."}}`。常见状态为：400 参数／游标／版本错误，401 未认证，403 命令能力未开启，404 命令不存在，405 方法不允许，409 命令 ID 冲突，429 限流，502 本机 daemon 不可达，504 请求超时。429 带 `Retry-After: 1`。
+错误正文统一为 `{"error":{"code":"...","message":"..."}}`。常见状态为：400 参数／游标／版本错误，401 未认证，403 命令或审批能力未开启，404 命令／审批不存在，405 方法不允许，409 命令或审批内容冲突，429 限流，502 本机 daemon 不可达，504 请求超时。429 带 `Retry-After: 1`。
 
-普通读取请求体上限为 1 KiB，命令提交为 16 KiB。读取与命令使用各自配置的超时。读取结果有页大小、摘要长度、日志文件数和 Session 单行上限。它们控制访问层资源，不是全局 Token、磁盘或长期队列预算。
+普通读取请求体上限为 1 KiB，命令提交与审批裁决为 16 KiB。读取与命令使用各自配置的超时。读取结果有页大小、摘要长度、日志文件数和 Session 单行上限。它们控制访问层资源，不是全局 Token、磁盘或长期队列预算。
 
-## 8. 与手机场景的关系
+## 9. 与手机场景的关系
 
-本接口是 STCP visitor 的节点端目标，不包含 frpc。iOS 与 Android 支持多节点注册、选择和显式开启后的定向提交；ZTE 与 iOS 模拟器均有真实双节点读取和命令幂等证据。iPhone 真机、长期后台和功耗仍未完成，远程审批和跨机执行仍是后续阶段。完整边界见[手机 App 内嵌 frpc 管理设备集群](scenarios/app-cluster.md)。
+本接口是 STCP visitor 的节点端目标，不包含 frpc。iOS 与 Android 支持多节点、定向提交及显式开启的远程审批；ZTE 与 iOS 模拟器均有真实双节点、命令幂等和原工具审批证据。iPhone 真机、长期后台和功耗仍未完成，跨机执行仍是后续阶段。完整边界见[手机 App 内嵌 frpc 管理设备集群](scenarios/app-cluster.md)。

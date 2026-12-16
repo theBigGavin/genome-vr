@@ -8,6 +8,7 @@ final class NodeStore {
     private(set) var phase: LoadPhase = .idle
     private(set) var lastUpdated: Date?
     private(set) var commandSubmission = false
+    private(set) var remoteApproval = false
 
     private var client: any NodeClient
     private var generation = 0
@@ -29,6 +30,7 @@ final class NodeStore {
         phase = .idle
         lastUpdated = nil
         commandSubmission = false
+        remoteApproval = false
     }
 
     func useClient(_ client: any NodeClient) {
@@ -40,6 +42,7 @@ final class NodeStore {
         phase = .idle
         lastUpdated = nil
         commandSubmission = false
+        remoteApproval = false
         refresh()
     }
 
@@ -67,6 +70,20 @@ final class NodeStore {
         return try await client.commandStatus(id: id)
     }
 
+    func approvals() async throws -> [NodeApproval] {
+        guard remoteApproval else {
+            throw AppError.invalidProfile("节点未开启远程审批")
+        }
+        return try await client.approvals()
+    }
+
+    func resolveApproval(id: String, approved: Bool, contentHash: String) async throws -> NodeApprovalDecision {
+        guard remoteApproval else {
+            throw AppError.invalidProfile("节点未开启远程审批")
+        }
+        return try await client.resolveApproval(id: id, approved: approved, contentHash: contentHash)
+    }
+
     func fail(_ error: Error) {
         refreshTask?.cancel()
         generation += 1
@@ -83,6 +100,7 @@ final class NodeStore {
             self.status = result.0
             self.lanes = result.1
             commandSubmission = result.2.commandSubmission
+            remoteApproval = result.2.remoteApproval
             phase = .ready
             lastUpdated = Date()
         } catch is CancellationError {

@@ -99,6 +99,28 @@ final class NodeFlowUITests: XCTestCase {
         XCTAssertNotNil(firstDuplicate)
         XCTAssertEqual(firstDuplicate, secondDuplicate)
 
+        print("GENOME_TEST_APPROVAL_READY")
+        let pending = try await waitForApproval(token: token)
+        let wrong = try await decideDirect(
+            id: pending.id, approved: false, contentHash: "sha256:wrong", token: token
+        )
+        XCTAssertEqual(wrong, 409)
+        app.buttons["show-approvals-button"].tap()
+        let approve = app.buttons["approve-\(pending.id)"]
+        XCTAssertTrue(approve.waitForExistence(timeout: 10), "审批页没有原请求")
+        approve.tap()
+        let approvalMessage = app.staticTexts["approval-message"]
+        for _ in 0..<30 {
+            if approvalMessage.exists && approvalMessage.label.contains("已批准") { break }
+            Thread.sleep(forTimeInterval: 1)
+        }
+        XCTAssertTrue(approvalMessage.exists && approvalMessage.label.contains("已批准"))
+        let repeated = try await decideDirect(
+            id: pending.id, approved: false, contentHash: pending.contentHash, token: token
+        )
+        XCTAssertTrue(repeated == 404 || repeated == 409)
+        app.buttons["close-approvals"].tap()
+
         app.buttons["node-switcher"].tap()
         app.buttons["select-node-mini1"].tap()
         try waitForNode(app, name: "mini1", model: "qwen3.8-flash-next-iq3_s")
@@ -142,6 +164,19 @@ final class NodeFlowUITests: XCTestCase {
             configureSettings(app)
         } else {
             XCTAssertTrue(app.buttons["refresh-button"].waitForExistence(timeout: 10))
+            let currentMini = app.descendants(matching: .any)
+                .matching(NSPredicate(format: "label CONTAINS %@", "mini1"))
+                .firstMatch
+            if !currentMini.exists {
+                app.buttons["node-switcher"].tap()
+                let selectMini = app.buttons["select-node-mini1"]
+                if selectMini.waitForExistence(timeout: 5) {
+                    selectMini.tap()
+                } else {
+                    app.buttons["settings-button"].tap()
+                    configureSettings(app)
+                }
+            }
         }
         try waitForSync(app)
         return app
@@ -245,6 +280,40 @@ final class NodeFlowUITests: XCTestCase {
         let actual = field.value as? String ?? ""
         let normalized = actual.replacingOccurrences(of: ",", with: "")
         XCTAssertEqual(normalized, text, "输入框 \(field.identifier) 的内容未正确提交")
+    }
+
+    private func waitForApproval(token: String) async throws -> (id: String, contentHash: String) {
+        for _ in 0..<90 {
+            var request = URLRequest(url: URL(string: "http://127.0.0.1:28081/v1/approvals")!)
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            request.setValue("1", forHTTPHeaderField: "X-Genome-Protocol")
+            let (data, response) = try await URLSession(configuration: .ephemeral).data(for: request)
+            if (response as? HTTPURLResponse)?.statusCode == 200 {
+                let body = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+                if let first = (body?["items"] as? [[String: Any]])?.first,
+                   let id = first["id"] as? String,
+                   let hash = first["content_hash"] as? String {
+                    XCTAssertTrue((first["detail"] as? String)?.contains("remote-approval.txt") == true)
+                    return (id, hash)
+                }
+            }
+            Thread.sleep(forTimeInterval: 1)
+        }
+        throw UnexpectedUIState(message: "节点未产生真实工具审批")
+    }
+
+    private func decideDirect(id: String, approved: Bool, contentHash: String, token: String) async throws -> Int {
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:28081/v1/approvals/\(id)")!)
+        request.httpMethod = "POST"
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue("1", forHTTPHeaderField: "X-Genome-Protocol")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: [
+            "approved": approved,
+            "content_hash": contentHash,
+        ])
+        let (_, response) = try await URLSession(configuration: .ephemeral).data(for: request)
+        return (response as? HTTPURLResponse)?.statusCode ?? 0
     }
 
     private func submitDirect(id: String, objective: String, token: String) async throws -> String? {

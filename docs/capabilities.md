@@ -29,7 +29,7 @@ genome report efficiency
 | 文件与命令审批 | 宿主审批器；服务使用 `approvals` / `approve` | 写入和命令默认需要明确批准 | 只能批准或拒绝具体请求，没有全局“关闭审批” |
 | 后台执行 | 安装并运行 `genomed`；确认提案后由服务接管 | 退出客户端不取消后台任务 | 停止服务会停止新执行；恢复仍按原 DAG 和确认进行 |
 | Evidence 与证据时效 | WorkStore 和宿主验收器 | 始终启用 | 不提供关闭开关；不能绕过当前工作单、真实结果或时序要求 |
-| loopback 节点网关 | `[gateway]` 的 `enabled`、`bind`、`auth_token`、`command_submission` 与两类超时 | 默认关闭且只读 | 仅在 loopback 启用；必须配置独立 token；远程提交需单独开启，仍走原提案确认 |
+| loopback 节点网关 | `[gateway]` 的 `enabled`、`bind`、`auth_token`、`command_submission`、`remote_approval` 与两类超时 | 默认关闭且只读 | 仅在 loopback 启用；必须配置独立 token；提交与审批分别显式开启，审批绑定原 ID 和内容哈希 |
 | iOS 多节点客户端 | `apps/genome-ios/`；节点配置在 App 内，凭据在 Keychain，草稿本地持久化 | 多节点只读与定向提交；模拟器双节点和命令幂等已验收 | 远程审批未提供；iPhone 真机、长期后台和功耗仍待验收 |
 | Android 多节点客户端 | `apps/genome-android/`；凭据由 Android Keystore 加密，草稿按节点保存 | ZTE 真机已验证多节点与定向命令幂等；JVM 核心测试覆盖协议 | 远程审批未提供；不把模拟器或 iOS 结果移植为 Android 真机证据 |
 | 双端设计 token | `apps/design-tokens.json` 与双端 `DesignTokens` | 颜色、间距、圆角和组件尺寸同源 | 字体使用原生动态层级；一致不等于强迫导航控件相同 |

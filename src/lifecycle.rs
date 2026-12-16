@@ -314,6 +314,11 @@ pub enum DaemonRequest {
         id: String,
         approved: bool,
     },
+    RemoteApprove {
+        id: String,
+        approved: bool,
+        content_hash: String,
+    },
     ResolveIntervention {
         lane_id: String,
         resolution: String,

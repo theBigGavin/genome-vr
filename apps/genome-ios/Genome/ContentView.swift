@@ -46,6 +46,14 @@ struct ContentView: View {
             .toolbar {
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     Button {
+                        model.showApprovals()
+                    } label: {
+                        Image(systemName: "checkmark.shield")
+                    }
+                    .accessibilityLabel("远程审批")
+                    .accessibilityIdentifier("show-approvals-button")
+                    .disabled(!model.nodes.remoteApproval || model.isConnecting)
+                    Button {
                         model.showCommand()
                     } label: {
                         Image(systemName: "plus")
@@ -104,6 +112,12 @@ struct ContentView: View {
                 set: { model.showingCommand = $0 }
             )) {
                 CommandView(model: model)
+            }
+            .sheet(isPresented: Binding(
+                get: { model.showingApprovals },
+                set: { model.showingApprovals = $0 }
+            )) {
+                ApprovalsView(model: model)
             }
         }
         .tint(DesignTokens.accent)

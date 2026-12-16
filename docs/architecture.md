@@ -25,7 +25,7 @@ Genome 解决的是长期协作问题，而不只是单次提示词补全：
 
 本地 TUI 与附着 TUI 复用同一 Ratatui 呈现层，genomed 持有配置、工具、Skill、MCP、Session、Orchestrator 和恢复逻辑。流式协议发送模型文本、阶段、工具事件、后台事件和完成事件；客户端断开只停止写回，不取消主请求或后台 Lane。服务统一消费后台完成事件，先把成功或失败写入发起任务的 Session，再向附着的客户端广播，不依赖后续对话触发持久化。服务审批通过 broker 投递给客户端，超时或未知审批 ID 均拒绝。服务使用 `LocalSet` 在同一本地执行上下文持有非 `Sync` 的 SQLite / Orchestrator 状态，不把它强行跨线程共享。欢迎页使用内嵌的 Chafa 真彩色 ANSI 素材，`ansi-to-tui` 负责样式转换，并根据终端尺寸选择完整或紧凑图，不引入运行时图片或 Chafa 依赖。安装目录由 `AppPaths` 统一裁决；源码运行保留仓库配置，安装运行使用用户数据目录。
 
-可选的 loopback 网关由 genomed 同生命周期托管。HTTP 层处理认证、版本协商、限流、独立读取／命令超时和分页参数，再通过现有 Unix Socket 调用 genomed；它不直接打开数据库。默认只有只读命令，显式 `command_submission` 才把定向目标交给现有 Prompt 主干，并在 WorkStore 持久化幂等记录。`read_api` 子模块负责从 WorkStore 和 Session 生成有界摘要；远程审批和产物写入仍未开放。
+可选的 loopback 网关由 genomed 同生命周期托管。HTTP 层处理认证、版本协商、限流、独立读取／命令超时和分页参数，再通过现有 Unix Socket 调用 genomed；它不直接打开数据库。默认只有只读命令，显式 `command_submission` 才把定向目标交给现有 Prompt 主干，并在 WorkStore 持久化幂等记录。独立 `remote_approval` 才开放审批详情和内容绑定裁决，批准只唤醒原工具等待者。`read_api` 负责有界摘要；产物下载和跨机执行仍未开放。
 
 ```text
 用户 / TUI / 服务客户端
@@ -159,7 +159,7 @@ Genome 解决的是长期协作问题，而不只是单次提示词补全：
 
 ## 9. 当前架构限制
 
-- 各 Genome 节点仍是独立宿主，尚不具备分布式调度和多机租约；[手机 App + frps 组网](scenarios/app-cluster.md) 支持多节点查看及显式开启的当前 Session 定向提交，但不提供远程审批、跨机 DAG、共享工作区或跨 Session 隔离队列；
+- 各 Genome 节点仍是独立宿主，尚不具备分布式调度和多机租约；[手机 App + frps 组网](scenarios/app-cluster.md) 支持多节点查看、定向提交和独立开启的内容绑定审批，但不提供跨机 DAG、共享工作区或跨 Session 隔离队列；
 - 测试证据分类支持 `cargo test`、`go test ./...`、npm 测试脚本和 pytest，其他语言或自定义测试接缝需要扩展同样的结构化证据规则；
 - 全局预算覆盖切片领取、恢复、累计耗时、并行和重复错误，不是全局 Token 预算；进程异常退出前的本轮耗时只能在下一次记录时结算；
 - 媒体结构化验收依赖系统 `ffprobe`，视觉语义、字幕内容和美观度仍需要额外媒体或人工复核；
