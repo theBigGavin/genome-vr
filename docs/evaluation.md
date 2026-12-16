@@ -79,3 +79,4 @@ python3 scripts/run_evaluation.py \
 - [v0.12.2 定向提交与幂等验收](evaluations/v0.12.2.md)：显式命令开关、WorkStore 幂等、双端草稿和真实双节点原提案复用。
 - [v0.12.3 内容绑定远程审批验收](evaluations/v0.12.3.md)：独立审批开关、内容哈希、原子裁决和真实工具产物。
 - [v0.12.4 授权产物下载验收](evaluations/v0.12.4.md)：真实验收 Evidence、工作区边界、双端哈希复核和私有保存。
+- [v0.12.5 设备级凭据撤销验收](evaluations/v0.12.5.md)：独立签发、单设备吊销、owner 轮换和双端失效提示。
