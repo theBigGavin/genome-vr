@@ -1,12 +1,14 @@
 [package]
 name = "genome-vr"
-version = "0.13.1"
+version = "0.13.2"
 edition = "2024"
 
 [dependencies]
 anyhow = "1"
 base64 = "0.22"
 reqwest = { version = "0.12", features = ["json", "stream"] }
+# rmcp 1.8 的 StreamableHttpClient 实现使用 reqwest 0.13，不能传入主 HTTP 客户端的 0.12 类型。
+reqwest_mcp = { package = "reqwest", version = "0.13.2", default-features = false, features = ["json", "stream"] }
 futures-util = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

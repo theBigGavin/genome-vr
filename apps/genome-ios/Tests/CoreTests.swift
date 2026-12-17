@@ -40,6 +40,7 @@ struct CoreTests {
         try testLanePresentation()
         try await testArtifacts()
         try await testProposalClient()
+        try await testFollowUpPersistence()
         print("Genome iOS core tests passed")
     }
 
@@ -267,6 +268,62 @@ struct CoreTests {
         try expect(drafts.load(nodeID: first.id) == nil, "节点受理后草稿未清除")
     }
 
+    private static func testFollowUpPersistence() async throws {
+        let suite = "genome.follow-up.tests.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suite) else {
+            throw TestFailure.failed("无法创建测试 UserDefaults")
+        }
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let drafts = CommandDraftStore(defaults: defaults)
+        let model = AppModel(
+            profileStore: ProfileStore(defaults: defaults),
+            visitor: UnavailableFrpVisitor(),
+            commandDrafts: drafts
+        )
+        let client = FollowUpClient()
+        model.profile = .initial
+        model.nodes.useClient(client)
+        for _ in 0..<100 {
+            if model.nodes.phase == .ready { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try expect(model.nodes.laneContinueSupport, "追问能力未就绪")
+        let lane = LaneSummary(
+            id: "draft-lane", objective: "验证失败恢复", summary: nil,
+            updatedAt: "2026-12-17T00:00:00Z", latestWorkStatus: "succeeded"
+        )
+        model.showTaskDetail(lane)
+        model.updateFollowUp("网络失败后的补充要求")
+        await model.sendFollowUp()
+        guard let commandID = model.lastFollowUpCommandID else {
+            throw TestFailure.failed("网络失败前没有保存命令 ID")
+        }
+        try expect(model.followUpDraft == "网络失败后的补充要求", "失败后草稿被清空")
+        let key = followUpDraftKey(nodeID: NodeProfile.initial.id, laneID: lane.id)
+        let persisted = drafts.load(nodeID: key)
+        try expect(persisted?.id == commandID, "失败命令未持久化")
+        try expect(model.laneDetailMessage?.contains("沿用原命令 ID") == true, "失败提示没有说明重试语义")
+
+        model.dismissTaskDetail()
+        model.showTaskDetail(lane)
+        try expect(model.followUpDraft == persisted?.objective, "重开详情没有恢复草稿")
+        try expect(model.lastFollowUpCommandID == commandID, "重开详情改变了命令 ID")
+        await model.sendFollowUp()
+        let identifiers = await client.commandIDs
+        try expect(identifiers == [commandID, commandID], "网络重试没有复用原 ID：\(identifiers)")
+        try expect(drafts.load(nodeID: key) == nil, "明确受理后草稿未清除")
+        try expect(model.followUpDraft.isEmpty, "受理后仍保留待提交草稿")
+
+        let changed = followUpCommandDraft(
+            existing: persisted,
+            nodeID: NodeProfile.initial.id,
+            laneID: lane.id,
+            objective: "修改后的内容",
+            newID: "changed-command"
+        )
+        try expect(changed.id == "changed-command", "修改内容后不应复用旧命令 ID")
+    }
+
     private static func testLanePresentation() throws {
         try expect(LanePresentation.statusKind("succeeded") == .success, "成功状态语义错误")
         try expect(LanePresentation.statusKind("FAILED") == .failure, "失败状态语义错误")
@@ -315,5 +372,70 @@ private struct PreviewNodeClient: NodeClient {
 
     func sessionEvents(id: String, after: UInt64?, limit: Int) async throws -> EventPage<SessionEventSummary> {
         EventPage(items: [], nextCursor: nil, hasMore: false)
+    }
+}
+
+
+private actor FollowUpClient: NodeClient {
+    var commandIDs: [String] = []
+    private var failNext = true
+
+    func capabilities() async throws -> NodeCapabilities {
+        NodeCapabilities(commandSubmission: true, capabilities: ["lane_events", "lane_continue"])
+    }
+
+    func status() async throws -> NodeStatus {
+        NodeStatus(
+            version: "test", model: "test", session: "default", lanes: 1,
+            backgroundActive: 0, pendingProposals: 0, pendingApprovalCount: 0, toolCount: 0
+        )
+    }
+
+    func allLanes() async throws -> [LaneSummary] { [] }
+
+    func sessionEvents(id: String, after: UInt64?, limit: Int) async throws -> EventPage<SessionEventSummary> {
+        EventPage(items: [], nextCursor: nil, hasMore: false)
+    }
+
+    func laneEvents(id: String, after: UInt64?, limit: Int) async throws -> EventPage<SessionEventSummary> {
+        EventPage(items: [], nextCursor: nil, hasMore: false)
+    }
+
+    func submitCommand(id: String, objective: String) async throws -> NodeCommand {
+        throw AppError.visitorUnavailable
+    }
+
+    func continueLane(id: String, laneID: String, objective: String) async throws -> NodeCommand {
+        commandIDs.append(id)
+        if failNext {
+            failNext = false
+            throw URLError(.networkConnectionLost)
+        }
+        return NodeCommand(
+            id: id, status: "waiting_confirmation", message: "等待确认",
+            laneId: laneID, proposalId: "proposal-after-retry"
+        )
+    }
+
+    func commandStatus(id: String) async throws -> NodeCommand {
+        throw AppError.visitorUnavailable
+    }
+
+    func approvals() async throws -> [NodeApproval] { [] }
+
+    func resolveApproval(id: String, approved: Bool, contentHash: String) async throws -> NodeApprovalDecision {
+        throw AppError.visitorUnavailable
+    }
+
+    func proposals() async throws -> [NodeProposal] { [] }
+
+    func resolveProposal(id: String, approved: Bool, contentHash: String) async throws -> NodeProposalDecision {
+        throw AppError.visitorUnavailable
+    }
+
+    func artifacts(laneID: String) async throws -> [EvidenceSummary] { [] }
+
+    func artifact(id: String) async throws -> NodeArtifact {
+        throw AppError.visitorUnavailable
     }
 }

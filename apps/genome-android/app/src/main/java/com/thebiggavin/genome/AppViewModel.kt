@@ -64,6 +64,7 @@ class AppViewModel(
     private val visitor: FrpVisitor,
     private val commandDrafts: CommandDraftStore,
     private val artifactDirectory: java.io.File,
+    private val clientOverride: NodeClient? = null,
 ) : ViewModel() {
     var state by mutableStateOf(AppUiState())
         private set
@@ -329,12 +330,14 @@ class AppViewModel(
 
     fun showTaskDetail(lane: LaneSummary) {
         if (!state.laneEventSupport) return
+        val profile = state.profile ?: return
+        val saved = commandDrafts.load(followUpDraftKey(profile.id, lane.id))
         state = state.copy(
             detailLane = lane,
             laneEvents = emptyList(),
-            laneDetailMessage = null,
-            followUpDraft = "",
-            lastFollowUpCommandID = null,
+            laneDetailMessage = saved?.let { "上次提交未确认受理，可使用原命令 ID 重试" },
+            followUpDraft = saved?.objective ?: "",
+            lastFollowUpCommandID = saved?.id,
         )
         refreshLaneEvents()
     }
@@ -401,12 +404,27 @@ class AppViewModel(
             state = state.copy(laneDetailMessage = "请输入要补充或追问的内容")
             return
         }
-        val id = java.util.UUID.randomUUID().toString()
-        state = state.copy(isSendingFollowUp = true, laneDetailMessage = null)
+        val key = followUpDraftKey(profile.id, lane.id)
+        val draft = try {
+            followUpCommandDraft(
+                commandDrafts.load(key), profile.id, lane.id, objective,
+                java.util.UUID.randomUUID().toString(),
+            ).also(commandDrafts::save)
+        } catch (error: Throwable) {
+            state = state.copy(laneDetailMessage = error.message)
+            return
+        }
+        val id = draft.id
+        state = state.copy(
+            isSendingFollowUp = true,
+            laneDetailMessage = null,
+            lastFollowUpCommandID = id,
+        )
         viewModelScope.launch {
             try {
                 val command = currentClient.continueLane(id, lane.id, objective)
                 if (state.profile?.id == profile.id && state.detailLane?.id == lane.id) {
+                    commandDrafts.clear(key)
                     state = state.copy(
                         lastFollowUpCommandID = command.id,
                         followUpDraft = "",
@@ -418,7 +436,9 @@ class AppViewModel(
                 }
             } catch (error: Throwable) {
                 if (state.profile?.id == profile.id && state.detailLane?.id == lane.id) {
-                    state = state.copy(laneDetailMessage = error.message)
+                    state = state.copy(
+                        laneDetailMessage = "${error.message}；重试将沿用原命令 ID",
+                    )
                 }
             } finally {
                 if (state.profile?.id == profile.id) state = state.copy(isSendingFollowUp = false)
@@ -503,7 +523,7 @@ class AppViewModel(
                 visitor.stop()
                 val url = visitor.start(profile, secret, frpsToken)
                 if (current != generation) return@launch
-                client = HttpNodeClient(url, token)
+                client = clientOverride ?: HttpNodeClient(url, token)
                 loadNodes(current)
             } catch (error: Throwable) {
                 if (current == generation) {

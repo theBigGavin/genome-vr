@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 
 @MainActor
 @Observable
@@ -40,7 +41,7 @@ final class AppModel {
 
     private let profileStore: ProfileStore
     private let keychain: KeychainStore
-    private let commandDrafts: CommandDraftStore
+    let commandDrafts: CommandDraftStore
     private let visitor: any FrpVisitor
     private var didLoad = false
     private var connectionGeneration = 0

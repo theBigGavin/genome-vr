@@ -184,6 +184,8 @@ max_output_chars = 12000
 
 Lane 级 `mcp` 是 Server 名称白名单：省略表示继承，`mcp = ["remote"]` 只开放指定 Server，`mcp = []` 禁用 MCP。内置工具不受该字段影响。
 
+`localhost` 和 loopback IP 的 HTTP MCP 使用独立直连客户端，不初始化系统代理；远程 MCP 保持原系统代理行为。rmcp 的 reqwest 0.13 客户端通过 `reqwest_mcp` 别名显式匹配，不能与主模型客户端的 reqwest 0.12 混用。
+
 ## 9. 模型代理
 
 `[proxy]` 显式控制模型请求的网络代理，不改变 GitHub Release 更新或 MCP 的代理行为：

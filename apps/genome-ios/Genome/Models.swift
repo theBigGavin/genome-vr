@@ -6,6 +6,24 @@ struct CommandDraft: Codable, Equatable, Sendable {
     var objective: String
 }
 
+func followUpDraftKey(nodeID: String, laneID: String) -> String {
+    "follow-up:\(nodeID):\(laneID)"
+}
+
+func followUpCommandDraft(
+    existing: CommandDraft?,
+    nodeID: String,
+    laneID: String,
+    objective: String,
+    newID: String
+) -> CommandDraft {
+    let key = followUpDraftKey(nodeID: nodeID, laneID: laneID)
+    if let existing, existing.nodeID == key, existing.objective == objective {
+        return existing
+    }
+    return CommandDraft(id: newID, nodeID: key, objective: objective)
+}
+
 struct NodeCapabilities: Decodable, Equatable, Sendable {
     let commandSubmission: Bool
     let remoteApproval: Bool

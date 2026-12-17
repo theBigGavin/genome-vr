@@ -143,13 +143,27 @@ impl McpToolProvider {
                     }
                     McpTransport::Http => {
                         let url = url.expect("HTTP transport 已校验 url");
+                        let parsed_url =
+                            reqwest_mcp::Url::parse(&url).context("MCP HTTP url 无法解析")?;
                         let transport_config = StreamableHttpClientTransportConfig::with_uri(url);
                         let transport_config = match bearer_token {
                             Some(token) => transport_config.auth_header(token),
                             None => transport_config,
                         };
+                        let is_loopback = parsed_url.host_str().is_some_and(|host| {
+                            host.eq_ignore_ascii_case("localhost")
+                                || host
+                                    .parse::<std::net::IpAddr>()
+                                    .is_ok_and(|address| address.is_loopback())
+                        });
+                        let mut http = reqwest_mcp::Client::builder().pool_max_idle_per_host(0);
+                        if is_loopback {
+                            // rmcp 默认客户端会初始化 macOS 系统代理；本机 MCP 不应经过该路径。
+                            http = http.no_proxy();
+                        }
+                        let http = http.build().context("无法创建 MCP HTTP 客户端")?;
                         let transport =
-                            StreamableHttpClientTransport::from_config(transport_config);
+                            StreamableHttpClientTransport::with_client(http, transport_config);
                         ReloadNotifier {
                             sender: reload_sender,
                         }

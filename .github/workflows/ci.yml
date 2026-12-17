@@ -111,6 +111,9 @@ jobs:
             apps/genome-ios/Genome/Persistence.swift \
             apps/genome-ios/Genome/LanePresentation.swift \
             apps/genome-ios/Genome/ArtifactSaver.swift \
+            apps/genome-ios/Genome/FrpVisitor.swift \
+            apps/genome-ios/Genome/AppModel.swift \
+            apps/genome-ios/Genome/TaskDetailModel.swift \
             apps/genome-ios/Tests/CoreTests.swift
           .agent/ios-tests/core
 

@@ -127,6 +127,25 @@ class NodeClientTest {
     }
 
     @Test
+    fun followUpDraftReusesIdOnlyForTheSameLaneAndObjective() {
+        val original = followUpCommandDraft(null, "node-1", "lane-1", "补充说明", "command-1")
+        assertEquals("command-1", original.id)
+        assertEquals("follow-up:node-1:lane-1", original.nodeID)
+        assertEquals(
+            "command-1",
+            followUpCommandDraft(original, "node-1", "lane-1", "补充说明", "command-2").id,
+        )
+        assertEquals(
+            "command-3",
+            followUpCommandDraft(original, "node-1", "lane-1", "修改后的说明", "command-3").id,
+        )
+        assertEquals(
+            "command-4",
+            followUpCommandDraft(original, "node-1", "lane-2", "补充说明", "command-4").id,
+        )
+    }
+
+    @Test
     fun commandSubmissionUsesStableIdAndReturnsOriginalProposal() = runBlocking {
         val server = MockWebServer()
         server.enqueue(json("""{"command_submission":true}"""))

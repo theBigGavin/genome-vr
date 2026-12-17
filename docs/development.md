@@ -295,6 +295,9 @@ xcrun swiftc -swift-version 5 -o .agent/ios-tests/core \
   apps/genome-ios/Genome/Persistence.swift \
   apps/genome-ios/Genome/LanePresentation.swift \
   apps/genome-ios/Genome/ArtifactSaver.swift \
+  apps/genome-ios/Genome/FrpVisitor.swift \
+  apps/genome-ios/Genome/AppModel.swift \
+  apps/genome-ios/Genome/TaskDetailModel.swift \
   apps/genome-ios/Tests/CoreTests.swift
 .agent/ios-tests/core
 ```
@@ -327,6 +330,8 @@ xcodebuild -project apps/genome-ios/Genome.xcodeproj \
 设备凭据测试为 `cargo test --locked gateway_access:: --lib` 和 `lifecycle::access::tests::`：覆盖签发、哈希落盘、列表不泄露、单设备吊销、重新签发、owner 轮换、非法 ID，以及“目标设备失效而 owner 和其他设备不受影响”。双端核心测试覆盖 401 的吊销提示。mini1 实机验收应使用独立探测设备完成“签发成功 → 吊销后 401”，同时确认 owner 与正式设备仍可用；不得为了测试吊销用户正在使用的正式设备。
 
 时间线与继续任务测试包括 `work::lanes::tests::lane_message_events_resume_by_sequence` 和 `explicit_lane_follow_up_keeps_confirmation_and_target`：覆盖序号续页、`has_more`、显式目标、补充内容、确认后原 Lane 执行。双端核心测试覆盖 Lane 事件解码、继续请求中的 `lane_id`、新旧节点能力门控与状态清理；超过 100 页必须明确失败。真实双节点验收在原有闭环后打开详情、读取真实消息、提交“不再修改文件”的补充要求，确认 `continue_lane` 提案并等待第二个命令 `succeeded`；同 ID 同 Lane 重试返回原提案，改绑其他 Lane 必须冲突。不能只检查输入框或提交回执。
+
+追问恢复另有双端逻辑与设备侧回归。Android `FollowUpDraftTest` 在真实 SharedPreferences 上注入一次确定性网络失败，关闭并重开详情后恢复原命令 ID，重试成功且受理后清除；iOS `testFollowUpPersistence` 直接覆盖 AppModel 与 UserDefaults 的同一流程。该错误注入不冒充物理断网或长期后台证据。
 
 ## 18. Android 与双端设计验证
 

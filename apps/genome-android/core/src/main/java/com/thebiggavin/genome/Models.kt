@@ -9,6 +9,20 @@ val GenomeJson: Json = Json { ignoreUnknownKeys = true }
 @Serializable
 data class CommandDraft(val id: String, val nodeID: String, val objective: String)
 
+fun followUpDraftKey(nodeID: String, laneID: String): String = "follow-up:$nodeID:$laneID"
+
+fun followUpCommandDraft(
+    existing: CommandDraft?,
+    nodeID: String,
+    laneID: String,
+    objective: String,
+    newID: String,
+): CommandDraft {
+    val key = followUpDraftKey(nodeID, laneID)
+    return existing?.takeIf { it.nodeID == key && it.objective == objective }
+        ?: CommandDraft(id = newID, nodeID = key, objective = objective)
+}
+
 @Serializable
 data class NodeCapabilities(
     @SerialName("command_submission") val commandSubmission: Boolean = false,
